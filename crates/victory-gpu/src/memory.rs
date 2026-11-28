@@ -88,6 +88,9 @@ use crate::descriptor::host::HostHeap;
 use crate::host::{HostList, host};
 use crate::shadow::Shadow;
 
+#[cfg(test)]
+mod arena_source;
+
 /// Copies that can be numbered (the run of heap slots is one longer).
 const COPIES: u32 = (1 << 12) - 1;
 /// A directory page.
