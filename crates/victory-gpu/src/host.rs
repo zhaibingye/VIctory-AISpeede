@@ -6949,9 +6949,7 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
-            fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
-            ));
+            fail(format_args!("a host command list did not close ({e})"));
         }
     }
 
