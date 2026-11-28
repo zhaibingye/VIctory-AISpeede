@@ -200,11 +200,28 @@ pub(crate) enum Use {
     Builds { back: bool },
 }
 
+/// A GPU slot's identity does not include the CPU source address. A
+/// directory entry is a numbered buffer and a byte offset in that buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ArenaSlot {
+    copy: usize,
+    offset: usize,
+}
+
+impl ArenaSlot {
+    /// The legacy source is write-watched memory at the shadow's span. Only
+    /// CPU refresh code needs to interpret it as an address.
+    fn legacy_source(self, arena: &Shadow) -> usize {
+        let (start, len) = arena.span();
+        debug_assert!(self.offset.is_multiple_of(PAGE as usize));
+        debug_assert!(self.offset as u64 + PAGE <= len);
+        start as usize + self.offset
+    }
+}
+
 /// A page of title memory in an arena.
 struct Held {
-    /// Where in the arena's memory, and the arena's place in `copies`.
-    at: usize,
-    copy: usize,
+    slot: ArenaSlot,
     /// The write-watch asking after which it was last taken (0: never).
     taken: u64,
     /// The frame it was last looked at in, and the one it came in.
@@ -238,8 +255,8 @@ struct Memory {
     copies: Vec<Arc<Shadow>>,
     /// Places of title buffers' copies among `copies`.
     numbers: HashMap<usize, usize>,
-    /// Arenas: place in `copies`, address.
-    arenas: Vec<(usize, usize)>,
+    /// Arenas: their places in `copies`.
+    arenas: Vec<usize>,
     /// By title page.
     pages: HashMap<u64, Held>,
     /// Their numbers and serials in the order they came, and where the sweep
@@ -253,8 +270,8 @@ struct Memory {
     /// Their addresses in the order they came, and where the sweep is.
     packed_order: Vec<u64>,
     packed_sweep: usize,
-    /// Places of pages that are free: the copy, the address in the arena.
-    free: Vec<(usize, usize)>,
+    /// Places of pages that are free, independent of any CPU mapping.
+    free: Vec<ArenaSlot>,
     /// Copies of title buffers the builder may store in.
     open: std::collections::HashSet<usize>,
     /// Pages taken from faults, in all.
@@ -434,7 +451,7 @@ impl Memory {
         use crate::raycounts::Place;
         match self.copy_of(address / PAGE) {
             None => Place::Nowhere,
-            Some(n) if self.arenas.iter().any(|arena| arena.0 == n) => Place::Arena,
+            Some(n) if self.arenas.contains(&n) => Place::Arena,
             Some(_) => Place::Buffer,
         }
     }
@@ -554,10 +571,10 @@ impl Memory {
         if self.free.is_empty() && !self.another() {
             return false;
         }
-        let Some((copy, at)) = self.free.pop() else {
+        let Some(slot) = self.free.pop() else {
             return false;
         };
-        self.hold(page, at, copy);
+        self.hold(page, slot);
         if let Some(builds) = fault
             && let Some(held) = self.pages.get_mut(&page)
         {
@@ -636,7 +653,7 @@ impl Memory {
         if held.fault != 0 {
             self.fault_held[usize::from(held.fault) - 1] -= 1;
         }
-        self.free.push((held.copy, held.at));
+        self.free.push(held.slot);
         // SAFETY: an entry of the directory, under the mutex.
         unsafe { self.entry(page).write_volatile(0) };
     }
@@ -699,32 +716,32 @@ impl Memory {
             note_unpublished_backing(len, "arena descriptor");
             return Err(ArenaAddError::Descriptor);
         };
-        let at = reservation.keep();
+        reservation.keep();
         drop(backing.publish());
-        self.arenas.push((n, at));
+        self.arenas.push(n);
         // The lowest first, exactly the pages physically allocated.
-        self.free.extend((0..(len / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
+        self.free.extend((0..(len / PAGE) as usize).rev().map(|i| ArenaSlot { copy: n, offset: i * PAGE as usize }));
         Ok(())
     }
 
-    /// `page` is held at `at` in the arena that is `copy`.
-    fn hold(&mut self, page: u64, at: usize, copy: usize) {
+    /// Bind `page` to a slot that was taken from the free list.
+    fn hold(&mut self, page: u64, slot: ArenaSlot) {
         self.holdings += 1;
         let serial = self.holdings;
         self.pages.insert(
             page,
-            Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, serial, fault: 0, owners: 0, theirs: false },
+            Held { slot, taken: 0, looked: u64::MAX, born: self.frame, serial, fault: 0, owners: 0, theirs: false },
         );
         self.order.push((page, serial));
-        fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+        fill(self.entry(page), slot.copy, slot.offset as u64);
     }
 
     /// Where the arena page `page` of title memory lies on the card: the
     /// arena's buffer and the byte in it.
     fn card_page(&self, page: u64) -> Option<(ID3D12Resource, u64)> {
         let held = self.pages.get(&page)?;
-        let shadow = self.copies.get(held.copy)?;
-        Some((shadow.buffer.clone(), held.at as u64 - shadow.span().0))
+        let shadow = self.copies.get(held.slot.copy)?;
+        Some((shadow.buffer.clone(), held.slot.offset as u64))
     }
 
     /// The host's ray guide does its frame's work in `list`
@@ -769,7 +786,7 @@ impl Memory {
             let Some(held) = self.pages.get_mut(&page) else { continue };
             held.owners = held.owners.saturating_sub(1);
             if held.owners == 0 && held.theirs {
-                self.free.push((held.copy, held.at));
+                self.free.push(held.slot);
                 self.pages.remove(&page);
                 // SAFETY: an entry of the directory, under the mutex.
                 unsafe { self.entry(page).write_volatile(0) };
@@ -890,15 +907,16 @@ impl Memory {
                 continue;
             }
             let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
-            let shadow = &self.copies[held.copy];
-            let base = held.at - shadow.span().0 as usize;
+            let shadow = &self.copies[held.slot.copy];
+            let base = held.slot.offset;
+            let source = held.slot.legacy_source(shadow);
             let mut title = [0u8; PIECE];
             for piece in (0..PAGE as usize).step_by(PIECE) {
                 let from = (page * PAGE) as usize + piece;
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
                 // SAFETY: a page of an arena of ours, under the mutex.
-                let ours = unsafe { std::slice::from_raw_parts_mut((held.at + piece) as *mut u8, PIECE) };
+                let ours = unsafe { std::slice::from_raw_parts_mut((source + piece) as *mut u8, PIECE) };
                 self.stats.changed += merge(&title, ours, never) as u64 * 4;
             }
             if never {
@@ -999,10 +1017,10 @@ impl Memory {
         {
             return false;
         }
-        let Some((copy, at)) = self.free.pop() else {
+        let Some(slot) = self.free.pop() else {
             return false;
         };
-        self.hold(page, at, copy);
+        self.hold(page, slot);
         crate::watch::wrote(self.entry(page) as usize, 8);
         self.take(page, 0, PAGE as usize, true);
         true
@@ -1013,18 +1031,19 @@ impl Memory {
     /// or not.
     fn take(&mut self, page: u64, from: usize, to: usize, whole: bool) {
         let Some(held) = self.pages.get(&page) else { return };
-        let shadow = &self.copies[held.copy];
-        let base = held.at - shadow.span().0 as usize;
+        let shadow = &self.copies[held.slot.copy];
+        let base = held.slot.offset;
+        let source = held.slot.legacy_source(shadow);
         let mut title = [0u8; PIECE];
         let mut at = from;
         while at < to {
             let n = (PIECE - at % PIECE).min(to - at);
             crate::host::copy_mapped(title.as_mut_ptr(), (page as usize * PAGE as usize + at) as *const u8, n, false);
             // SAFETY: a page of an arena of ours, under the mutex.
-            let ours = unsafe { std::slice::from_raw_parts_mut((held.at + at) as *mut u8, n) };
+            let ours = unsafe { std::slice::from_raw_parts_mut((source + at) as *mut u8, n) };
             if *ours != title[..n] {
                 ours.copy_from_slice(&title[..n]);
-                crate::watch::wrote(held.at + at, n);
+                crate::watch::wrote(source + at, n);
             }
             at += n;
         }
@@ -1292,22 +1311,22 @@ impl Memory {
     fn census(&self) {
         // The places in `copies` of the arenas on the card.
         let on_card: std::collections::HashSet<usize> =
-            self.arenas.iter().map(|&(n, _)| n).filter(|&n| self.copies[n].by_address_on_card()).collect();
+            self.arenas.iter().copied().filter(|&n| self.copies[n].by_address_on_card()).collect();
         // Held and free places: on the card, in the PC's memory.
         let mut held = [0usize; 2];
         let mut from_faults = [0usize; 2];
         for page in self.pages.values() {
-            let place = usize::from(!on_card.contains(&page.copy));
+            let place = usize::from(!on_card.contains(&page.slot.copy));
             held[place] += 1;
             from_faults[place] += usize::from(page.fault != 0);
         }
         let mut free = [0usize; 2];
-        for (copy, _) in &self.free {
-            free[usize::from(!on_card.contains(copy))] += 1;
+        for slot in &self.free {
+            free[usize::from(!on_card.contains(&slot.copy))] += 1;
         }
         let next = match self.free.last() {
             None => "none",
-            Some((copy, _)) if on_card.contains(copy) => "on the card",
+            Some(slot) if on_card.contains(&slot.copy) => "on the card",
             Some(_) => "in the PC's memory",
         };
         let room = match self.room {
@@ -1874,8 +1893,8 @@ mod dump {
                 }
                 text += &format!("frame {}\n", self.frame);
                 for (page, held) in &self.pages {
-                    let arena = self.arenas.iter().position(|a| a.0 == held.copy).unwrap_or(usize::MAX);
-                    let at = held.at - self.arenas[arena].1;
+                    let arena = self.arenas.iter().position(|&n| n == held.slot.copy).expect("known arena");
+                    let at = held.slot.offset;
                     text += &format!("{:#x} {arena} {at:#x}\n", page * PAGE);
                 }
                 let _ = std::fs::write(folder.join("pages.txt"), text);
@@ -1894,7 +1913,7 @@ mod dump {
             self.dump.done = true;
             let Some(host) = host() else { return };
             let mut copies = Vec::new();
-            for &(n, _) in &self.arenas {
+            for &n in &self.arenas {
                 let buffer = &self.copies[n].buffer;
                 let (_, len) = self.copies[n].span();
                 let Some((to, data)) = host.shared_buffer(len) else { break };
@@ -1962,20 +1981,41 @@ mod tests {
         assert!(primary_failed);
         assert_eq!(added, Some(4 << 20));
         assert_eq!(memory.arenas.len(), 1);
-        let (copy, base) = memory.arenas[0];
-        assert_eq!(memory.copies[copy].span(), (base as u64, 4 << 20));
+        let copy = memory.arenas[0];
+        let (base, len) = memory.copies[copy].span();
+        assert_eq!(len, 4 << 20);
         assert!(memory.copies[copy].width() >= 4 << 20);
         assert_eq!(memory.free.len(), 64);
         for i in 0..64 {
             let title_page = 0x1_0000 + i;
-            let (owner, at) = memory.free.pop().unwrap();
-            assert_eq!((owner, at), (copy, base + (i * PAGE) as usize));
-            memory.hold(title_page, at, owner);
+            let slot = memory.free.pop().unwrap();
+            assert_eq!(slot, ArenaSlot { copy, offset: (i * PAGE) as usize });
+            assert_eq!(slot.legacy_source(&memory.copies[copy]), (base + i * PAGE) as usize);
+            memory.hold(title_page, slot);
             assert_eq!(memory.copy_of(title_page), Some(copy));
             assert_eq!(memory.card_page(title_page).unwrap().1, i * PAGE);
         }
         assert!(memory.free.is_empty());
-        eprintln!("native arena fallback: 4 MiB backing and 64 valid directory entries");
+
+        let first_page = 0x1_0000;
+        let old = memory.pages[&first_page].serial;
+        memory.let_go(first_page);
+        assert_eq!(memory.copy_of(first_page), None);
+        let reused = memory.free.pop().unwrap();
+        assert_eq!(reused, ArenaSlot { copy, offset: 0 });
+        memory.hold(first_page + 64, reused);
+        assert!(memory.pages[&(first_page + 64)].serial > old);
+        assert_eq!(memory.card_page(first_page + 64).unwrap().1, 0);
+
+        memory.add_arena(16 * PAGE).unwrap();
+        let other = memory.free.pop().unwrap();
+        assert_ne!(other.copy, reused.copy);
+        assert_eq!(other.offset, reused.offset);
+        memory.hold(first_page, other);
+        assert_eq!(memory.copy_of(first_page), Some(other.copy));
+        assert_eq!(memory.copy_of(first_page + 64), Some(reused.copy));
+        assert_eq!(memory.card_page(first_page + 63).unwrap().1, 63 * PAGE);
+        eprintln!("native arena fallback: two extents, exact slot bounds and slot reuse");
     }
 
     #[test]
