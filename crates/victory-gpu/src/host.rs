@@ -44,6 +44,8 @@ pub(crate) struct Host {
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
+    /// Only state preludes, retired on this direct queue's submission fence.
+    state_preludes: Mutex<SharedStatePreludes>,
     event: HANDLE,
     rtvs: ID3D12DescriptorHeap,
     rtv_size: u32,
@@ -66,7 +68,8 @@ pub(crate) struct Host {
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
-// free-threaded; the event handle is only waited on under `submitted`.
+// free-threaded; the event handle and the shared state preludes are used
+// under `submitted`, with GPU completion checked before reusing a prelude.
 unsafe impl Send for Host {}
 // SAFETY: as above.
 unsafe impl Sync for Host {}
@@ -784,8 +787,8 @@ pub(crate) static MADE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::
 pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// About host lists, for the memory line: lists made by the host since the
-/// start; preludes made (a list's second allocator and list, made when it
-/// first needs one, [`lazy_prelude`]); and, in diagnostics builds, the
+/// start; preludes made (including the state preludes normally made when
+/// a list first needs one, [`lazy_prelude`]); and, in diagnostics builds, the
 /// bytes the process's private memory grew by while lists were being made
 /// (what a list costs: host objects with the driver's command memory; 631
 /// lists were alive in run 65, each with a prelude it may never use).
@@ -1000,11 +1003,15 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         tracing::info!("host D3D12 device ready");
+        if shared_state_preludes() {
+            tracing::info!("sharing host state preludes (VICTORY_SHARED_STATE_PRELUDES=1)");
+        }
         Ok(Host {
             device,
             queue,
             fence,
             submitted: Mutex::new(0),
+            state_preludes: Mutex::default(),
             event,
             rtvs,
             rtv_size,
@@ -1256,8 +1263,8 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
-    /// The list that runs those transitions just before this one, made
-    /// when the list first has such transitions ([`lazy_prelude`]).
+    /// The list that runs those transitions just before this one, owned
+    /// here only without [`shared_state_preludes`] ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
@@ -1354,6 +1361,20 @@ pub(crate) mod between {
 
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+#[derive(Default)]
+struct SharedStatePreludes {
+    pool: state_preludes::Pool<Prelude>,
+    made: u64,
+    reused: u64,
+}
+
+/// Opt-in for the whole run: state preludes belong to the direct queue's
+/// fence instead of to individual host lists.
+fn shared_state_preludes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHARED_STATE_PRELUDES").is_some_and(|v| v == "1"))
+}
 
 /// Whether the new host list each of the title's lists gets when it is
 /// submitted is left open for the title's next reset ([`HostList::leave_open`];
@@ -4172,6 +4193,7 @@ mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
+mod state_preludes;
 mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
@@ -4559,6 +4581,43 @@ impl Host {
         }
     }
 
+    /// Only under `submitted`, so an acquired prelude stays exclusive until
+    /// its new submission is sent. A CPU wait or copy-back is not a fence
+    /// observation; only the actual completed value can permit Reset.
+    fn take_state_prelude(&self) -> Option<Prelude> {
+        // SAFETY: a plain query of the fence signalled by this direct queue.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        if completed == u64::MAX {
+            fail(format_args!("the host state prelude fence reports device removal"));
+        }
+        let mut shared = self.state_preludes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prelude) = shared.pool.take(completed) {
+            shared.reused += 1;
+            return Some(prelude);
+        }
+        let prelude = self.make_prelude()?;
+        shared.made += 1;
+        Some(prelude)
+    }
+
+    /// Only under `submitted` and after the last successful Signal for the
+    /// batch, which covers every part/timed group sent on this direct queue.
+    fn retire_state_preludes(&self, fence: u64, objects: Vec<Prelude>) {
+        if !objects.is_empty() {
+            let mut shared = self.state_preludes.lock().unwrap_or_else(|e| e.into_inner());
+            shared.pool.retire(fence, objects);
+        }
+    }
+
+    fn log_shared_state_preludes(&self) {
+        let (made, reused, pooled) = {
+            let shared = self.state_preludes.lock().unwrap_or_else(|e| e.into_inner());
+            let (a, b) = shared.pool.counts();
+            (shared.made, shared.reused, a + b)
+        };
+        tracing::info!(made, reused, pooled, "shared host state preludes (totals since start)");
+    }
+
     fn make_list(&self) -> windows::core::Result<HostList> {
         // SAFETY: plain object creation.
         unsafe {
@@ -4572,7 +4631,7 @@ impl Host {
                 None,
             )?;
             let prelude = OnceLock::new();
-            if !lazy_prelude() {
+            if !shared_state_preludes() && !lazy_prelude() {
                 let _ = prelude.set(self.make_prelude());
             }
             #[cfg(feature = "diagnostics")]
@@ -6140,6 +6199,8 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
+        let use_shared_preludes = shared_state_preludes();
+        let mut shared_preludes = Vec::new();
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
         let mut batch = Batch::reused();
@@ -6197,7 +6258,8 @@ impl Host {
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
-            if let Some(prelude) = list.prelude(&uploads) {
+            let shared = if use_shared_preludes { Some(&mut shared_preludes) } else { None };
+            if let Some(prelude) = list.prelude(self, &uploads, shared) {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -6297,8 +6359,12 @@ impl Host {
             self.card_sent();
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
+                // There is no retirement fence. Keep the objects alive even
+                // if the failure handler unwinds instead of ending the run.
+                std::mem::forget(shared_preludes);
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
+            self.retire_state_preludes(*submitted, shared_preludes);
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
@@ -6343,10 +6409,14 @@ impl Host {
             unsafe {
                 self.queue.ExecuteCommandLists(group);
                 self.card_sent();
-                let waited = self
-                    .queue
-                    .Signal(&self.fence, *submitted)
-                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                let signalled = self.queue.Signal(&self.fence, *submitted);
+                if use_shared_preludes && let Err(e) = &signalled {
+                    // Some groups may still be executing; no retirement
+                    // fence may be registered for this batch.
+                    std::mem::forget(shared_preludes);
+                    fail(format_args!("a synchronous submission could not be followed by a signal ({e})"));
+                }
+                let waited = signalled.and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
                 match waited {
@@ -6387,6 +6457,9 @@ impl Host {
             }
             let _ = (i, started);
         }
+        // All synchronous groups signalled successfully in shared mode. Do
+        // not infer completion from SetEventOnCompletion or the wait.
+        self.retire_state_preludes(*submitted, shared_preludes);
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
@@ -7342,7 +7415,12 @@ impl HostList {
     /// `crate::texture::prelude_uploads`) are copied into their host copies
     /// here, right before the list runs (Belobug/VIctory-Belobug-AMD
     /// 5d6bd84).
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
+    fn prelude(
+        &self,
+        host: &Host,
+        uploads: &[(crate::texture::PreludeUpload, bool)],
+        shared: Option<&mut Vec<Prelude>>,
+    ) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -7438,15 +7516,24 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
-        let Some((allocator, list)) = self
-            .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()))
-            .as_ref()
-        else {
+        let prelude = match shared {
+            Some(shared) => {
+                if let Some(prelude) = host.take_state_prelude() {
+                    shared.push(prelude);
+                    shared.last()
+                } else {
+                    None
+                }
+            }
+            None => self.prelude.get_or_init(|| host.make_prelude()).as_ref(),
+        };
+        let Some((allocator, list)) = prelude else {
             fail(format_args!("no host list for a state prelude"));
         };
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live.
+        // SAFETY: a shared prelude is new or the queue's fence proved its
+        // last execution complete; its allocator is exclusive to this list.
+        // Otherwise the previous use of this HostList has been waited for.
+        // The textures are live.
         let recorded = unsafe {
             allocator.Reset().map_err(|e| ("allocator reset", e)).and_then(|()| {
                 list.Reset(allocator, None).map_err(|e| ("list reset", e))?;
@@ -9868,6 +9955,9 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            if shared_state_preludes() && let Some(host) = host() {
+                host.log_shared_state_preludes();
+            }
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
