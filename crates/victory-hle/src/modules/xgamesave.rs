@@ -22,7 +22,7 @@
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -135,6 +135,7 @@ fn valid_container(name: &str) -> bool {
 /// A committed version of a container.
 struct Version {
     dir: PathBuf,
+    number: u64,
     /// The highest version number any entry in the container's folder
     /// carries, readable or not; the next commit goes above it.
     highest: u64,
@@ -235,6 +236,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         }
         return Ok(Some(Version {
             dir: version,
+            number,
             highest,
             name,
             display,
@@ -451,7 +453,11 @@ fn no_room(written: u64, replaced: u64, used: u64, free: u64) -> Option<HRESULT>
 
 fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
     tracing::warn!(dir = %dir.display(), %e, "game save");
-    if e.kind() == std::io::ErrorKind::StorageFull {
+    io_hresult(e.kind())
+}
+
+fn io_hresult(kind: std::io::ErrorKind) -> HRESULT {
+    if kind == std::io::ErrorKind::StorageFull {
         OUT_OF_LOCAL_STORAGE
     } else {
         NO_ACCESS
@@ -541,21 +547,71 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     S_OK
 }
 
-/// Reads the named blobs (all of them for `None`) of a container.
-fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
+type Blobs = Vec<(String, Vec<u8>)>;
+
+#[derive(Debug)]
+struct ReadError {
+    hr: HRESULT,
+    version: Option<u64>,
+}
+
+impl ReadError {
+    fn trace(self, c: &Container) -> HRESULT {
+        let stage = match self.hr {
+            BLOB_NOT_FOUND if self.version.is_none() => "no_version",
+            BLOB_NOT_FOUND => "missing_blob",
+            _ => "read_error",
+        };
+        trace_read(c, self.version, 0, stage);
+        self.hr
+    }
+}
+
+fn read_io_error(e: std::io::Error) -> HRESULT {
+    let kind = e.kind();
+    // The container path includes the encoded name and provider identity.
+    tracing::warn!(?kind, "game save read failed");
+    io_hresult(kind)
+}
+
+/// Reads the named blobs (all of them for `None`) and the number of the
+/// version actually used, which can be below `highest`.
+fn read(c: &Container, names: Option<Vec<String>>) -> Result<(u64, Blobs), ReadError> {
     let _saves = saves_lock();
     let version = current_named(&c.dir, &c.name)
-        .map_err(|e| io_error(&c.dir, &e))?
-        .ok_or(BLOB_NOT_FOUND)?;
+        .map_err(read_io_error)
+        .and_then(|v| v.ok_or(BLOB_NOT_FOUND))
+        .map_err(|hr| ReadError { hr, version: None })?;
     let names = names.unwrap_or_else(|| version.blobs.clone());
     names
         .into_iter()
         .map(|name| {
             let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
-            let data = std::fs::read(version.blob(i)).map_err(|e| io_error(&c.dir, &e))?;
+            let data = std::fs::read(version.blob(i)).map_err(read_io_error)?;
             Ok((name, data))
         })
-        .collect()
+        .collect::<Result<_, _>>()
+        .map(|blobs| (version.number, blobs))
+        .map_err(|hr| ReadError {
+            hr,
+            version: Some(version.number),
+        })
+}
+
+fn container_token(dir: &Path) -> Option<&str> {
+    // The full basename includes a readable prefix. Use only the existing
+    // hash suffix so a local operator can match it without logging that name.
+    let (_, token) = dir.file_name()?.to_str()?.rsplit_once('~')?;
+    (token.len() == 16 && token.bytes().all(|b| b.is_ascii_hexdigit())).then_some(token)
+}
+
+/// `VICTORY_SAVE_READ_TRACE=1`: one line per read with a container, with the
+/// number of blobs in the complete layout (zero on a read error).
+fn trace_read(c: &Container, version: Option<u64>, blob_count: usize, stage: &'static str) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("VICTORY_SAVE_READ_TRACE").is_some_and(|v| v == "1")) {
+        tracing::info!(container_token = container_token(&c.dir), version, blob_count, stage, "game save read");
+    }
 }
 
 /// One blob as the public API lays it out: name, size, data.
@@ -806,17 +862,25 @@ extern "system" fn read_blobs(
     };
     // SAFETY: the title passes its count.
     let wanted = unsafe { count.as_ref() }.copied().unwrap_or(0);
-    let blobs = match read(c, names(blob_names, wanted)) {
-        Ok(blobs) => blobs,
-        Err(hr) => return hr,
+    let (version, blobs) = match read(c, names(blob_names, wanted)) {
+        Ok(result) => result,
+        Err(e) => return e.trace(c),
     };
     let bytes = layout(&blobs, out as usize);
     if out.is_null() || size < bytes.len() {
+        trace_read(c, Some(version), blobs.len(), "sync_buffer_too_small");
         return BUFFER_TOO_SMALL;
     }
     // SAFETY: the buffer holds `size` bytes, checked above.
     unsafe { out.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
-    put(count, blobs.len() as u32)
+    let hr = put(count, blobs.len() as u32);
+    let stage = if hr == S_OK {
+        "sync_delivered"
+    } else {
+        "sync_invalid_argument"
+    };
+    trace_read(c, Some(version), blobs.len(), stage);
+    hr
 }
 
 /// Read at once; the result holds the layout with pointers relative to the
@@ -829,7 +893,16 @@ extern "system" fn read_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let result = match get(container) {
-        Some(c) => read(c, names(blob_names, count)).map(|blobs| layout(&blobs, 0)),
+        Some(c) => match read(c, names(blob_names, count)) {
+            Ok((version, blobs)) => {
+                let bytes = layout(&blobs, 0);
+                // Prepared locally, not necessarily accepted by XAsync or
+                // taken by the title through `read_result`.
+                trace_read(c, Some(version), blobs.len(), "async_prepared");
+                Ok(bytes)
+            }
+            Err(e) => Err(e.trace(c)),
+        },
         None => Err(E_INVALIDARG),
     };
     xasync::finished_with(block, (&raw const READ).cast(), result)
@@ -1035,7 +1108,7 @@ mod tests {
     fn state(root: &Path) -> Option<(String, Vec<(String, String)>)> {
         let c = Provider { root: root.into() }.container("Slot");
         let display = current_named(&c.dir, "Slot").unwrap()?.display;
-        let blobs = read(&c, None).unwrap();
+        let (_, blobs) = read(&c, None).unwrap();
         let text = |(n, d): (String, Vec<u8>)| (n, String::from_utf8(d).unwrap());
         Some((display, blobs.into_iter().map(text).collect()))
     }
@@ -1177,7 +1250,7 @@ mod tests {
         drop(_saves);
         assert_eq!(names, ["SAVE/CON.x", "Save", "save"]);
         for container in ["Save", "save", "SAVE/CON.x"] {
-            let read = read(&p.container(container), None).unwrap();
+            let (_, read) = read(&p.container(container), None).unwrap();
             let mut expected: Vec<_> = blobs
                 .iter()
                 .map(|b| (b.to_string(), format!("{container}:{b}").into_bytes()))
@@ -1200,7 +1273,8 @@ mod tests {
         let p = Provider::open(saves.path(), Some("scid")).unwrap();
         assert!(!old.exists());
         let c = p.container("Player");
-        let blobs = read(&c, None).unwrap();
+        let (version, blobs) = read(&c, None).unwrap();
+        assert_eq!(version, 1);
         assert_eq!(
             blobs,
             [
@@ -1323,6 +1397,7 @@ mod tests {
             create_container(this, provider, c"Slot_1".as_ptr(), &mut container),
             S_OK
         );
+        assert_eq!(container_token(&get(container).unwrap().dir), Some("f3602ab814fb47a1"));
         let mut b = block();
         let wanted = [c"world".as_ptr(), c"player.dat".as_ptr()];
         assert_eq!(
@@ -1398,6 +1473,12 @@ mod tests {
             ),
             BUFFER_TOO_SMALL
         );
+        count = 2;
+        assert_eq!(
+            read_now(this, container, wanted.as_ptr(), &mut count, size, buffer.as_mut_ptr().cast()),
+            S_OK
+        );
+        assert_eq!(count, 2);
 
         // Quota counts the blobs; deleting the container frees it.
         let mut b = block();
@@ -1461,7 +1542,14 @@ mod tests {
             let slot = container_dir(root, "Slot");
             make(&slot.join("v2"));
 
-            assert_eq!(state(root), old_state(), "{what}: read");
+            let c = Provider { root: root.into() }.container("Slot");
+            let (version, blobs) = read(&c, None).unwrap();
+            assert_eq!(version, 1, "{what}: selected version");
+            assert_eq!(
+                blobs,
+                [("a".into(), b"old a".to_vec()), ("b".into(), b"old b".to_vec())],
+                "{what}: read"
+            );
             assert!(slot.join("v1").is_dir(), "{what}: v1 was removed");
 
             assert_eq!(update(root, "two", &[("a", Some("new a"))]), S_OK, "{what}: update");
@@ -1484,7 +1572,8 @@ mod tests {
         let slot = container_dir(root, "Slot");
         std::fs::write(slot.join("v1").join(MANIFEST), [1, 2, 3]).unwrap();
         let c = Provider { root: root.into() }.container("Slot");
-        assert_eq!(read(&c, None).err(), Some(NO_ACCESS));
+        let error = read(&c, None).unwrap_err();
+        assert_eq!((error.hr, error.version), (NO_ACCESS, None));
         assert_eq!(update(root, "two", &[("a", Some("new a"))]), NO_ACCESS);
         assert!(slot.join("v1").join("0").is_file());
         assert!(!slot.join("v2").exists());

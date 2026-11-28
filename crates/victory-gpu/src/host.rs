@@ -7448,8 +7448,8 @@ impl HostList {
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
         let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
-                list.Reset(allocator, None)?;
+            allocator.Reset().map_err(|e| ("allocator reset", e)).and_then(|()| {
+                list.Reset(allocator, None).map_err(|e| ("list reset", e))?;
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
                 }
@@ -7465,11 +7465,16 @@ impl HostList {
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
                 }
-                list.Close()
+                list.Close().map_err(|e| ("list close", e))
             })
         };
-        if let Err(e) = recorded {
-            fail(format_args!("a host state prelude did not record ({e})"));
+        if let Err((stage, e)) = recorded {
+            fail(format_args!(
+                "a host state prelude failed at {stage} ({e}); {} uploads, {} twin copies, {} barriers",
+                uploads.len(),
+                syncs.len(),
+                aliasing.len() + to_copy.len() + barriers.len(),
+            ));
         }
         list.cast().ok()
     }
