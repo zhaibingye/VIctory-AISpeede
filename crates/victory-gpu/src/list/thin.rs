@@ -164,7 +164,9 @@ static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
-/// Lists of ours nobody uses, closed.
+/// Exclusive ownership of the internal boxes returned by `Recording::drop`.
+/// A retained host side is either a closed recording or the old empty
+/// replacement; with lazy backs a detached box has no host side at all.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
@@ -335,7 +337,10 @@ impl Recording {
         }
     }
 
-    /// The list of ours it went to (null: it was never begun).
+    /// The list of ours it went to (null: it was never begun). The submission
+    /// waits for the final CLOSE to be translated and keeps its
+    /// `Arc<Recording>` through detaching. Only the host side goes with the
+    /// submission, not this pointer.
     pub(crate) fn back(&self) -> This {
         held(&self.inner).back as This
     }
@@ -394,13 +399,17 @@ impl Drop for Recording {
             PENDING.fetch_sub(1, Relaxed);
         }
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
-        if inner.back != 0 {
+        // The last Arc is gone: neither the front, a translator, nor a
+        // submission can still use the box. Any detached host side has its
+        // own ownership and retires independently of the box.
+        let back = std::mem::take(&mut inner.back);
+        if back != 0 {
             if !inner.closed {
                 // Left in the middle.
                 STATS[3].fetch_add(1, Relaxed);
-                super::close(inner.back as This);
+                super::close(back as This);
             }
-            held(&BACKS).push(inner.back);
+            held(&BACKS).push(back);
         }
     }
 }
@@ -415,9 +424,22 @@ fn give_back(streams: Vec<Vec<u64>>) {
     }
 }
 
-/// A list of ours, closed.
+/// An internal list ready for the stream's leading RESET.
 fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
+    // Take ownership under BACKS, but acquire any host side outside the lock.
+    let back = held(&BACKS).pop();
+    if super::thin_lazy_back() {
+        let mut list = match back {
+            // SAFETY: the pop transfers the box from BACKS; the previous
+            // recording and every user of its pointer have let go of it.
+            Some(back) => unsafe { Box::from_raw(back as *mut List) },
+            None => super::make_thin_back(kind),
+        };
+        // Retain a never-detached host; otherwise attach one for this RESET.
+        super::activate_thin_back(&mut list, kind);
+        return Box::into_raw(list).cast_const().cast();
+    }
+    if let Some(back) = back {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
@@ -526,6 +548,7 @@ pub(crate) fn line(frames: f64) {
         PARKED_N.load(Relaxed),
         PENDING.load(Relaxed),
     );
+    super::thin_lazy_back_line();
 }
 
 #[inline]

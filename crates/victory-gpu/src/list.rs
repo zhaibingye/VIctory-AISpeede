@@ -11,6 +11,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::mem::offset_of;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::object::{
     self, ALLOCATOR, E_INVALIDARG, HRESULT, Iid, LIST, Object, S_OK, Table, This, guid,
@@ -134,6 +136,20 @@ struct List {
     /// ([`thin`]; then there is no `host`).
     #[cfg(windows)]
     thin: thin::Front,
+    /// Rust-only ownership mode, after all fields in the guest layout.
+    #[cfg(windows)]
+    backing: ListBacking,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListBacking {
+    // Normal guest lists and the old internal thin back lists.
+    Direct,
+    #[cfg(windows)]
+    Thin,
+    // Internal only: has the direct vtable, but may have no HostList.
+    #[cfg(windows)]
+    LazyThinBack,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -340,6 +356,96 @@ fn fresh_list() -> Option<crate::host::HostList> {
     }
 }
 
+#[cfg(windows)]
+fn thin_lazy_back() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_LAZY_BACK").is_some_and(|v| v == "1"))
+}
+
+#[cfg(windows)]
+static LAZY_BACK_MADE: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static LAZY_BACK_ACTIVATED: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static LAZY_BACK_DETACHED: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static LAZY_BACK_EMPTY_REPEAT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+fn thin_lazy_back_line() {
+    tracing::info!(
+        host_lists_live = crate::host::ALIVE[0].load(Relaxed),
+        host_lists_made = crate::host::LISTS[0].load(Relaxed),
+        "host lists in use or retained (not bytes)"
+    );
+    if thin_lazy_back() {
+        tracing::info!(
+            new_wrappers = LAZY_BACK_MADE.load(Relaxed),
+            activated = LAZY_BACK_ACTIVATED.load(Relaxed),
+            detached_without_replacement = LAZY_BACK_DETACHED.load(Relaxed),
+            empty_repeats = LAZY_BACK_EMPTY_REPEAT.load(Relaxed),
+            "thin back lists (VICTORY_THIN_LAZY_BACK, totals since start)"
+        );
+    }
+}
+
+/// A thin worker's private wrapper: it has no recording list until claimed.
+#[cfg(windows)]
+fn make_thin_back(kind: u32) -> Box<List> {
+    let list = boxed_as(kind, std::ptr::null(), ListBacking::LazyThinBack);
+    LAZY_BACK_MADE.fetch_add(1, Relaxed);
+    list
+}
+
+/// Claims the wrapper exclusively for a new recording, before its Reset.
+/// A wrapper returned without a submission still has its old, closed host
+/// list and uses the usual reset on it.
+#[cfg(windows)]
+fn activate_thin_back(list: &mut List, kind: u32) {
+    assert!(list.backing == ListBacking::LazyThinBack);
+    list.kind = kind;
+    if list.host.is_none() {
+        let host = fresh_list().unwrap_or_else(|| {
+            crate::host::fail(format_args!("no host command list to begin a thin recording"))
+        });
+        // New or recycled, open and empty. Reset must not count itself as a
+        // call on this list until it has consumed the open-list mark.
+        host.leave_open();
+        list.host = Some(host);
+        LAZY_BACK_ACTIVATED.fetch_add(1, Relaxed);
+    }
+}
+
+/// Takes a closed recording from its wrapper. Only the old backing mode
+/// acquires a replacement at this point. A later submission of the same
+/// (already taken) recording used to run the empty replacement, not the
+/// transferred work. Materialize that empty list only if it is submitted:
+/// removing it from the order could also remove a Run/flight, and break
+/// queue waits, joins, flight counts or signals tied to that submission.
+#[cfg(windows)]
+fn take_for_submission(list: &mut List) -> Option<crate::host::HostList> {
+    if list.backing == ListBacking::LazyThinBack {
+        if let Some(host) = list.host.take() {
+            LAZY_BACK_DETACHED.fetch_add(1, Relaxed);
+            return Some(host);
+        }
+        let host = fresh_list().unwrap_or_else(|| {
+            crate::host::fail(format_args!("no host command list for an empty thin resubmission"))
+        });
+        host.close();
+        LAZY_BACK_EMPTY_REPEAT.fetch_add(1, Relaxed);
+        return Some(host);
+    }
+    let fresh = fresh_list()?;
+    // The title's next call on its list is a reset, which finds it open
+    // (or wants it closed).
+    fresh.leave_open();
+    let host = list.host.replace(fresh)?;
+    // If submitted again without a reset, the replacement runs closed, empty.
+    host.close_if_left_open();
+    Some(host)
+}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are reset and
@@ -446,8 +552,7 @@ pub(crate) fn cut_list(this: This) -> bool {
 pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
-/// and leaves each list a new, closed host list for its next reset, as
-/// [`detach`] does. What comes back is in the order the queue runs it: a
+/// as [`detach`] does. What comes back is in the order the queue runs it: a
 /// new entry starts at every part that has waits; host lists without
 /// waits join the entry before them. The list's upload memory and draw
 /// state (its dynamic descriptor slots) go with its last part, which runs
@@ -477,20 +582,12 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which finds it so (or wants it closed).
-        fresh.leave_open();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = take_for_submission(list) else {
             continue;
         };
-        // (Submitted again without a reset: it runs closed, empty.)
-        host.close_if_left_open();
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
@@ -538,8 +635,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 }
 
 /// Takes the host sides of submitted lists (each once, however often the
-/// submission names it) and leaves each list a new, closed host list for
-/// its next reset: what was taken, and which of them run in what order.
+/// submission names it): what was taken, and which of them run in what
+/// order. Only legacy backings keep a replacement for their next reset.
 #[cfg(windows)]
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     let mut taken: Vec<(This, Detached)> = Vec::new();
@@ -552,28 +649,15 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which finds it so (or wants it closed).
-        fresh.leave_open();
-        let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
-        let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
-                continue;
-            };
-            // (Submitted again without a reset: it runs closed, empty.)
-            host.close_if_left_open();
-            let uploads =
-                std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
-            let mut state =
-                std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
-            state.slots_at(1);
-            (host, uploads, state)
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let Some(host) = take_for_submission(list) else {
+            continue;
         };
+        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+        state.slots_at(1);
         order.push(taken.len());
         taken.push((
             this,
@@ -662,20 +746,26 @@ fn new_list(
     object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
 }
 
-/// A list; with `thin` one whose calls are written down (it has no host list).
+/// A guest list or old thin backing; with `thin` its calls are written down.
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
+    #[cfg(windows)]
+    if thin {
+        return boxed_as(kind, pipeline, ListBacking::Thin);
+    }
     #[cfg(not(windows))]
     let _ = thin;
+    boxed_as(kind, pipeline, ListBacking::Direct)
+}
+
+fn boxed_as(kind: u32, pipeline: This, backing: ListBacking) -> Box<List> {
     let list = Box::new(List {
-        object: match (crate::device::newer(), thin) {
-            (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
-            (false, false) => Object::new(&LIST_FUNCTIONS),
+        object: match (crate::device::newer(), backing) {
             #[cfg(windows)]
-            (true, true) => Object::new(&NEWER_THIN_FUNCTIONS),
+            (true, ListBacking::Thin) => Object::new(&NEWER_THIN_FUNCTIONS),
             #[cfg(windows)]
-            (false, true) => Object::new(&THIN_FUNCTIONS),
-            #[cfg(not(windows))]
-            _ => Object::new(&LIST_FUNCTIONS),
+            (false, ListBacking::Thin) => Object::new(&THIN_FUNCTIONS),
+            (true, _) => Object::new(&NEWER_LIST_FUNCTIONS),
+            (false, _) => Object::new(&LIST_FUNCTIONS),
         },
         kind,
         put: [0; 5],
@@ -686,13 +776,17 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
-                None
-            }
-        }),
+        host: if backing == ListBacking::Direct {
+            crate::host::host().and_then(|h| match h.new_list() {
+                Ok(list) => Some(list),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no host command list");
+                    None
+                }
+            })
+        } else {
+            None
+        },
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
@@ -705,6 +799,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         gate: Vec::new(),
         #[cfg(windows)]
         thin: Default::default(),
+        #[cfg(windows)]
+        backing,
     });
     #[cfg(not(windows))]
     let _ = pipeline;
@@ -764,12 +860,26 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        let lazy = list.backing == ListBacking::LazyThinBack;
+        let host = if lazy {
+            // Unlike host_list(), host_list_held() does not change the mark
+            // set by leave_open() on a newly claimed open, empty list.
+            Some(host_list_held(this).unwrap_or_else(|| {
+                crate::host::fail(format_args!(
+                    "a thin recording reset without claiming a host command list"
+                ))
+            }))
+        } else {
+            host_list(this)
+        };
+        with_state_on(host, this, |host, state| {
+            host.reset();
+            if lazy {
+                host.title_call();
+            }
+            state.reset(pipeline);
+        });
     }
-    #[cfg(windows)]
-    with_state(this, |host, state| {
-        host.reset();
-        state.reset(pipeline);
-    });
     crate::pipeline::bound(pipeline);
     #[cfg(not(windows))]
     let _ = this;
@@ -2521,6 +2631,121 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn thin_lazy_back_uses_the_direct_vtable_without_a_host_list() {
+        let front = boxed(0, std::ptr::null(), true);
+        let back = make_thin_back(0);
+        assert!(front.backing == ListBacking::Thin);
+        assert!(back.backing == ListBacking::LazyThinBack);
+        assert!(front.host.is_none() && back.host.is_none());
+
+        type Close = extern "system" fn(This) -> HRESULT;
+        let close_slot = |list: &List| slot::<Close>(std::ptr::from_ref(&list.object), 0x48);
+        assert!(std::ptr::fn_addr_eq(close_slot(&back), close as Close));
+        assert!(!std::ptr::fn_addr_eq(close_slot(&front), close as Close));
+    }
+
+    #[cfg(windows)]
+    fn begin_lazy(list: &mut List, kind: u32) -> This {
+        activate_thin_back(list, kind);
+        let this: This = std::ptr::from_mut(list).cast_const().cast();
+        let allocator: This = std::ptr::NonNull::<Object>::dangling().as_ptr().cast_const();
+        assert_eq!(reset(this, allocator, std::ptr::null()), S_OK);
+        assert_eq!(list_type(this), kind);
+        this
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn thin_lazy_detach_transfers_the_recording_not_a_replacement() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("no D3D12 device; skipping the thin-back transfer fixture");
+            return;
+        };
+        let mut back = make_thin_back(0);
+        assert!(back.host.is_none());
+        let this = begin_lazy(&mut back, 1);
+        let mut value = 0u32;
+        defer_write(this, (&raw mut value) as u64, Written::Value(23), 4);
+        assert!(!allocate_upload(this, 16, 16).is_null());
+        assert_eq!(close(this), S_OK);
+
+        let (recorded, order) = detach(&[this, this]);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(order, [0, 0]);
+        assert_eq!(recorded[0]._uploads.len(), 1);
+        assert!(back.host.is_none());
+        assert!(back.uploads.lock().unwrap().is_empty());
+
+        // Another submission of the same recording ran an empty host list
+        // before this change, even when it named that list twice.
+        let (empty, order) = detach(&[this, this]);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(order, [0, 0]);
+        assert!(empty[0]._uploads.is_empty());
+        assert!(back.host.is_none());
+
+        // Reacquire for another recording and let the wrapper go before
+        // sending the original recording: Detached owns it completely.
+        let next = begin_lazy(&mut back, 0);
+        assert_eq!(close(next), S_OK);
+        drop(back);
+
+        host.execute_sync_internal(empty[0].host());
+        assert_eq!(value, 0);
+        host.execute_sync_internal(recorded[0].host());
+        assert_eq!(value, 23);
+        value = 0;
+        host.execute_sync_internal(empty[0].host());
+        assert_eq!(value, 0, "the empty resubmission must not replay the write");
+        eprintln!("D3D12 thin-back transfer and empty resubmission exercised");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn thin_lazy_detach_parts_keeps_waits_and_dedup_order() {
+        let Some(_host) = crate::host::host() else { return };
+        let mut waited = make_thin_back(0);
+        let mut plain = make_thin_back(0);
+        let a = begin_lazy(&mut waited, 0);
+        let b = begin_lazy(&mut plain, 0);
+        let mut value = 0u32;
+        let before = ValueWait {
+            address: (&raw mut value) as u64,
+            comparison: 3,
+            reference: 0,
+            wide: false,
+        };
+        let after = ValueWait { reference: 1, ..before };
+        cut(a, before);
+        defer_write(a, before.address, Written::Value(1), 4);
+        cut(a, after);
+        assert_eq!(close(a), S_OK);
+        assert_eq!(close(b), S_OK);
+        assert!(cut_list(a));
+
+        let parts = detach_parts(&[a, b, b, a]);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].0.len(), 1);
+        assert_eq!(parts[0].0[0].reference, 0);
+        assert_eq!(parts[0].1.len(), 1);
+        assert_eq!(parts[0].2, [0]);
+        assert_eq!(parts[1].0.len(), 1);
+        assert_eq!(parts[1].0[0].reference, 1);
+        assert_eq!(parts[1].1.len(), 2);
+        assert_eq!(parts[1].2, [0, 1, 1]);
+        assert!(!cut_list(a));
+        assert!(waited.host.is_none() && plain.host.is_none());
+
+        let repeat = detach_parts(&[a, a]);
+        assert_eq!(repeat.len(), 1);
+        assert!(repeat[0].0.is_empty());
+        assert_eq!(repeat[0].1.len(), 1);
+        assert_eq!(repeat[0].2, [0, 0]);
+        assert!(waited.host.is_none());
     }
 
     /// An offset near `u64::MAX` must not overflow and write outside the
