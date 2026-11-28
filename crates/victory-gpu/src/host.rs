@@ -1061,6 +1061,28 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn relay_fetch_growth_releases_completed_storage_before_allocating() {
+        use std::rc::Rc;
+        let old = Rc::new(());
+        let released = Rc::downgrade(&old);
+        let mut slot = Some((old, 0, 32 << 20));
+        let needed = 34_088_066;
+        let grown = super::grow_relay_fetch(&mut slot, needed, |size| {
+            assert!(released.upgrade().is_none());
+            assert!(size >= needed && size < needed + (64 << 10));
+            Some((Rc::new(()), 0))
+        });
+        assert_eq!(grown, Some((32 << 20, 34_144_256)));
+        assert_eq!(super::grow_relay_fetch(&mut slot, needed, |_| panic!("fits")), None);
+        let released = Rc::downgrade(&slot.as_ref().unwrap().0);
+        assert!(super::grow_relay_fetch(&mut slot, 64 << 20, |_| {
+            assert!(released.upgrade().is_none());
+            None
+        }).is_some());
+        assert!(slot.is_none());
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -3900,6 +3922,48 @@ struct RelayFetch {
     had: crate::land::Had,
 }
 
+/// A completed fetch's buffer is scratch: its bytes have already been merged.
+/// Drop it before committing a larger buffer instead of keeping both alive at
+/// the peak. Return the old and requested capacities for the growth log.
+fn grow_relay_fetch<T>(
+    slot: &mut Option<(T, usize, u64)>,
+    needed: u64,
+    make: impl FnOnce(u64) -> Option<(T, usize)>,
+) -> Option<(u64, u64)> {
+    let old = slot.as_ref().map_or(0, |b| b.2);
+    if needed <= old {
+        return None;
+    }
+    let size = needed.next_multiple_of(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64);
+    drop(slot.take());
+    *slot = make(size).map(|(buffer, data)| (buffer, data, size));
+    Some((old, size))
+}
+
+fn wait_relay_fetch(fence: &ID3D12Fence, sent: u64, event: HANDLE) -> windows::core::Result<()> {
+    use windows::Win32::Foundation::{E_FAIL, WAIT_FAILED, WAIT_OBJECT_0};
+    // SAFETY: the fence is signalled on the fetch's own queue, and the event
+    // belongs to this landing thread. An event alone is not a completed copy:
+    // the removed-device sentinel also wakes its waiters.
+    unsafe {
+        fence.SetEventOnCompletion(sent, event)?;
+        #[cfg(feature = "diagnostics")]
+        let _card = crate::timeline::card_wait(None);
+        let result = WaitForSingleObject(event, INFINITE);
+        if result == WAIT_FAILED {
+            return Err(windows::core::Error::from_thread());
+        }
+        if result != WAIT_OBJECT_0 {
+            return Err(windows::core::Error::new(E_FAIL, "unexpected relay fetch wait result"));
+        }
+        let completed = fence.GetCompletedValue();
+        if completed < sent || completed == u64::MAX {
+            return Err(windows::core::Error::new(E_FAIL, "relay fetch fence did not confirm completion"));
+        }
+    }
+    Ok(())
+}
+
 /// The thread that lands flights ([`relay`]): as soon as the card has run
 /// the first flights of the line it takes them, with what follows them,
 /// and does what they left to do ([`Host::relay_land`]); else it waits for
@@ -5284,9 +5348,11 @@ impl Host {
         let Some(f) = fetch.as_mut() else {
             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
         };
-        if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
-            let size = total.next_multiple_of(16 << 20);
-            f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+        let growth = grow_relay_fetch(&mut f.buffer, total, |size| {
+            self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize))
+        });
+        if let Some((released, requested)) = growth {
+            tracing::info!(needed = total, released, requested, allocated = f.buffer.is_some(), "resizing completed relay fetch scratch");
         }
         let Some((buffer, data, _)) = f.buffer.clone() else {
             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
@@ -5318,10 +5384,7 @@ impl Host {
                     queue.ExecuteCommandLists(&lists);
                     queue.Signal(&fence, sent)?;
                     meanwhile();
-                    fence.SetEventOnCompletion(sent, event)?;
-                    #[cfg(feature = "diagnostics")]
-                    let _card = crate::timeline::card_wait(None);
-                    WaitForSingleObject(event, INFINITE);
+                    wait_relay_fetch(&fence, sent, event)?;
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -5333,10 +5396,7 @@ impl Host {
                 self.card_sent();
                 self.queue.Signal(&fence, sent)?;
                 meanwhile();
-                fence.SetEventOnCompletion(sent, event)?;
-                #[cfg(feature = "diagnostics")]
-                let _card = crate::timeline::card_wait(None);
-                WaitForSingleObject(event, INFINITE);
+                wait_relay_fetch(&fence, sent, event)?;
                 Ok(after)
             })()
         };
