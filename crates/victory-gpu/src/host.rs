@@ -2748,8 +2748,10 @@ static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atom
 /// `completed`: everything ahead of the first flight it has not run. A
 /// later flight never lands before an earlier one, and what follows a
 /// flight (its bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<u64>], completed: u64) -> usize {
-    line.iter().position(|f| f.is_some_and(|f| f > completed)).unwrap_or(line.len())
+/// A removed device's fence reports `u64::MAX`, not progress.
+fn landable(line: &[Option<u64>], completed: u64) -> Option<usize> {
+    (completed != u64::MAX)
+        .then(|| line.iter().position(|f| f.is_some_and(|f| f > completed)).unwrap_or(line.len()))
 }
 
 /// For one plan of copies in the card's memory, with [`relay`]: `flags`
@@ -2778,17 +2780,18 @@ mod relay_tests {
     fn flights_land_in_the_order_they_were_sent() {
         // Flight (fence 5), its write, a signal, flight (fence 6), its write.
         let line = [Some(5), None, None, Some(6), None];
-        assert_eq!(landable(&line, 4), 0);
-        assert_eq!(landable(&line, 5), 3);
-        assert_eq!(landable(&line, 6), 5);
-        assert_eq!(landable(&line, u64::MAX), 5);
+        assert_eq!(landable(&line, 4), Some(0));
+        assert_eq!(landable(&line, 5), Some(3));
+        assert_eq!(landable(&line, 6), Some(5));
+        assert_eq!(landable(&line, u64::MAX), None);
         // Signals with no flight ahead land at once; behind one they wait.
-        assert_eq!(landable(&[None, None], 0), 2);
-        assert_eq!(landable(&[None, Some(9), None], 8), 1);
-        assert_eq!(landable(&[], 3), 0);
+        assert_eq!(landable(&[None, None], 0), Some(2));
+        assert_eq!(landable(&[None, None], u64::MAX), None);
+        assert_eq!(landable(&[None, Some(9), None], 8), Some(1));
+        assert_eq!(landable(&[], 3), Some(0));
         // After the first three landed, the rest when its turn comes.
-        assert_eq!(landable(&line[3..], 5), 0);
-        assert_eq!(landable(&line[3..], 6), 2);
+        assert_eq!(landable(&line[3..], 5), Some(0));
+        assert_eq!(landable(&line[3..], 6), Some(2));
     }
 
     /// A piece flagged under one range of a plan is fetched under every
@@ -3998,7 +4001,13 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
-                let n = landable(&fences, completed);
+                let Some(n) = landable(&fences, completed) else {
+                    let flights = fences.iter().filter(|f| f.is_some()).count();
+                    // No slots, writes, readbacks or signals may be retired on
+                    // the removal sentinel. Report outside the line lock.
+                    drop(line);
+                    fail(format_args!("host relay fence reports device removal with {flights} unretired flights"));
+                };
                 if n == 0 {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or(0));
