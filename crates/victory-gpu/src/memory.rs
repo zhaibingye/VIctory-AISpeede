@@ -95,8 +95,46 @@ mod arena_source;
 const COPIES: u32 = (1 << 12) - 1;
 /// A directory page.
 const PAGE: u64 = 1 << 16;
-/// An arena's bytes.
+/// An ordinary arena's capacity. After a failed request, smaller arenas
+/// can use the same layout: the directory encodes a copy and byte offset,
+/// not an arena index with a fixed stride.
 const ARENA: u64 = 64 << 20;
+const ARENA_FALLBACK: [u64; 2] = [16 << 20, 4 << 20];
+
+fn arena_fallback() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ARENA_FALLBACK").is_some_and(|value| value == "1"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArenaAddError {
+    Source,
+    Buffer,
+    Descriptor,
+}
+
+/// Try the usual extent first. Retry a storage failure at smaller sizes,
+/// not a descriptor failure: smaller buffers would still need a number.
+fn grow_arena(
+    available_pages: usize,
+    fallback: bool,
+    mut add: impl FnMut(u64) -> Result<(), ArenaAddError>,
+) -> Option<u64> {
+    let primary = available_pages.min((ARENA / PAGE) as usize) as u64 * PAGE;
+    if primary == 0 {
+        return None;
+    }
+    let smaller = ARENA_FALLBACK.into_iter().filter(|&len| fallback && len < primary);
+    for len in std::iter::once(primary).chain(smaller) {
+        match add(len) {
+            Ok(()) => return Some(len),
+            Err(ArenaAddError::Descriptor) => break,
+            Err(ArenaAddError::Source | ArenaAddError::Buffer) => {}
+        }
+    }
+    None
+}
+
 /// What is compared at a time.
 const PIECE: usize = 4096;
 /// Pages held, at most (3 GiB).
@@ -622,25 +660,51 @@ impl Memory {
         age
     }
 
-    /// Another arena's pages.
+    /// Another arena's pages. Older arenas never move and a new arena is
+    /// not made visible until all its allocations and its number exist.
     fn another(&mut self) -> bool {
-        let Some(reservation) = crate::upload::Reservation::new(ARENA as usize) else {
-            return false;
+        let remaining = MOST.saturating_sub(self.pages.len() + self.free.len());
+        let fallback = arena_fallback();
+        let mut attempts = 0;
+        let added = grow_arena(remaining, fallback, |len| {
+            attempts += 1;
+            self.add_arena(len)
+        });
+        if let Some(len) = added
+            && attempts > 1
+        {
+            tracing::info!(bytes = len, attempts, free_pages = self.free.len(), "title memory by address: smaller arena published after allocation failure");
+        }
+        added.is_some()
+    }
+
+    fn add_arena(&mut self, len: u64) -> Result<(), ArenaAddError> {
+        debug_assert!(len > 0 && len <= ARENA && len.is_multiple_of(PAGE));
+        let Some(reservation) = crate::upload::Reservation::new(len as usize) else {
+            if arena_fallback() {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static FAILURES: AtomicU64 = AtomicU64::new(0);
+                let n = FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::warn!(bytes = len, failures = n, "title memory by address: CPU arena reservation failed");
+                }
+            }
+            return Err(ArenaAddError::Source);
         };
-        let Some(backing) = crate::shadow::by_address(reservation.address() as u64, ARENA) else {
-            note_unpublished_backing(ARENA, "arena buffer");
-            return false;
+        let Some(backing) = crate::shadow::by_address(reservation.address() as u64, len) else {
+            note_unpublished_backing(len, "arena buffer");
+            return Err(ArenaAddError::Buffer);
         };
         let Some(n) = self.number(backing.shadow().clone()) else {
-            note_unpublished_backing(ARENA, "arena descriptor");
-            return false;
+            note_unpublished_backing(len, "arena descriptor");
+            return Err(ArenaAddError::Descriptor);
         };
         let at = reservation.keep();
         drop(backing.publish());
         self.arenas.push((n, at));
-        // The lowest first.
-        self.free.extend((0..(ARENA / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
-        true
+        // The lowest first, exactly the pages physically allocated.
+        self.free.extend((0..(len / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
+        Ok(())
     }
 
     /// `page` is held at `at` in the arena that is `copy`.
@@ -1755,7 +1819,7 @@ mod dump {
         /// and the last frame, how often.
         pub(super) built: std::collections::BTreeMap<u64, (u64, u64, u64)>,
         /// The frame it is written at, and the copies.
-        due: Option<(u64, Vec<(ID3D12Resource, usize)>)>,
+        due: Option<(u64, Vec<(ID3D12Resource, usize, usize)>)>,
         done: bool,
     }
 
@@ -1815,10 +1879,10 @@ mod dump {
                     text += &format!("{:#x} {arena} {at:#x}\n", page * PAGE);
                 }
                 let _ = std::fs::write(folder.join("pages.txt"), text);
-                for (n, (_, data)) in copies.iter().enumerate() {
+                for (n, (_, data, len)) in copies.iter().enumerate() {
                     // SAFETY: a mapping of an arena's bytes; the copies ran
                     // frames ago.
-                    let bytes = unsafe { std::slice::from_raw_parts(*data as *const u8, ARENA as usize) };
+                    let bytes = unsafe { std::slice::from_raw_parts(*data as *const u8, *len) };
                     let _ = std::fs::write(folder.join(format!("arena-{n}.bin")), bytes);
                 }
                 tracing::info!(arenas = copies.len(), "title memory by address: the arenas are written out");
@@ -1832,16 +1896,17 @@ mod dump {
             let mut copies = Vec::new();
             for &(n, _) in &self.arenas {
                 let buffer = &self.copies[n].buffer;
-                let Some((to, data)) = host.shared_buffer(ARENA) else { break };
+                let (_, len) = self.copies[n].span();
+                let Some((to, data)) = host.shared_buffer(len) else { break };
                 // SAFETY: an open list; live buffers of those sizes. The list
                 // has not used the arena yet.
                 unsafe {
                     list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                    list.list.CopyBufferRegion(&to, 0, buffer, 0, ARENA);
+                    list.list.CopyBufferRegion(&to, 0, buffer, 0, len);
                     list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
                 }
                 list.keep(&to);
-                copies.push((to, data as usize));
+                copies.push((to, data as usize, len as usize));
             }
             self.dump.due = Some((self.frame + 12, copies));
         }
@@ -1851,6 +1916,67 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arena_storage_failure_can_retry_a_smaller_extent_without_exceeding_remaining_pages() {
+        let mut attempts = Vec::new();
+        assert_eq!(grow_arena(1024, true, |len| {
+            attempts.push(len);
+            if len > 4 << 20 { Err(ArenaAddError::Buffer) } else { Ok(()) }
+        }), Some(4 << 20));
+        assert_eq!(attempts, [64 << 20, 16 << 20, 4 << 20]);
+        assert_eq!(grow_arena(17, true, |len| {
+            assert_eq!(len, 17 * PAGE);
+            Ok(())
+        }), Some(17 * PAGE));
+        assert_eq!(grow_arena(0, true, |_| panic!("no capacity")), None);
+    }
+
+    #[test]
+    fn arena_descriptor_failure_and_disabled_fallback_do_not_retry() {
+        for (fallback, error) in [(true, ArenaAddError::Descriptor), (false, ArenaAddError::Source)] {
+            let mut count = 0;
+            assert_eq!(grow_arena(1024, fallback, |len| {
+                assert_eq!(len, ARENA);
+                count += 1;
+                Err(error)
+            }), None);
+            assert_eq!(count, 1);
+        }
+    }
+
+    #[test]
+    fn native_arena_fallback_publishes_only_the_pages_it_backed() {
+        let Some(mut memory) = Memory::new() else {
+            eprintln!("no D3D12 by-address host; skipping native arena fallback");
+            return;
+        };
+        let mut primary_failed = false;
+        let added = grow_arena(1024, true, |len| {
+            if len > 4 << 20 {
+                primary_failed = true;
+                return Err(ArenaAddError::Buffer);
+            }
+            memory.add_arena(len)
+        });
+        assert!(primary_failed);
+        assert_eq!(added, Some(4 << 20));
+        assert_eq!(memory.arenas.len(), 1);
+        let (copy, base) = memory.arenas[0];
+        assert_eq!(memory.copies[copy].span(), (base as u64, 4 << 20));
+        assert!(memory.copies[copy].width() >= 4 << 20);
+        assert_eq!(memory.free.len(), 64);
+        for i in 0..64 {
+            let title_page = 0x1_0000 + i;
+            let (owner, at) = memory.free.pop().unwrap();
+            assert_eq!((owner, at), (copy, base + (i * PAGE) as usize));
+            memory.hold(title_page, at, owner);
+            assert_eq!(memory.copy_of(title_page), Some(copy));
+            assert_eq!(memory.card_page(title_page).unwrap().1, i * PAGE);
+        }
+        assert!(memory.free.is_empty());
+        eprintln!("native arena fallback: 4 MiB backing and 64 valid directory entries");
+    }
 
     #[test]
     fn a_piece_takes_what_changed() {
