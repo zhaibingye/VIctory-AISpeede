@@ -1,23 +1,19 @@
 # VIctory-NVIDIA 对照与窄移植
 
-主要对照和更新／PR 优先参照改为 `trustno1-coder/VIctory-NVIDIA`，保留本项目及原 `arch/xss-buffer-sync` 历史，并非换成 NVIDIA 整树。`fxceless/victory-fork@368967f` 只留作历史对照。2026-11-29 核实 NVIDIA `main` 与 `v2026.11.29.01` 均为 `829188e969ffd2907e5867c5d9aca29bd91cb1b6`。未修改参照单独离线编译：`cargo build --locked --offline --target x86_64-pc-windows-msvc --release -p victory --features blake3/pure`。原日志、图像、存档以及其他试验包只保留在本机；已授权公开的本轮版本见下方发布记录。每次使用独立配置、应用缓存、存档副本及临时目录；应用缓存为空，系统驱动缓存未清。原始九文件存档未变。
+主要对照和更新／PR 优先参照改为 `trustno1-coder/VIctory-NVIDIA`，保留本项目及原 `arch/xss-buffer-sync` 历史，并非换成 NVIDIA 整树。`fxceless/victory-fork@368967f` 只留作历史对照。2026-11-29 核实 NVIDIA `main` 与 `v2026.11.29.01` 均为 `829188e969ffd2907e5867c5d9aca29bd91cb1b6`。未修改参照单独离线编译：`cargo build --locked --offline --target x86_64-pc-windows-msvc --release -p victory --features blake3/pure`。原日志、图像、存档以及其他试验包只保留在本机；已公开的版本及哈希见[发布记录](releases.md)。各轮使用独立配置、应用缓存、存档副本及临时目录；除明确标记的复用缓存轮次外，应用缓存为空，系统驱动缓存未清。原始九文件存档未变。
 
 ## 保留 BVH 的修复与复测、默认回退
 
 - NVIDIA `b03c8817` 的思路移入架构分支：`8fd25af0` 从闲置 scratch 池脱离条目和账本，再在锁外释放；`128ee0a5` 只在 Windows 提交因资源耗尽失败且确实释放了闲置 scratch 后重试一次，池繁忙不等，在途资源不退役。测试覆盖原始错误保留、无可回收资源及正确跳过重试。各次实际运行未观察到成功重试，不能归因现场结果。
 - NVIDIA `49269a79` 的同址 BVH 替换修复移入架构分支 `721bd45e`。新旧压缩结构的相交页保留原目录和 GPU arena 槽；共享所有者不误减；缩短结构留下的旧尾页等替换提交完成再由原扫路径归还。`417ddd9` 的实机 D3D12 用例明确禁止无设备静默跳过，验证非单调槽序、共享页、未对齐端点、真实映射中的有效字节及归还边界。不等同游戏所有跨队列与目录快照组合都验收通过。
 - 以上移植后的 `417ddd960c4ba785fa40528ae22c3ece86ced577`，本地 `beta.0.1.19`，EXE SHA-256 `fd32b681880349b8c59a4586cb46f65d20d9692da9dfcbcad2bfb358f370b558`：受控 Series S `play` 明确 `VICTORY_BVH_BUILDER=1`、DLSS/帧生成关。确认账户提示后按 A。日志确认实际运行构建器，约 **+78.1 s** 后宿主状态前导列表申请报 `E_OUTOFMEMORY` (`0x8007000E`)，进程退出。私有提交峰值 **19,917 MiB**，末次物理／提交余量 **956/513 MiB**。未确认进入可操作场景；隔离档有变化不作检查点。不与不同阶段的旧失败峰值排名。
-- 因此 `beta.0.1.20` 起本项目 `play`、裸 EXE 和新版 CMD 共用的预设**默认不启用 BVH**。原 F1 保存项和显式 `victory.exe play --set VICTORY_BVH_BUILDER=1` 保留；`--set ...=0` 可覆盖已保存的开。`scripts/play.ps1 -RayTracing` 仍可显式开。水面光照开关未撤。已有光追实验继续可显式复验，这不是等画质性能收益，也不满足光追高压验收。
+- 因此 `beta.0.1.20` 起本项目 `play`、裸 EXE 和新版 CMD 共用的预设**默认不启用 BVH**。原 F1 保存项和显式 `victory.exe play --set VICTORY_BVH_BUILDER=1` 保留；`--set ...=0` 可覆盖已保存的开。`scripts/play.ps1 -RayTracing` 仍可显式开。`.20` 当时仍强制开启水体光照；`.24` 则恢复引擎默认，与 BVH 开关分开。已有光追实验继续可显式复验，这不是等画质性能收益，也不满足光追高压验收。
 
 ## 宿舍可控与脸部修复
 
 `7a52e57`（`beta.0.1.20`）默认不启用 BVH，经受控 `play` 在 +210 s 进入宿舍，镜头和移动响应，但人物有头发和浮动的眼牙、缺面部。出问题轮次中，头部变形映射用的计算管线在首次绑定后约 **159 ms** 才创建成功；不能只由这个差值断言每次都丢了同一个 dispatch。源码中没有 NVIDIA 的 LDS bounds 实现，不按相同症状照搬对该检查的豁免。挑选 NVIDIA 已给单次头部映射生产者前移的 `3a9f195b`，`ffe0bb2`（主线 `851d632d`）复用现有首场景生产者机制，在创建时优先编译、沿用该类首次调度的等待策略，不取消渲染或替换游戏数据。
 
 `ffe0bb27c2eec1f376dfb8f532eefac2dda0a72e` 本地 `beta.0.1.21`，EXE SHA-256 `fcb4decfb6b7f41efef52c937b863e62e0d484d6d6cd5a7d48f9a0f9561eed97`。含真实设备 BVH 夹具和入口在内，定向测试 26 项通过。受控 `play` 中管线在首次绑定前约 **93.2 s** 创建成功；+210 s 核对同一宿舍，之后分别转镜头、后退和横移，拍到面部及皮肤连续渲染，录像未开。窗前 +220～256 s（未输入段）的 **7** 份周期报告中位 **9.2 FPS / 108.9 ms**；按 A 后前 210 s 采样私有峰值 **17,317 MiB**，不是该 FPS 时间窗的内存峰值。随后用同一构建真实启动 `Play-VIctory.cmd`，只在隔离偏好里关闭 DLSS 和帧生成、设 FPS 上限与测试输入；没有写入 BVH 开关。约 +210 s 再次进同一宿舍，面部正常，确认右转镜头和走动。两轮由测试者结束，不记为崩溃；隔离存档未重载验证，不当作可用检查点。不声明整条路线的所有材质、遮挡及光照都已验证。
-
-## 公开预发布
-
-[`v0.1.21-beta`](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.21-beta) 只指向上述已验证源码 `ffe0bb27c2eec1f376dfb8f532eefac2dda0a72e`，标记为 GitHub 预发布，不设为 Latest。公开下载的 ZIP SHA-256 为 `2600e2d690cb8fb35d8a5779cc5f91a8ced82e0246d6d37a6fd995344fb3f2ba`；下载后已核对档案只含 EXE、CMD、中文 README、许可、构建元数据和校验文件，且 EXE 是原测试二进制。线上 `main` 的 `e1e856f3` 只更新中文使用教程。该 Release 后按用户要求被 `.24` 替换，旧下载已移除；源码标签和本地包保留。
 
 ## 未修改对照的本机兼容性阻塞
 
@@ -33,7 +29,7 @@ NVIDIA `4dcd6460` 的 `TEAM_FAST` 依赖后台线程在先前航班落地后读�
 
 ## 统一 `play` 和 `run`（本地 beta.0.1.23）
 
-`a2097fdc63768675038c58bc6bd8abfffe907e84`，EXE SHA-256 `0cbd9a78873fd319fa165bc1eb349e08d1d545640bd66fcc3761c86777abacbc`。正常 `run --execute` 调用与 `play` 相同的 `prepare`、图形选项和 F1 配置。保留仅绑定的 `run`、运行时调试参数以及旧设置显式入口 `run --execute --engine-defaults`；使用自定义 loader 参数或向游戏传参的 `run` 不允许 F1 自动重启并丢失这些参数。`scripts/play.ps1` 也委托 `play`，仅翻译脚本的显式覆盖，不再维护另一份默认表。公开 `.21` 不变。
+`a2097fdc63768675038c58bc6bd8abfffe907e84`，EXE SHA-256 `0cbd9a78873fd319fa165bc1eb349e08d1d545640bd66fcc3761c86777abacbc`。正常 `run --execute` 调用与 `play` 相同的 `prepare`、图形选项和 F1 配置。保留仅绑定的 `run`、运行时调试参数以及旧设置显式入口 `run --execute --engine-defaults`；使用自定义 loader 参数或向游戏传参的 `run` 不允许 F1 自动重启并丢失这些参数。`scripts/play.ps1` 也委托 `play`，仅翻译脚本的显式覆盖，不再维护另一份默认表。`.23` 未发布，当时公开版仍是 `.21`。
 
 同一 EXE、同一隔离存档种子、独立冷应用缓存、1 MiB 准入、BVH/DLSS/帧生成关闭、30 FPS 上限。按 A 后 +326～380 s 核对窗前、不移动，以下是周期报告中位数及该窗口内采样私有提交峰值：
 
@@ -52,6 +48,17 @@ NVIDIA `4dcd6460` 的 `TEAM_FAST` 依赖后台线程在先前航班落地后读�
 
 `6e62335a529a312d9cd2f1ea38f3e3dfe4060afe`，EXE SHA-256 `cd94f3797f86f1b11a0ad403bfd07ec4da05848e2e148e600e88a5afb9cbfe77`：保留共享入口、F1 和 `--set`，撤掉预设对命令录制、缓冲、纹理和照明的一组强制设置。空 F1 文件时不主动启用 DLSS/BVH/帧生成，未指定帧率时跟游戏请求。显式 `--dlss off` 优先于 F1 已保存的 DLSS 选择；没有清理真实用户文件。定向用例共 28 项通过。
 
+无旧 F1 设置、无显式覆盖时，主要变化如下。完整旧表见 `a2097fdc:apps/victory/src/play.rs` 的 `SETTINGS`；撤掉赋值不表示引擎默认等于关。
+
+| 设置 | `.23` 普通入口 | `.24` 普通入口（渲染默认同旧 `run`） |
+|---|---|---|
+| 命令录制与缓冲 | `THIN=1`、`CARD_STEPS=2`、`RELAY=2`、`RELAY_COPY=1` | 常规录制，`CARD_STEPS` 关闭；Relay 仍默认第 2 档，取回走绘制队列 |
+| 内存视图和纹理 | `SOFT_VIEWS=copies`、`UPLOAD_AHEAD=1`、`TEXTURE_NO_WAIT=1` 等 | 不启用这些强制覆盖，走常规视图及纹理上传、等待 |
+| 光照、深度和 pass | 强制水体光照；估算环境光、雾限制和反射；启用 `EARLY_DEPTH=1`，按 `LEAVE_OUT` 排除热浪及贴花整理 | 不套这组光照替代或额外深度转换；不按旧名单排除 pass。32-lane GPU 缺省仍跳过两个特定水体光照 pass |
+| NVIDIA 与帧率 | SDK 可用时默认请求 DLSS Quality 和帧生成待命，启动器默认给约 1000 FPS 的上限（菜单显示不限） | 不默认请求 DLSS 或帧生成，不设覆盖时由游戏请求帧间隔 |
+
+这次未改变空设置下 BVH 关闭、1 MiB 显存缓冲准入的行为。`.23` 到 `.24` 不是单变量匹配，不依据此表指定黑屏原因。
+
 同一 `.24` EXE、隔离存档种子、1 MiB、30 FPS 上限、关闭 BVH/DLSS/帧生成，捕捉按 A 后多个时点的单帧：
 
 | 入口／缓存 | 过场可见性（采样时点，不是连续计时） | 首个确认的宿舍画面 |
@@ -62,4 +69,4 @@ NVIDIA `4dcd6460` 的 `TEAM_FAST` 依赖后台线程在先前航班落地后读�
 
 前两轮都从空应用缓存开始；系统驱动缓存并非独立或可重置，三轮也不是交错复测。按 A 后 +45～170 s 的周期日志中，冷 `play` 的“正在制作”管线数中位 668，每帧约 1,955 个因无宿主管线而丢弃的 Draw/Dispatch；冷 `--engine-defaults` 和复用缓存 `play` 的对应中位为 0、约 1,488／971。三轮区间包含不同过场阶段，**这些数字只支持优先排查冷启动所缺的管线，不证明全部黑屏由管线编译造成**。复用缓存和旧入口都还可见宿舍局部紫色块，不能当作画面修复；也不应为了掩盖材质错误默认改色或跳过渲染。原始存档未变，原始画面不入仓。
 
-经用户授权，将已验证的同一 EXE 发布为 [`v0.1.24-beta`](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.24-beta)，标记为预发布（不是 Latest）。下载后核对 ZIP SHA-256 `c3ebdcf1fbef24008984394f3e7e80ed2b5f0ff4864e37d4c586b4561d8342a4`、内含 EXE 哈希和六文件白名单。先更新公开 README 的中文教程和下载入口，再删除 `.21` 的 GitHub Release；无关历史预览、本地包及用户存档未动。
+**后续定位顺序（未验证的判断）：** 先找黑屏时缺失的关键宿主管线，区分等待编译、创建失败和主动排除；将首次绑定、丢绘、实际提交与送显对齐。缓存复用只说明减少冷启动管线工作值得排查，不能判定 `play` 命令、BVH 或某个快速开关是根因。等过场可见后再把紫色材质作为独立症状检查；尚无证据认定读到了旧纹理、旧光照数据或未构建 BVH。发布使用的正是上述 EXE，版本与校验见[发布记录](releases.md#当前下载beta0124)。

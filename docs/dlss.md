@@ -1,8 +1,8 @@
 # DLSS and DLSS Frame Generation (NVIDIA Streamline)
 
-This upstream technical note includes historical Series X observations. The current launcher supports Series S only; the Series X launch recipes below no longer apply.
+This upstream technical note includes historical Series X observations. The current launcher supports Series S only; the Series X launch recipes below no longer apply. From `beta.0.1.24`, `play` and normal `run --execute` do not request DLSS or frame generation with clean F1 settings, even when the SDK is installed. Saved choices are still read. See [launcher settings](development.md#入口设置与排查) for overrides and the F1 bypass.
 
-Two switches, both off by default for direct `victory run`:
+Two engine switches, both off when unset:
 
 - `VICTORY_DLSS=1`: DLSS Super Resolution does the title's FidelityFX upscaling
   (its `ffxDispatch`), from the same colour, depth, motion vectors, exposure and

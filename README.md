@@ -25,7 +25,7 @@
 
 先取一个真实可操作帧，追踪 GPU 写过的大缓冲：谁写了哪些字节，下一位消费者是谁，最迟何时需要看到新值？若后续只由 GPU 使用，应让数据留在 GPU；若 CPU 或别名要读，必须在读取前同步。先量出可安全省掉的成本，再决定是否替换；收益上限不足就改查 GPU 执行或提交架构。详见[架构路线与交付条件](docs/development.md#架构路线与交付条件)。
 
-**正常入口：** `victory.exe play`、`victory.exe run <游戏入口> --execute`、双击 `victory.exe` 和新包的 `Play-VIctory.cmd` 共用一套 Series S 运行设置。 `run --execute --engine-defaults` 可显式跳过这套预设用于排查，`run` 不带 `--execute` 仍只检查加载。游戏不在 EXE 旁或当前目录时，可设 `VICTORY_GAME_DIR` 指向自己的游戏目录，或使用 `victory.exe play "<游戏可执行文件>"`。`beta.0.1.24` 改用原 `run` 的引擎渲染默认，不再强制套用旧 `play` 的快速预设。没有 F1 已保存设置时，BVH、DLSS 和帧生成默认关闭，水面走引擎默认；`--dlss off` 可覆盖已保存的 DLSS 设置。已有存档和缓存不动。冷启动过场仍可能黑屏，详见 [过场黑屏与回退实测](docs/nvidia-xss.md#过场黑屏与回退实测beta0124)。
+**正常入口：** `play`、普通 `run <游戏入口> --execute` 和双击都使用旧 `run` 的渲染默认，再应用已保存的 F1 设置和显式参数；不会自动跑开发测试或启用诊断采集。游戏不在 EXE 旁或当前目录时，可设 `VICTORY_GAME_DIR` 或给 `play` 传入游戏路径。排查时可用 `run --execute --engine-defaults` 绕过 F1、直接继承环境；不带 `--execute` 的 `run` 只检查加载。详见[入口设置与排查](docs/development.md#入口设置与排查)。
 
 **默认缓冲设置：** 新构建中，1 MiB 及以上的游戏缓冲可竞争显存预算，`run`、`play` 和双击一致。这个值不是分配块大小，也不提高显存总预算。显式设置（包括已有 F1 配置）仍优先。对标上游时双方使用相同门槛。
 
@@ -37,8 +37,8 @@
 
 源码从 [fxceless/victory-fork](https://github.com/fxceless/victory-fork) 的提交 [`6b3ce6ce54288df514585caa6880f91468c8bc54`](https://github.com/fxceless/victory-fork/commit/6b3ce6ce54288df514585caa6880f91468c8bc54) 起步，感谢 [VIctory](https://github.com/Marvisak/VIctory)、[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) 和各分支的贡献者。[Xenia](https://github.com/xenia-project/xenia) 只作思路参考，不合用就不用，也不是项目依赖。
 
-- [开发原则](docs/development.md)
-- [构建包版本命名](docs/development.md#构建包版本)
+- [开发原则](docs/development.md) · [项目记忆与接续顺序](MEMORY.md)
+- [发布记录与校验值](docs/releases.md) · [构建包版本命名](docs/development.md#构建包版本)
 - [游戏资料管理规则](docs/asset-policy.md)
 
 项目采用 GPL-3.0-or-later，见 [LICENSE](LICENSE)；例外见[资料管理规则](docs/asset-policy.md)。

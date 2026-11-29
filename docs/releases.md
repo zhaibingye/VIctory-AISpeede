@@ -1,0 +1,20 @@
+# 发布记录
+
+普通发布包和诊断包分开。公开附件与构建目录不是同一回事：发布只用指定版本的普通构建，不从包含存档、缓存和日志的运行目录打包。未经用户授权不发布、替换或下架。
+
+## 当前下载：beta.0.1.24
+
+- [GitHub 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.24-beta) · [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.24-beta/Victory-AISpeed-XSS-beta.0.1.24-windows-x64.zip)。未设为 Latest；不要用 GitHub 自动生成的 Source code 压缩包当启动器。
+- **源码标签** `v0.1.24-beta` → `6e62335a529a312d9cd2f1ea38f3e3dfe4060afe`（`arch/xss-buffer-sync`）。公开默认分支的中文下载教程更新于 `58db8471`；不是构建来源，本地开发主线没有推送。
+- **构建** `cargo build --locked --offline --target x86_64-pc-windows-msvc --release -p victory --features blake3/pure`。
+- **ZIP SHA-256** `c3ebdcf1fbef24008984394f3e7e80ed2b5f0ff4864e37d4c586b4561d8342a4`。
+- **EXE SHA-256** `cd94f3797f86f1b11a0ad403bfd07ec4da05848e2e148e600e88a5afb9cbfe77`。
+- 从公开下载复核了两层校验、源码标签和 ZIP 内六项：`victory.exe`、`Play-VIctory.cmd`、中文 `README.md`、`LICENSE`、`build-info.txt`、`SHA256SUMS.txt`。外附的 `SHA256SUMS.txt` 校验 ZIP，包内同名文件校验 EXE。
+- **行为**：`play`、双击和普通 `run --execute` 共用旧 `run` 的渲染默认与 F1 保存项；不再强制加载 `.23` 的快速预设或开发探针。`--engine-defaults` 是跳过 F1、直接继承调用环境的排查入口。
+- **验收范围**：本机宿舍转镜头和移动已确认；冷启动过场仍可能黑屏，局部材质仍可能异常。开启 BVH 的高压路线未通过，未证明等画质领先或 8 GB 及以上显卡无回退。见[过场黑屏与回退实测](nvidia-xss.md#过场黑屏与回退实测beta0124)。
+
+## 历史版本
+
+- **beta.0.1.21**：按用户要求，在 `.24` 公开下载与 README 链接确认后移除了旧 GitHub Release 和下载附件；保留[源码标签](https://github.com/zhaibingye/VIctory-AISpeede/tree/v0.1.21-beta)、本地包和存档。源码 `ffe0bb27c2eec1f376dfb8f532eefac2dda0a72e`，历史 ZIP SHA-256 `2600e2d690cb8fb35d8a5779cc5f91a8ced82e0246d6d37a6fd995344fb3f2ba`。当时公开包仍为旧 `play` 行为；兼容性证据见[宿舍可控与脸部修复](nvidia-xss.md#宿舍可控与脸部修复)。
+- **beta.0.1.23**：只在本机测试，把旧 `play` 快速预设应用到两个正常入口；因过场反馈和画面差异，`.24` 只保留入口统一。`.23` 未发布。
+- 更早的 [v0.1.0-xss-preview.43321ee](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.0-xss-preview.43321ee) 是独立的历史预览，此次替换未动。
