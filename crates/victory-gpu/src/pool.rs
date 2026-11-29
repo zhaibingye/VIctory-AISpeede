@@ -851,6 +851,9 @@ pub(crate) unsafe fn texture(
 }
 
 #[cfg(test)]
+mod staging_native;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
