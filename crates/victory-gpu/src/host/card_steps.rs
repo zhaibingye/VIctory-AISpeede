@@ -483,6 +483,34 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
     Ok(shadow)
 }
 
+/// The scheduler and the audit use the same description, including the actual
+/// source-read policy in `copy_blocked` (not just a VA overlap).
+fn describe(written: &[(usize, usize)], step: &Step) -> Option<Does> {
+    Some(match step {
+        &Step::Copy(dst, src, len) => Does::Copy { dst, src, len, asked: copy_blocked(written, dst, src, len).is_some() },
+        Step::Fill(_, src, len, to) => Does::Fill {
+            src: *src,
+            len: *len,
+            asked: read_blocked(written, *src, *len),
+            to: to.is_some(),
+        },
+        Step::Texture(staging) => {
+            let (at, len) = staging.memory();
+            Does::Read { from: at, to: at + len, asked: touches(written, at, at + len) }
+        }
+        &Step::Plane((at, len), _) => Does::Read {
+            from: at,
+            to: at.saturating_add(len),
+            asked: touches(written, at, at.saturating_add(len)),
+        },
+        &Step::Host(_, (from, to)) if from < to => Does::Read { from, to, asked: false },
+        Step::Refresh(shadow, at, len) => Does::Refresh { shadow: Arc::as_ptr(shadow) as usize, from: *at, to: *at + *len },
+        Step::Run(_) => Does::Run,
+        Step::Placed(p) => Does::placed(written, p.dst, p.src, p.len, p.uploads_source()),
+        Step::GpuWrite(..) | Step::Host(..) => return None,
+    })
+}
+
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write.
 fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
@@ -492,55 +520,89 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
     let mut steps = Vec::new();
     for list in runs {
         for (i, step) in list.deferred().copies.iter().enumerate() {
-            does.push(match step {
-                &Step::Copy(dst, src, len) => Does::Copy {
-                    dst,
-                    src,
-                    len,
-                    asked: copy_blocked(written, dst, src, len).is_some(),
-                },
-                Step::Fill(_, src, len, to) => Does::Fill {
-                    src: *src,
-                    len: *len,
-                    asked: read_blocked(written, *src, *len),
-                    to: to.is_some(),
-                },
-                Step::Texture(staging) => {
-                    let (at, len) = staging.memory();
-                    Does::Read {
-                        from: at,
-                        to: at + len,
-                        asked: touches(written, at, at + len),
-                    }
-                }
-                &Step::Plane((at, len), _) => Does::Read {
-                    from: at,
-                    to: at.saturating_add(len),
-                    asked: touches(written, at, at.saturating_add(len)),
-                },
-                &Step::Host(_, (from, to)) if from < to => Does::Read { from, to, asked: false },
-                Step::Refresh(shadow, at, len) => Does::Refresh {
-                    shadow: Arc::as_ptr(shadow) as usize,
-                    from: *at,
-                    to: *at + *len,
-                },
-                Step::Run(_) => Does::Run,
-                Step::Placed(p) => Does::placed(written, p.dst, p.src, p.len, p.uploads_source()),
-                Step::GpuWrite(..) | Step::Host(..) => continue,
-            });
-            steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
+            if let Some(d) = describe(written, step) {
+                does.push(d);
+                steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
+            }
         }
     }
     (does, steps)
 }
 
-/// Audit only: would the pure dependency planner accept this submission's
-/// blocked fills alone? No mapping lookup, GPU allocation, descriptor update
-/// or list edit. An accepted shape is not evidence that its bytes are valid.
+/// Audit only. `Ok(n)` counts chosen fills. Waiver counts describe the CPU
+/// copies whose initial source wait would be waived, even if the shape still
+/// refuses; no copy or bytes of work would be omitted.
+#[cfg(any(feature = "consumer-audit", test))]
+pub(super) struct FillShapes {
+    pub(super) original: Result<usize, &'static str>,
+    pub(super) without_copy_source: Result<usize, &'static str>,
+    pub(super) waived_copy_sources: usize,
+    pub(super) waived_copy_bytes: u128, // logical bytes, including repeated steps
+}
+
+/// Both stage-1 passes see the same ordered steps and joined writes. The second
+/// pass waives only the *request* to take a source-only blocked ordinary Copy;
+/// its CPU read and write remain visible to every check in `plan`.
 #[cfg(feature = "consumer-audit")]
-pub(super) fn fill_shape(written: &[(usize, usize)], runs: &[&HostList]) -> Result<usize, &'static str> {
-    let (steps, _) = does_of(written, runs);
-    plan(&steps, 1, false, &mut None).map(|p| p.len())
+pub(super) fn fill_shapes(written: &[(usize, usize)], runs: &[&HostList]) -> FillShapes {
+    fill_shapes_in(written, runs.iter().map(|list| list.deferred()))
+}
+
+#[cfg(any(feature = "consumer-audit", test))]
+fn fill_shapes_in(
+    written: &[(usize, usize)],
+    lists: impl IntoIterator<Item = impl std::ops::Deref<Target = Deferred>>,
+) -> FillShapes {
+    let mut does = Vec::new();
+    let mut unknown = false;
+    for list in lists {
+        for step in &list.copies {
+            // Do not feed wrapped/unknown intervals to the overlap predicates or
+            // either planner. Still count identifiable source edges on other steps.
+            let valid = |at: usize, len| at.checked_add(len).is_some();
+            let known = match *step {
+                Step::Copy(dst, src, len) => len == 0 || (src != 0 && dst != 0 && valid(src, len) && valid(dst, len)),
+                Step::Fill(_, at, len, _) | Step::Plane((at, len), _) | Step::Refresh(_, at, len) => valid(at, len),
+                Step::Texture(ref staging) => {
+                    let (at, len) = staging.memory();
+                    valid(at, len)
+                }
+                Step::Placed(ref p) => valid(p.src, p.len) && valid(p.dst, p.len),
+                Step::Host(_, (lo, hi)) => lo <= hi,
+                Step::GpuWrite(..) | Step::Run(_) => true,
+            };
+            if known {
+                does.extend(describe(written, step));
+            } else {
+                unknown = true;
+            }
+        }
+    }
+    compare_fill_shapes(written, &mut does, unknown)
+}
+
+#[cfg(any(feature = "consumer-audit", test))]
+fn compare_fill_shapes(written: &[(usize, usize)], does: &mut [Does], unknown: bool) -> FillShapes {
+    let shape = |steps: &[Does]| {
+        if unknown { Err("unknown step range") } else { plan(steps, 1, false, &mut None).map(|p| p.len()) }
+    };
+    let original = shape(does);
+    let (mut waived_copy_sources, mut waived_copy_bytes) = (0, 0);
+    for d in does.iter_mut() {
+        if let Does::Copy { dst, len, asked, .. } = d
+            && *asked
+            && !touches(written, *dst, *dst + *len)
+        {
+            // `asked` was recorded from source OR destination; with the entire
+            // destination clear this was a real source block. Do not re-query
+            // the live source-read policy between the two shape observations.
+            *asked = false;
+            waived_copy_sources += 1;
+            waived_copy_bytes += *len as u128;
+        }
+    }
+    let without_copy_source = if waived_copy_sources == 0 { original } else { shape(does) };
+    FillShapes { original, without_copy_source, waived_copy_sources, waived_copy_bytes }
 }
 
 /// With flights in the air: before which of `runs` the submission is cut so
@@ -1031,6 +1093,115 @@ mod tests {
 
     fn stuck(src: usize, len: usize) -> Does {
         Does::Fill { src, len, asked: false, to: false }
+    }
+
+    mod copy_source_counterfactual {
+        use super::*;
+
+        // Real Step::Copy/Fill classification, independent of the optional
+        // <=64 KiB title-write heuristic. No addresses are dereferenced.
+        const N: usize = 0x1_0001;
+        const S: usize = 0x10_0000;
+        const D: usize = 0x20_0000;
+        const F: usize = 0x30_0000;
+        const COPY: &str = "a buffer copy (VICTORY_CARD_STEPS=2 does it on the card)";
+
+        fn list(steps: impl IntoIterator<Item = Step>) -> Deferred {
+            let mut list = Deferred::default();
+            list.copies.extend(steps);
+            list
+        }
+
+        fn slot(src: usize) -> Step {
+            Step::Fill(0x40_0000, src, N, Some(FillTo::Slot(1, 3)))
+        }
+
+        #[test]
+        fn source_only_leaves_repeated_cpu_copies_in_place_and_takes_the_independent_fill() {
+            let copies = list([Step::Copy(D, S, N), Step::Copy(D, F, 0)]);
+            let fills = list([slot(F)]);
+            // A write exactly at the end of the destination does not block it.
+            let written = [(S, S + 1), (D + N, D + N + 1), (F, F + 1)];
+            let shapes = fill_shapes_in(&written, [&copies, &fills, &copies]);
+            assert_eq!(shapes.original, Err(COPY));
+            assert_eq!(shapes.without_copy_source, Ok(1));
+            assert_eq!((shapes.waived_copy_sources, shapes.waived_copy_bytes), (2, 2 * N as u128));
+        }
+
+        #[test]
+        fn destination_only_and_both_edges_still_refuse() {
+            let steps = list([Step::Copy(D, S, N), slot(F)]);
+            let writes = [(S, S + 1), (D + N - 1, D + N), (F, F + 1)];
+            for written in [&writes[..], &writes[1..]] {
+                let shapes = fill_shapes_in(written, [&steps]);
+                assert_eq!(shapes.original, Err(COPY));
+                assert_eq!(shapes.without_copy_source, Err(COPY));
+                assert_eq!((shapes.waived_copy_sources, shapes.waived_copy_bytes), (0, 0));
+            }
+        }
+
+        #[test]
+        fn taken_fill_reading_the_copied_destination_still_requires_the_copy() {
+            let copies = list([Step::Copy(D, S, N)]);
+            let fills = list([slot(D + N - 1)]);
+            // The fill is asked by a flight one byte past the copy, but also
+            // reads the last byte of its destination. Stage 1 cannot take the
+            // copy required by dependency closure, in either recorded order.
+            let written = [(S, S + 1), (D + N, D + N + 1)];
+            for lists in [[&copies, &fills], [&fills, &copies]] {
+                let shapes = fill_shapes_in(&written, lists);
+                assert_eq!(shapes.original, Err(COPY));
+                assert_eq!(shapes.without_copy_source, Err(COPY));
+                assert_eq!((shapes.waived_copy_sources, shapes.waived_copy_bytes), (1, N as u128));
+            }
+        }
+
+        #[test]
+        fn opaque_fill_texture_read_and_run_keep_their_planner_refusals() {
+            let written = [(S, S + 1), (F, F + 1)];
+            for (other, why) in [
+                (Step::Fill(0x40_0000, F, N, None), "a fill of memory the card cannot be given the bytes of"),
+                (Step::Plane((F, N), Box::new(|| panic!("audit ran a plane upload"))), "a texture reads it"),
+                (Step::Run(Box::new(|| panic!("audit ran a step"))), "a step of ours runs"),
+            ] {
+                let steps = list([Step::Copy(D, S, N), slot(F), other]);
+                let shapes = fill_shapes_in(&written, [&steps]);
+                assert_eq!(shapes.without_copy_source, Err(why));
+                assert_eq!(shapes.waived_copy_sources, 1);
+            }
+        }
+
+        #[test]
+        fn both_operands_need_known_ranges_even_if_another_source_is_waivable() {
+            let written = [(S, S + 1), (F, F + 1)];
+            for bad in [Step::Copy(usize::MAX, S, N), Step::Copy(D, usize::MAX, N), Step::Copy(0, S, N)] {
+                let steps = list([bad, Step::Copy(D, S, N), slot(F)]);
+                let shapes = fill_shapes_in(&written, [&steps]);
+                assert_eq!(shapes.original, Err("unknown step range"));
+                assert_eq!(shapes.without_copy_source, shapes.original);
+                assert_eq!((shapes.waived_copy_sources, shapes.waived_copy_bytes), (1, N as u128));
+            }
+        }
+
+        #[test]
+        fn placed_uploads_and_cpu_reads_of_placed_destinations_still_refuse() {
+            let written = [(S, S + 1), (F, F + 1)];
+            for (placed, why) in [
+                (Does::placed(&written, D, S, 64, true), "a copy at its place must upload its source after flights land"),
+                (Does::placed(&written, S, D, 64, false), "a CPU step reads a placed destination before flights land"),
+            ] {
+                let mut steps = [placed, copy(D, S, 20480, true), fill(F, 480, true)];
+                let shapes = compare_fill_shapes(&written, &mut steps, false);
+                assert_eq!(shapes.original, Err(COPY));
+                assert_eq!(shapes.without_copy_source, Err(why));
+                assert_eq!((shapes.waived_copy_sources, shapes.waived_copy_bytes), (1, 20480));
+            }
+            // A VA overlap with no actual source ask is not a waived wait.
+            let shapes = compare_fill_shapes(&written, &mut [copy(D, S, 20480, false), fill(F, 480, true)], false);
+            assert_eq!(shapes.original, Ok(1));
+            assert_eq!(shapes.without_copy_source, Ok(1));
+            assert_eq!(shapes.waived_copy_sources, 0);
+        }
     }
 
     /// What is done on the card, as (place, level), in stage 2.

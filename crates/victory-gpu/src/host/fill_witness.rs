@@ -11,7 +11,7 @@ static SAMPLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 pub(super) struct Sample {
     counts: [usize; 3], // opaque, slot, buffer
     bytes: usize,
-    shape: Result<usize, &'static str>,
+    shapes: card_steps::FillShapes,
     src: usize,
     before: Option<Vec<u8>>,
     first_len: usize,
@@ -43,13 +43,13 @@ pub(super) fn start(written: &[(usize, usize)], runs: &[&HostList]) -> Option<Sa
     let (src, first_len) = first.unwrap_or((0, 0));
     let first_declared_overlap = written.iter().find(|&&(lo, hi)| lo < src + first_len && src < hi)
         .map_or(0, |&(lo, hi)| hi - lo);
-    let shape = card_steps::fill_shape(written, runs);
+    let shapes = card_steps::fill_shapes(written, runs);
     let before = (first_len > 0 && first_len <= MAX).then(|| {
         let mut bytes = vec![0; first_len];
         read_into(src as *const u8, &mut bytes).then_some(bytes)
     }).flatten();
     let receipt = super::copy_witness::Operands::gather(written, runs).arm();
-    Some(Sample { counts, bytes, shape, src, before, first_len, first_declared_overlap, receipt, since: Instant::now() })
+    Some(Sample { counts, bytes, shapes, src, before, first_len, first_declared_overlap, receipt, since: Instant::now() })
 }
 
 impl Sample {
@@ -63,6 +63,13 @@ impl Sample {
             let mut after = vec![0; before.len()];
             read_into(self.src as *const u8, &mut after).then(|| after.iter().zip(before).filter(|(a, b)| **a != *b).count())
         });
-        tracing::info!("fill wait witness: wait_us={us} blocked_opaque_slot_buffer={:?} bytes={} first_bytes={} first_declared_span={} first_different_bytes={different:?} stage1_dependency_shape={:?}", self.counts, self.bytes, self.first_len, self.first_declared_overlap, self.shape);
+        tracing::info!(
+            "fill wait witness: wait_us={us} blocked_opaque_slot_buffer={:?} bytes={} first_bytes={} first_declared_span={} \
+             first_different_bytes={different:?} stage1_dependency_shape={:?} stage1_dependency_shape_without_copy_source={:?} \
+             would_waive_cpu_copy_source_edges={} corresponding_cpu_copy_logical_bytes={} (dependency shape only; no \
+             data/readiness, alias, holder, admission or time-saved proof)",
+            self.counts, self.bytes, self.first_len, self.first_declared_overlap, self.shapes.original,
+            self.shapes.without_copy_source, self.shapes.waived_copy_sources, self.shapes.waived_copy_bytes,
+        );
     }
 }
