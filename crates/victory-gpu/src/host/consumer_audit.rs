@@ -21,8 +21,16 @@ struct Audit {
     // been superseded). NOT a lower bound on indispensable readback.
     sources: Ledger,
     excluded: u128,
-    // Producer ordinal -> (logical resource size, readback bytes).
-    sizes: std::collections::BTreeMap<usize, (u64, u128)>,
+    // Addresses are VirtualQuery keys only; never printed or dereferenced.
+    owners: std::collections::BTreeMap<usize, Owner>,
+    shape_missing: u128,
+}
+#[derive(Default)]
+struct Owner {
+    base: usize,
+    len: usize,
+    fetched: u128,
+    shape: super::readback_shape::Shape,
 }
 
 pub(super) fn active() -> bool { (PRODUCE..FINISH).contains(&PHASE.load(Ordering::Acquire)) }
@@ -43,10 +51,20 @@ pub(super) fn present() {
         drop(state);
         tracing::info!("consumer audit (one producer interval; four follow-up): {}", audit.all.summary());
         tracing::info!("consumer audit (Copy/Fill candidates; Refetch means prior observation invalidated, not a read): {}", audit.sources.summary());
-        let mut top: Vec<_> = audit.sizes.into_iter().collect();
-        top.sort_unstable_by_key(|(ordinal, (_, bytes))| (std::cmp::Reverse(*bytes), *ordinal));
-        top.truncate(8);
-        tracing::info!("consumer audit owner sizes (ordinal, (logical size, fetched bytes)): {top:?}; {} logical bytes excluded on copy queue", audit.excluded);
+        let mut ranked: Vec<_> = audit.owners.into_iter().collect();
+        ranked.sort_unstable_by_key(|(ordinal, row)| (std::cmp::Reverse(row.fetched), *ordinal));
+        let mut total = super::readback_shape::Shape::default();
+        for (_, row) in &ranked { total.include(&row.shape); }
+        tracing::info!("consumer audit payload: {}; excluded_bytes={} shape_unavailable={}", total.summary(), audit.excluded, audit.shape_missing);
+        // Do not acquire view-registry locks under the present/queue locks.
+        // Metadata can change before this census; it is not a lifetime proof.
+        if std::thread::Builder::new().name("consumer topology".into()).spawn(move || {
+            for (n, row) in ranked.into_iter().take(8) {
+                let topology = super::consumer_topology::describe(row.base, row.len);
+                tracing::info!("consumer audit owner#{n} size={} {} {}", row.len, row.shape.summary(), topology);
+            }
+            tracing::info!("consumer audit topology complete");
+        }).is_err() { tracing::warn!("consumer topology worker unavailable"); }
     }
 }
 
@@ -60,7 +78,10 @@ pub(super) fn observe(use_: Use, owner: Option<u64>, from: usize, to: usize) {
 
 /// Only completed, merged transfers on the direct queue. Classify refetches
 /// against older producers before inserting *any* new pieces of this batch.
-pub(super) fn merged(pieces: &[super::torn::Landed], direct: bool) {
+/// # Safety
+/// Every direct-queue piece denotes immutable initialized bytes in the live
+/// `data` mapping of at least `total` bytes, through the end of this call.
+pub(super) unsafe fn merged(pieces: &[super::torn::Landed], direct: bool, data: *const u8, total: u64) {
     if !(PRODUCE..FINISH).contains(&PHASE.load(Ordering::Acquire)) { return; }
     let mut state = DATA.lock().unwrap_or_else(|e| e.into_inner());
     let Some(a) = state.as_mut() else { return };
@@ -76,10 +97,20 @@ pub(super) fn merged(pieces: &[super::torn::Landed], direct: bool) {
         }
     }
     if add {
-        for (s, lo, hi, _) in pieces {
+        for (s, lo, hi, at) in pieces {
             let (base, len) = s.span();
             for ledger in [&mut a.all, &mut a.sources] { ledger.fetched(s.id(), base as usize, *lo, *hi); }
-            if let Some(i) = a.all.ordinal(s.id()) { a.sizes.entry(i).or_insert((len, 0)).1 += (*hi - *lo) as u128; }
+            let bytes = *hi - *lo;
+            if let Some(i) = a.all.ordinal(s.id()) {
+                let row = a.owners.entry(i).or_insert_with(|| Owner { base: base as usize, len: len as usize, ..Default::default() });
+                row.fetched += bytes as u128;
+                if !data.is_null() && at.checked_add(bytes as u64).is_some_and(|end| end <= total && end <= isize::MAX as u64) {
+                    // SAFETY: caller's immutable mapping, checked exact piece, not padding.
+                    row.shape.record(*lo, unsafe { std::slice::from_raw_parts(data.add(*at as usize), bytes) });
+                    continue;
+                }
+            }
+            a.shape_missing += bytes as u128;
         }
     }
 }

@@ -3914,6 +3914,10 @@ mod card_steps;
 mod consumer_audit;
 #[cfg(any(feature = "consumer-audit", test))]
 mod consumer_ledger;
+#[cfg(any(feature = "consumer-audit", test))]
+mod consumer_topology;
+#[cfg(any(feature = "consumer-audit", test))]
+mod readback_shape;
 pub(crate) mod indirects;
 mod font;
 mod menu;
@@ -5069,7 +5073,9 @@ impl Host {
         }
         land::spent(land::stat::CARD, merging);
         #[cfg(feature = "consumer-audit")]
-        consumer_audit::merged(&pieces, copy_queue.is_none());
+        // SAFETY: the fetch fence completed; this relay still exclusively
+        // owns the scratch mapping. Direct-queue pieces have no torn padding.
+        unsafe { consumer_audit::merged(&pieces, copy_queue.is_none(), data as *const u8, total) };
         COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
         if let Some(f) = fetch.as_mut() {
             if let Some(check) = &check {

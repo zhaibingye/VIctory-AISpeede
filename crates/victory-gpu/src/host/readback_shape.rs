@@ -94,6 +94,14 @@ impl Shape {
         }
     }
 
+    pub(super) fn include(&mut self, other: &Self) {
+        if self.overflow { return; }
+        if let (Some(raw), Some(uniform), Some(lanes)) = (self.raw.checked_add(other.raw), self.uniform.checked_add(other.uniform), self.lanes.checked_add(other.lanes)) {
+            (self.raw, self.uniform, self.lanes) = (raw, uniform, lanes);
+            self.overflow = other.overflow;
+        } else { self.overflow = true; }
+    }
+
     /// Feasible saved fraction = max(raw - encoded, 0) / raw for that policy
     /// over the sample, not the sum of the best result for each piece or codec.
     pub(super) fn summary(&self) -> String {
