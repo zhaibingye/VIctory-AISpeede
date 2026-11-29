@@ -2,7 +2,8 @@
 # reads only text counters; it neither launches a title nor certifies images.
 param([Parameter(Mandatory)][string]$Run,
       [Parameter(Mandatory)][double]$FromSeconds,
-      [Parameter(Mandatory)][double]$ToSeconds)
+      [Parameter(Mandatory)][double]$ToSeconds,
+      [string]$Log)
 $ErrorActionPreference = 'Stop'
 $inv = [Globalization.CultureInfo]::InvariantCulture
 if (!([double]::IsFinite($FromSeconds) -and [double]::IsFinite($ToSeconds)) -or
@@ -18,8 +19,13 @@ function Median($values) {
 }
 $frames = [Collections.Generic.List[double[]]]::new()
 $traffic = [Collections.Generic.List[double[]]]::new()
-$log = (Resolve-Path -LiteralPath (Join-Path $Run 'victory-run.log')).Path
-foreach ($line in [IO.File]::ReadLines($log)) {
+$runPath = (Resolve-Path -LiteralPath $Run).Path
+$logPath = if ($Log) { (Resolve-Path -LiteralPath $Log).Path } else { Join-Path $runPath 'victory-run.log' }
+$relative = [IO.Path]::GetRelativePath($runPath, $logPath)
+if ([IO.Path]::IsPathRooted($relative) -or ($relative -split '[\\/]')[0] -eq '..') {
+    throw 'The log must belong to the selected isolated run'
+}
+foreach ($line in [IO.File]::ReadLines($logPath)) {
     $isFrame = $line.Contains(' draws/frame,'); $isCard = $line.Contains(' pieces compared on the card,')
     if (!$isFrame -and !$isCard) { continue }
     $stamp = [DateTimeOffset]::Parse(($line -split ' ',2)[0],$inv)
