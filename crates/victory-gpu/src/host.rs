@@ -2019,6 +2019,12 @@ impl<T> Spare<T> {
         Some(self.kept.remove(at).0)
     }
 
+    /// Detaches all idle entries and their accounting without scanning or
+    /// allocating. The caller can release the entries after unlocking.
+    fn detach_all(&mut self) -> Self {
+        std::mem::replace(self, Self::new())
+    }
+
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
     /// `most`: then it comes back.
     fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
@@ -2094,21 +2100,22 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
 
 /// Drops spare scratch chunks kept idle when host memory is pressured.
 fn trim_spare_chunks() {
-    let freed: Vec<(Chunk, u64)> = {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
-            return;
-        }
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
-    };
-    let count = freed.len() as u64;
-    let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
+    let detached = SPARE.lock().unwrap_or_else(|e| e.into_inner()).detach_all();
+    release_spare_chunks(detached);
+}
+
+/// Only detached entries reach here, with no spare pool guard held.
+fn release_spare_chunks(detached: Spare<Chunk>) {
+    let count = detached.kept.len() as u64;
+    if count == 0 {
+        return;
+    }
+    let bytes = detached.bytes;
     ALIVE[1].fetch_sub(count, Ordering::Relaxed);
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    drop(freed);
+    drop(detached);
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -10909,6 +10916,48 @@ mod trail {
 #[cfg(test)]
 mod spare {
     use super::Spare;
+
+    #[test]
+    fn pressure_detaches_only_idle_entries() {
+        use std::cell::Cell;
+        use std::sync::Mutex;
+
+        struct Chunk<'a> {
+            dropped: &'a Cell<u32>,
+            id: u32,
+        }
+        impl Drop for Chunk<'_> {
+            fn drop(&mut self) {
+                self.dropped.set(self.dropped.get() | self.id);
+            }
+        }
+
+        let dropped = Cell::new(0);
+        let pool = Mutex::new(Spare::new());
+        let (active, detached) = {
+            let mut spare = pool.lock().unwrap();
+            for (id, size) in [(1, 4), (2, 1), (4, 4)] {
+                assert!(spare.give(Chunk { dropped: &dropped, id }, size, 10).is_none());
+            }
+            (spare.take(4).unwrap(), spare.detach_all())
+        };
+        assert_eq!(active.id, 4, "exact-size reuse remains newest first");
+        assert_eq!(detached.bytes, 5);
+        assert!(detached.kept.iter().map(|(c, s)| (c.id, *s)).eq([(1, 4), (2, 1)]));
+        assert_eq!(dropped.get(), 0, "detaching does not release resources");
+        {
+            let mut spare = pool.try_lock().unwrap();
+            assert_eq!(spare.bytes, 0);
+            assert!(spare.kept.is_empty());
+            assert!(spare.give(Chunk { dropped: &dropped, id: 8 }, 10, 10).is_none());
+        }
+        drop(detached);
+        assert_eq!(dropped.get(), 3, "only the detached entries are released");
+        assert_eq!(pool.lock().unwrap().take(10).unwrap().id, 8);
+        assert_eq!(dropped.get(), 11);
+        drop(active);
+        assert_eq!(dropped.get(), 15);
+    }
 
     /// Kept things come back by size, the last given first, and nothing is
     /// kept past the limit.
