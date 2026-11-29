@@ -17,7 +17,8 @@ use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::Interface;
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
+use windows::core::{Error, Interface};
 
 use super::Staging;
 use crate::object::This;
@@ -253,19 +254,23 @@ impl Worker {
                 }
             }
             value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
+            let completed = self.copy(&jobs, value);
+            if let Err(error) = publish_if_complete(value, completed, || finish(&jobs)) {
+                // Claimed jobs have success-only callbacks, no cancellation path.
+                // ExecuteCommandLists has no HRESULT: if Signal or the wait fails the
+                // queue may still use the list and staging. Stop with ownership intact
+                // instead of publishing, retrying, or resetting the allocator.
+                crate::host::fail(format_args!("ahead texture upload at copy fence {value}: {error}"));
             }
-            finish(jobs);
         }
     }
 
-    fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
+    fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<u64> {
         for job in jobs {
             job.staging.refresh();
         }
         // SAFETY: this worker's allocator and list, whose last submission has
-        // run; the jobs hold what the list names until after the wait.
+        // run; the worker keeps the jobs alive until fence-confirmed completion.
         unsafe {
             self.allocator.Reset()?;
             self.list.Reset(&self.allocator, None)?;
@@ -275,11 +280,31 @@ impl Worker {
             self.list.Close()?;
             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
             self.queue.Signal(&self.fence, value)?;
-            // (Without an event: this waits.)
+            // A null event waits, but device removal also wakes the wait.
             self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
+            Ok(self.fence.GetCompletedValue())
         }
-        Ok(())
     }
+}
+
+/// Publish only on evidence from the fence this worker signalled for the batch.
+fn publish_if_complete(
+    target: u64,
+    completed: windows::core::Result<u64>,
+    publish: impl FnOnce(),
+) -> windows::core::Result<()> {
+    let completed = completed?;
+    if completed == u64::MAX {
+        return Err(Error::from_hresult(DXGI_ERROR_DEVICE_REMOVED));
+    }
+    if completed < target {
+        return Err(Error::new(
+            windows::Win32::Foundation::E_FAIL,
+            format!("copy fence only reached {completed} after waiting for {target}"),
+        ));
+    }
+    publish();
+    Ok(())
 }
 
 impl Job {
@@ -309,15 +334,15 @@ impl Job {
 }
 
 /// The jobs' copies have run.
-fn finish(jobs: Vec<Arc<Job>>) {
-    for job in &jobs {
+fn finish(jobs: &[Arc<Job>]) {
+    for job in jobs {
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
         job.staging.note_held();
         job.copy.ahead.store(DONE, Relaxed);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
-    for job in &jobs {
+    for job in jobs {
         let us = job.asked.elapsed().as_micros() as u64;
         let n = STATS[0].fetch_add(1, Relaxed) + 1;
         let bytes = STATS[1].fetch_add(job.staging.read as u64, Relaxed) + job.staging.read as u64;
@@ -363,6 +388,24 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_error_reaches_the_worker_without_publishing() {
+        use windows::Win32::Foundation::E_OUTOFMEMORY;
+        let failed = Err(Error::from_hresult(E_OUTOFMEMORY));
+        let error = publish_if_complete(7, failed, || panic!("published a failed batch")).unwrap_err();
+        assert_eq!(error.code(), E_OUTOFMEMORY);
+    }
+
+    #[test]
+    fn a_successful_wait_only_publishes_a_completed_copy() {
+        for (completed, ready) in [(6, false), (u64::MAX, false), (7, true), (8, true)] {
+            let mut published = false;
+            let result = publish_if_complete(7, Ok(completed), || published = true);
+            assert_eq!(published, ready, "completed={completed}");
+            assert_eq!(result.is_ok(), ready, "completed={completed}");
+        }
+    }
 
     /// The texels of a placed texture arrive by the copy queue, all levels of
     /// them, and what waits for them is called then; a second asking finds the
