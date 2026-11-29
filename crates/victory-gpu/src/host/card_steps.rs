@@ -148,6 +148,13 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                         copy: false,
                     }));
                 }
+                // These bytes are tiled into title memory at landing, not written through a buffer Shadow.
+                out.extend(flight.texture_back_ranges.iter().map(|&(from, to)| Writer {
+                    shadow: None,
+                    from,
+                    to,
+                    copy: false,
+                }));
                 for &i in &flight.order {
                     for &(_, at, [row, rows, pitch]) in &flight.lists[i].host().deferred().backs {
                         out.push(Writer {
@@ -388,19 +395,28 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
     })
 }
 
-/// The host copy that holds `[from, to)` on the card once what `writers`
-/// write is there: the one they all write it through, or without any the
-/// one shaders would be given.
-fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
-    let mut found: Option<&Arc<Shadow>> = None;
-    for w in writers.iter().filter(|w| meet((w.from, w.to), (from, to))) {
-        match (&w.shadow, found) {
+fn overlapping_sources(writers: &[Writer], from: usize, to: usize) -> impl Iterator<Item = Option<&Arc<Shadow>>> {
+    writers.iter().filter(move |w| meet((w.from, w.to), (from, to))).map(|w| w.shadow.as_ref())
+}
+
+/// The host copy all overlapping writers go through. Only `Ok(None)` permits a lookup by address.
+fn writing_shadow<'a, S: 'a>(sources: impl Iterator<Item = Option<&'a Arc<S>>>) -> Result<Option<&'a Arc<S>>, &'static str> {
+    let mut found = None;
+    for shadow in sources {
+        match (shadow, found) {
             (None, _) => return Err("a read-back or a value behind a flight is written there"),
             (Some(s), Some(f)) if !Arc::ptr_eq(s, f) => return Err("flights write it through two host copies"),
             (Some(s), _) => found = Some(s),
         }
     }
-    let shadow = match found {
+    Ok(found)
+}
+
+/// The host copy that holds `[from, to)` on the card once what `writers`
+/// write is there: the one they all write it through, or without any the
+/// one shaders would be given.
+fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
+    let shadow = match writing_shadow(overlapping_sources(writers, from, to))? {
         Some(s) => s.clone(),
         None => crate::shadow::find(from as u64, (to - from) as u64).ok_or("no host copy of it")?,
     };
@@ -1160,6 +1176,39 @@ mod tests {
     fn what_no_host_copy_holds_is_refused() {
         let writers = [Writer { shadow: None, from: 100, to: 108, copy: false }];
         assert!(holder(&writers, 104, 120).is_err());
+    }
+
+    #[test]
+    fn a_fill_cannot_take_its_bytes_from_a_shadow_across_a_texture_writeback() {
+        let flight = |number, texture_back_ranges| Late::Run(Flight {
+            number,
+            fence: number,
+            lists: vec![],
+            order: vec![],
+            card: None,
+            back: vec![],
+            own: None,
+            texture_back_ranges,
+        });
+        // The same enumeration serves queued flights and the relay's landing prefix.
+        let items = [flight(1, vec![(100, 120), (160, 170)]), flight(2, vec![(200, 210)])];
+        let writes = writers(&items);
+        assert!(writes.iter().all(|w| w.shadow.is_none() && !w.copy));
+        let overlaps = [(99, 101), (119, 121), (105, 110), (100, 120), (90, 130), (169, 170), (200, 201)];
+        let apart = [(90, 100), (120, 160), (170, 200), (210, 220)];
+        // Stand-in for a covering buffer Shadow; its identity is all the selector needs.
+        let buffer = Arc::new(());
+        for ((from, to), blocked) in overlaps.map(|r| (r, true)).into_iter().chain(apart.map(|r| (r, false))) {
+            let texture = || overlapping_sources(&writes, from, to).map(|s| s.map(|_| &buffer));
+            // With no declared buffer writer, only disjoint fills may fall back to a lookup by address.
+            let allowed = |holder| (!blocked).then_some(holder);
+            assert_eq!(writing_shadow(texture()).ok(), allowed(None), "texture only [{from}, {to})");
+            // A declared buffer writer on either side of the texture flight cannot hide the conflict.
+            let candidate = Some(&buffer);
+            for mixed in [writing_shadow([candidate].into_iter().chain(texture())), writing_shadow(texture().chain([candidate]))] {
+                assert_eq!(mixed.ok(), allowed(candidate), "overlapping buffer writer [{from}, {to})");
+            }
+        }
     }
 
     /// Reads are all before writes, between two buffers and within one, and
