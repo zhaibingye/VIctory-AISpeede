@@ -1,19 +1,19 @@
 # VIctory：Xbox Series S 模式
 
-本项目只做 Xbox Series S（XSS）模式。`beta.0.1.21` 已在本机的 16 GB RAM、RTX 3060 Laptop（6 GB 独显）上，从 `play` 和 `Play-VIctory.cmd` 进入宿舍并验证了转镜头和移动。**这是预发布，不代表全流程稳定。**
+本项目只做 Xbox Series S（XSS）模式。`beta.0.1.24` 让 `play` 和 `run --execute` 共用旧 `run` 的渲染默认设置，并保留 F1 菜单。已在 Windows、16 GB RAM、RTX 3060 Laptop（6 GB 独显）上用 `play` 进入宿舍并验证转镜头和移动。**冷启动仍可能出现过场黑屏，部分材质仍可能异常；这是预发布，不代表全流程稳定。**
 
 ## 快速开始
 
-1. 打开 [beta.0.1.21 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.21-beta)，下载 Windows x64 的 ZIP 并解压。不要下载页面自动生成的 `Source code` 来当启动器。
+1. 打开 [beta.0.1.24 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.24-beta)，下载 Windows x64 的 ZIP 并解压。不要下载页面自动生成的 `Source code` 来当启动器。
 2. 准备自己合法持有的 Xbox Series 版游戏（本次测试的是 `v1.0.2.1`）。在解压目录打开 PowerShell，替换下面的游戏入口路径后运行：
 
    ```powershell
-   .\victory.exe play "D:\你的游戏目录\game_scarlett_master.exe" --dlss off --no-framegen-ready --fps 30
+   .\victory.exe play "D:\你的游戏目录\game_scarlett_master.exe" --dlss off --no-framegen-ready --set VICTORY_BVH_BUILDER=0
    ```
 
 3. 出现账户提示后按画面提示确认。也可以把 `victory.exe` 和 `Play-VIctory.cmd` 放在游戏入口旁，双击 `Play-VIctory.cmd` 启动。
 
-**首次建议关闭 DLSS 和帧生成。** 本版默认关闭 BVH 光追；旧设置如曾开启这些功能，请按 **F1** 关掉并重启。开启 BVH 后加载仍可能内存不足。包中不含游戏或存档；更新前建议备份 `%LOCALAPPDATA%\victory` 下的原数据。
+**没有旧设置时，DLSS、帧生成和 BVH 光追默认关闭。** 以前在 F1 保存过的设置仍会读取，启动后可按 **F1** 检查，必要时修改后重启。开启 BVH 后加载仍可能内存不足。包中不含游戏或存档；更新前建议备份 `%LOCALAPPDATA%\victory`，不必删除旧缓存或存档。
 
 ## 开发目标
 
