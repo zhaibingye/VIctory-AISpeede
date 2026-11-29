@@ -10,17 +10,19 @@
 //! forty seconds of a world without its textures.
 //! `VICTORY_TEXTURE_POOL=0` makes every one an allocation of its own again.
 //!
-//! A piece given back is used again only two seconds later (nothing the card
+//! Normally a piece given back is used again only two seconds later (nothing the card
 //! was told before that is still running: Windows resets a card that takes
 //! that long over one submission), and by then no list names it (the owners' rule, as for allocations of their own): a
 //! texture's piece comes back when the last reference to the host texture
 //! goes (an object of ours the texture holds says so), a staging buffer's
-//! when the last list that recorded its copy is reset.
+//! when the last list that recorded its copy is reset. A staging piece used
+//! only by a single ahead copy can skip the time guard if that copy's fence
+//! confirmed completion. Even then it is not free until its last owner goes.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
@@ -60,6 +62,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             limit
         };
         pool.reclaim(tick, staging_limit, true);
+    }
+    // Don't stall a submission on a staging block allocation to read the meter.
+    if let Some(meter) = staging_meter() {
+        let sample = *lock(meter);
+        sample.report();
     }
 }
 
@@ -199,11 +206,18 @@ struct Pool<B> {
     spare: usize,
     most: usize,
     retry_growth_at: u64,
+    /// A certified return emptied a block since the last reclaim.
+    trim_due: bool,
+    /// Only set on the staging pool, and only for an opt-in measurement.
+    meter: Option<&'static Mutex<StagingMeter>>,
 }
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+        Pool {
+            blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most,
+            retry_growth_at: 0, trim_due: false, meter: None,
+        }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -295,11 +309,32 @@ impl<B: Clone> Pool<B> {
             }
         };
         self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
+        if let Some(meter) = self.meter {
+            let mut m = lock(meter);
+            m.blocks += 1;
+            m.peak_blocks = m.peak_blocks.max(m.blocks);
+        }
         i
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
         self.resting.push_back((now + REST, piece));
+        if let Some(meter) = self.meter {
+            let mut m = lock(meter);
+            m.resting_bytes += piece.len;
+            m.resting_bytes_total += piece.len;
+        }
+    }
+
+    fn give_certified(&mut self, piece: Piece) {
+        let block = self.blocks[piece.block].as_mut().expect("a staging piece holds its block");
+        block.free.give(piece.start, piece.len);
+        self.trim_due |= block.free.whole(BLOCK);
+        if let Some(meter) = self.meter {
+            let mut m = lock(meter);
+            m.certified_pieces_total += 1;
+            m.certified_bytes_total += piece.len;
+        }
     }
 
     /// Makes the pieces that rested long enough free, and lets go of empty
@@ -309,11 +344,14 @@ impl<B: Clone> Pool<B> {
     }
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
-        let mut any = false;
+        let mut any = std::mem::take(&mut self.trim_due);
+        let mut rested_bytes = 0;
+        let mut trimmed = 0;
         while let Some(&(ready, piece)) = self.resting.front()
             && ready <= now
         {
             self.resting.pop_front();
+            rested_bytes += piece.len;
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
                 any |= block.free.whole(BLOCK);
@@ -329,9 +367,15 @@ impl<B: Clone> Pool<B> {
                     spare += 1;
                     if spare > most {
                         *block = None;
+                        trimmed += 1;
                     }
                 }
             }
+        }
+        if let Some(meter) = self.meter && (rested_bytes != 0 || trimmed != 0) {
+            let mut m = lock(meter);
+            m.resting_bytes -= rested_bytes;
+            m.blocks -= trimmed;
         }
     }
 
@@ -347,7 +391,46 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+static STAGING: LazyLock<Mutex<Pool<Upload>>> =
+    LazyLock::new(|| Mutex::new(Pool { meter: staging_meter(), ..Pool::new(STAGING_KEPT) }));
+
+/// Pool-owned blocks (not resource references); piece lengths include alignment
+/// padding. Piece counters record one disposition per final drop, not each
+/// copy_finished call. Neither disposition alone releases a committed block.
+#[derive(Clone, Copy, Default)]
+struct StagingMeter {
+    blocks: u64,
+    peak_blocks: u64,
+    certified_pieces_total: u64,
+    certified_bytes_total: u64,
+    resting_bytes: u64,
+    resting_bytes_total: u64,
+}
+
+fn staging_meter() -> Option<&'static Mutex<StagingMeter>> {
+    static METER: LazyLock<Option<Mutex<StagingMeter>>> = LazyLock::new(|| {
+        std::env::var_os("VICTORY_STAGING_POOL_METER")
+            .is_some_and(|v| v == "1")
+            .then(Mutex::default)
+    });
+    METER.as_ref()
+}
+
+impl StagingMeter {
+    fn report(self) {
+        tracing::info!(
+            blocks = self.blocks,
+            block_bytes = self.blocks * BLOCK,
+            peak_blocks = self.peak_blocks,
+            peak_block_bytes = self.peak_blocks * BLOCK,
+            certified_pieces_total = self.certified_pieces_total,
+            certified_bytes_total = self.certified_bytes_total,
+            resting_bytes = self.resting_bytes,
+            resting_bytes_total = self.resting_bytes_total,
+            "staging pool meter"
+        );
+    }
+}
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -369,17 +452,60 @@ pub(crate) fn memory() -> [u64; 2] {
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
-pub(crate) struct StagingPiece(Piece);
+pub(crate) struct StagingPiece {
+    piece: Piece,
+    provenance: AtomicU8,
+}
+
+impl StagingPiece {
+    const SHARED: u8 = 0;
+    const AHEAD_PENDING: u8 = 1;
+    const AHEAD_DONE: u8 = 2;
+
+    fn new(piece: Piece, single_ahead: bool) -> Self {
+        let state = if single_ahead { Self::AHEAD_PENDING } else { Self::SHARED };
+        Self { piece, provenance: AtomicU8::new(state) }
+    }
+
+    /// Before exposing this staging to another possible copy reader. Mere
+    /// metadata references don't read it. Shared is terminal, even after Done.
+    pub(crate) fn shared(&self) {
+        self.provenance.store(Self::SHARED, Ordering::Relaxed);
+    }
+
+    /// The caller witnessed the single ahead copy's fence. This is not itself
+    /// a fence or a return: the bytes remain taken while any owner exists.
+    pub(crate) fn copy_finished(&self) {
+        let _ = self.provenance.compare_exchange(
+            Self::AHEAD_PENDING, Self::AHEAD_DONE, Ordering::Relaxed, Ordering::Relaxed,
+        );
+    }
+
+    fn return_to<B: Clone>(&mut self, pool: &mut Pool<B>, now: impl FnOnce() -> u64) {
+        // Final drop has exclusive access. An intervening shared() cannot
+        // be undone by copy_finished(), in either atomic modification order.
+        if *self.provenance.get_mut() == Self::AHEAD_DONE {
+            pool.give_certified(self.piece);
+        } else {
+            pool.give(self.piece, now());
+        }
+    }
+}
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&STAGING).give(self.0, now());
+        self.return_to(&mut lock(&STAGING), now);
     }
 }
 
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
-/// that buffer, and its mapping. `None`: not pooled.
-pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
+/// that buffer, and its mapping. `None`: not pooled. `single_ahead` is only
+/// for fresh staging owned by one ahead job; other readers must call `shared`.
+pub(crate) fn staging(
+    host: &crate::host::Host,
+    bytes: u64,
+    single_ahead: bool,
+) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
     if !on() {
         return None;
     }
@@ -397,7 +523,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
     })?;
-    let owned = StagingPiece(piece);
+    let owned = StagingPiece::new(piece, single_ahead);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
     if again {
@@ -853,6 +979,93 @@ mod tests {
         assert!(pool.take(BLOCK, 65536, 0, make).is_none());
     }
 
+    // Test exactly the final-drop decision with a local pool and clock. Never
+    // let a synthetic piece's real destructor return it to the global pool.
+    fn return_staging(pool: &mut Pool<()>, p: Piece, single: bool, use_piece: impl FnOnce(&StagingPiece)) {
+        let mut staging = std::mem::ManuallyDrop::new(StagingPiece::new(p, single));
+        use_piece(&staging);
+        staging.return_to(pool, || 10);
+    }
+
+    fn assert_staging_rests(single: bool, use_piece: impl FnOnce(&StagingPiece)) {
+        let mut pool = Pool::new(STAGING_KEPT);
+        let p = pool.take(BLOCK / 2, 512, 10, || Some(())).unwrap().0;
+        let _held = pool.take(p.len, 512, 10, || None).unwrap();
+        return_staging(&mut pool, p, single, use_piece);
+        assert!(pool.take(p.len, 512, 10 + REST - 1, || None).is_none());
+        assert_eq!(pool.take(p.len, 512, 10 + REST, || None), Some((p, (), true)));
+    }
+
+    #[test]
+    fn shared_before_copy_completion_cannot_be_certified() {
+        assert_staging_rests(true, |p| {
+            p.shared();
+            p.copy_finished();
+        });
+    }
+
+    #[test]
+    fn shared_after_copy_completion_still_poisons_the_certificate() {
+        assert_staging_rests(true, |p| {
+            p.copy_finished();
+            p.shared();
+            p.copy_finished();
+        });
+    }
+
+    #[test]
+    fn pending_ahead_and_regular_pieces_keep_the_original_guard() {
+        assert_staging_rests(true, |_| {});
+        assert_staging_rests(false, StagingPiece::copy_finished);
+    }
+
+    #[test]
+    fn certified_drop_coalesces_for_immediate_reuse_without_releasing_a_partial_block() {
+        let mut pool = Pool::new(0);
+        let first = pool.take(BLOCK / 4, 512, 10, || Some(())).unwrap().0;
+        let next = pool.take(first.len, 512, 10, || None).unwrap().0;
+        let held = pool.take(BLOCK / 2, 512, 10, || None).unwrap().0;
+        return_staging(&mut pool, next, true, StagingPiece::copy_finished);
+        return_staging(&mut pool, first, true, StagingPiece::copy_finished);
+        pool.reclaim(10, 0, true);
+        assert_eq!(pool.blocks(), 1);
+        let joined = Piece { len: BLOCK / 2, ..first };
+        assert_eq!(pool.take(joined.len, 512, 10, || None), Some((joined, (), true)));
+        assert!(pool.take(512, 512, 10, || None).is_none(), "the other half remains live");
+        return_staging(&mut pool, joined, true, StagingPiece::copy_finished);
+        return_staging(&mut pool, held, true, StagingPiece::copy_finished);
+        assert_eq!(pool.blocks(), 1, "no sweep in drop");
+        pool.rested(10);
+        assert_eq!(pool.blocks(), 0, "ordinary trim sees the now-empty block");
+    }
+
+    #[test]
+    fn meter_counts_blocks_and_final_dispositions_not_notifications() {
+        static METER: LazyLock<Mutex<StagingMeter>> = LazyLock::new(Mutex::default);
+        let mut pool = Pool { meter: Some(&METER), ..Pool::new(0) };
+        let bytes = BLOCK / 2;
+        for _ in 0..2 {
+            let p = pool.take(bytes, 512, 10, || Some(())).unwrap().0;
+            let q = pool.take(bytes, 512, 10, || None).unwrap().0;
+            let r = pool.take(bytes, 512, 10, || Some(())).unwrap().0;
+            return_staging(&mut pool, p, true, |p| {
+                p.copy_finished();
+                p.copy_finished();
+            });
+            return_staging(&mut pool, q, true, |p| {
+                p.copy_finished();
+                p.shared();
+            });
+            return_staging(&mut pool, r, false, |_| {});
+            let m = *lock(&METER);
+            assert_eq!((m.blocks, m.peak_blocks, m.resting_bytes), (2, 2, bytes * 2));
+            pool.reclaim(10 + REST, 0, true);
+        }
+        let m = *lock(&METER);
+        assert_eq!((m.blocks, m.peak_blocks, m.resting_bytes), (0, 2, 0));
+        assert_eq!((m.certified_pieces_total, m.certified_bytes_total, m.resting_bytes_total), (2, bytes * 2, bytes * 4));
+    }
+
     /// A pooled texture's piece comes back when its last reference goes, not
     /// before; its staging piece begins as zeros.
     #[test]
@@ -880,12 +1093,12 @@ mod tests {
         assert_eq!(resting(), before + 1);
         // SAFETY: the piece's mapping, 4096 bytes of it ours.
         unsafe {
-            let (piece, _, at, data) = staging(host, 4096).unwrap();
+            let (piece, _, at, data) = staging(host, 4096, false).unwrap();
             assert!(at.is_multiple_of(512));
             std::ptr::write_bytes(data, 0xAB, 4096);
             drop(piece);
             lock(&STAGING).rested(u64::MAX);
-            let (_piece, _, _, data) = staging(host, 4096).unwrap();
+            let (_piece, _, _, data) = staging(host, 4096, false).unwrap();
             assert!((0..4096).all(|i| *data.add(i) == 0));
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
