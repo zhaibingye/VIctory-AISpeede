@@ -2025,6 +2025,15 @@ impl<T> Spare<T> {
         std::mem::replace(self, Self::new())
     }
 
+    fn try_detach_all(pool: &Mutex<Self>) -> Option<Self> {
+        let mut spare = match pool.try_lock() {
+            Ok(spare) => spare,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(spare.detach_all())
+    }
+
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
     /// `most`: then it comes back.
     fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
@@ -2104,11 +2113,18 @@ fn trim_spare_chunks() {
     release_spare_chunks(detached);
 }
 
+/// Reclaims idle upload scratch after a host commit failure. Does not wait
+/// for the spare pool or touch list-owned chunks. Returns the nominal size
+/// of the chunks released, or zero if the pool was busy or empty.
+pub fn try_reclaim_idle_scratch() -> u64 {
+    Spare::try_detach_all(&SPARE).map_or(0, release_spare_chunks)
+}
+
 /// Only detached entries reach here, with no spare pool guard held.
-fn release_spare_chunks(detached: Spare<Chunk>) {
+fn release_spare_chunks(detached: Spare<Chunk>) -> u64 {
     let count = detached.kept.len() as u64;
     if count == 0 {
-        return;
+        return 0;
     }
     let bytes = detached.bytes;
     ALIVE[1].fetch_sub(count, Ordering::Relaxed);
@@ -2116,6 +2132,7 @@ fn release_spare_chunks(detached: Spare<Chunk>) {
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
     drop(detached);
+    bytes
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -10934,14 +10951,17 @@ mod spare {
 
         let dropped = Cell::new(0);
         let pool = Mutex::new(Spare::new());
-        let (active, detached) = {
+        let active = {
             let mut spare = pool.lock().unwrap();
             for (id, size) in [(1, 4), (2, 1), (4, 4)] {
                 assert!(spare.give(Chunk { dropped: &dropped, id }, size, 10).is_none());
             }
-            (spare.take(4).unwrap(), spare.detach_all())
+            let active = spare.take(4).unwrap();
+            assert!(Spare::try_detach_all(&pool).is_none(), "a busy pool is left alone");
+            active
         };
         assert_eq!(active.id, 4, "exact-size reuse remains newest first");
+        let detached = Spare::try_detach_all(&pool).unwrap();
         assert_eq!(detached.bytes, 5);
         assert!(detached.kept.iter().map(|(c, s)| (c.id, *s)).eq([(1, 4), (2, 1)]));
         assert_eq!(dropped.get(), 0, "detaching does not release resources");
