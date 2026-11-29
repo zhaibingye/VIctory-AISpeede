@@ -179,6 +179,28 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
     out
 }
 
+/// Audit only. Count writer ranges, not unique resources or bytes. Do not
+/// use these VA and registry-alias observations to release a waiter.
+#[cfg(feature = "consumer-audit")]
+pub(super) fn copy_source_frontier(sources: &[(usize, usize)]) -> ([usize; 6], Option<u64>, bool) {
+    let mut counts = [0; 6];
+    let mut last = None;
+    let classify = |w: &Writer| if let Some(s) = &w.shadow { if s.carded() { 0 } else { 1 } } else { 2 };
+    let line = line();
+    for w in &line.landing {
+        if touches(sources, w.from, w.to) { counts[3 + classify(w)] += 1; }
+    }
+    for item in &line.line {
+        for w in writers(std::slice::from_ref(item)) {
+            if touches(sources, w.from, w.to) {
+                counts[classify(&w)] += 1;
+                if let Late::Run(f) = item { last = Some(last.unwrap_or(0u64).max(f.fence)); }
+            }
+        }
+    }
+    (counts, last, line.settling && stage() == 0)
+}
+
 /// The destinations of copies done here that have not landed.
 pub(super) fn copies(line: &Line) -> Vec<Writer> {
     if stage() < 2 {

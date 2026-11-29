@@ -3660,6 +3660,8 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
+                #[cfg(feature = "consumer-audit")]
+                if consumer_audit::active() { copy_witness::producer_progress(completed); }
                 let Some(n) = landable(&fences, completed) else {
                     let flights = fences.iter().filter(|f| f.is_some()).count();
                     // No slots, writes, readbacks or signals may be retired on

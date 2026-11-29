@@ -63,10 +63,21 @@ impl Operands {
     }
 
     pub(super) fn arm(self) -> Receipt {
+        // Never take the mapping or line lock while holding WATCH; the relay
+        // may be reporting a completed Fence with its line lock held.
+        let mapping_epoch = crate::watch::changes();
+        let mut projection = crate::inplace::copy_aliases::snapshot(&self.src);
+        super::join_ranges(&mut projection.other, []);
+        let mut source_aliases = self.src.clone();
+        super::join_ranges(&mut source_aliases, projection.other.iter().copied());
+        let (writers, target, landing_unknown) = super::card_steps::copy_source_frontier(&source_aliases);
+        // SAFETY: read-only query; removal sentinel is not a ready producer.
+        let completed = super::host().map(|h| unsafe { h.fence.GetCompletedValue() });
+        let ready_us = completed.zip(target).and_then(|(done, want)| (done != u64::MAX && done >= want).then_some(0));
         let mut watch = WATCH.lock().unwrap_or_else(|e| e.into_inner());
         // Host::submit is serialized. Do not replace another observation.
         if watch.is_some() { return Receipt(false); }
-        *watch = Some(Watch { operands: self, since: Instant::now(), fetches: 0, hit: [0; 2], last_hit_us: [None; 2] });
+        *watch = Some(Watch { operands: self, since: Instant::now(), fetches: 0, hit: [0; 3], last_hit_us: [None; 3], projection, mapping_epoch, writers, target, ready_us, landing_unknown });
         Receipt(true)
     }
 }
@@ -75,8 +86,22 @@ struct Watch {
     operands: Operands,
     since: Instant,
     fetches: usize,
-    hit: [u64; 2],
-    last_hit_us: [Option<u128>; 2],
+    hit: [u64; 3],
+    last_hit_us: [Option<u128>; 3],
+    projection: crate::inplace::copy_aliases::Projection,
+    mapping_epoch: u64,
+    writers: [usize; 6],
+    target: Option<u64>,
+    ready_us: Option<u128>,
+    landing_unknown: bool,
+}
+
+pub(super) fn producer_progress(completed: u64) {
+    if completed == u64::MAX { return; }
+    if let Some(w) = WATCH.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        && w.ready_us.is_none() && w.target.is_some_and(|t| completed >= t) {
+        w.ready_us = Some(w.since.elapsed().as_micros());
+    }
 }
 
 fn overlap(ranges: &[Span], lo: usize, hi: usize) -> usize {
@@ -88,10 +113,10 @@ fn overlap(ranges: &[Span], lo: usize, hi: usize) -> usize {
 pub(super) fn fetched(pieces: &[Landed]) {
     let mut watch = WATCH.lock().unwrap_or_else(|e| e.into_inner());
     let Some(w) = watch.as_mut() else { return; };
-    let mut hits = [0u64; 2];
+    let mut hits = [0u64; 3];
     for (s, lo, hi, _) in pieces {
         let base = s.span().0 as usize;
-        for (i, spans) in [&w.operands.src, &w.operands.dst].into_iter().enumerate() {
+        for (i, spans) in [&w.operands.src, &w.operands.dst, &w.projection.other].into_iter().enumerate() {
             if let (Some(lo), Some(hi)) = (base.checked_add(*lo), base.checked_add(*hi)) {
                 hits[i] = hits[i].saturating_add(overlap(spans, lo, hi) as u64);
             }
@@ -111,7 +136,8 @@ impl Receipt {
         let w = WATCH.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(w) = w {
             let o = w.operands;
-            tracing::info!("copy wait witness: deferred_src_dst_both={:?} logical_bytes={:?} placed_cpu_then_conditional={:?} placed_reader={} truncated={} direct_fetches_before_merge={} overlap_src_dst_bytes={:?} last_hit_us={:?}", o.edges, o.bytes, o.placed, o.placed_reader, o.truncated, w.fetches, w.hit, w.last_hit_us);
+            tracing::info!("copy source frontier: registry_covered={} registry_unknown={} alias_spans={} mapping_epoch_changed={} overlapping_writers_queued_then_landing_card_plain_opaque={:?} landing_unknown={} queued_writer_fence_sampled={} first_seen_ready_us={:?}", w.projection.observed_bytes, w.projection.unknown_bytes, w.projection.other.len(), crate::watch::changes() != w.mapping_epoch, w.writers, w.landing_unknown, w.target.is_some(), w.ready_us);
+            tracing::info!("copy wait witness: deferred_src_dst_both={:?} logical_bytes={:?} placed_cpu_then_conditional={:?} placed_reader={} truncated={} direct_fetches_before_merge={} overlap_src_dst_srcalias_bytes={:?} last_hit_us={:?}", o.edges, o.bytes, o.placed, o.placed_reader, o.truncated, w.fetches, w.hit, w.last_hit_us);
         }
     }
 }
