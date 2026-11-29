@@ -3918,8 +3918,12 @@ mod card_steps;
 mod direct_packet;
 #[cfg(test)]
 mod direct_packet_native;
+#[cfg(test)]
+mod fixed_constant_native;
 #[cfg(feature = "consumer-audit")]
 mod fill_witness;
+#[cfg(feature = "consumer-audit")]
+mod copy_witness;
 
 /// Physical transport only. CPU publication, alias order and flight retirement
 /// remain the responsibility of the original ordered logical piece list.
@@ -5069,6 +5073,8 @@ impl Host {
             CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
             CARD_STATS[6].fetch_add(us, Ordering::Relaxed);
         }
+        #[cfg(feature = "consumer-audit")]
+        if copy_queue.is_none() && consumer_audit::active() { copy_witness::fetched(&pieces); }
         let merging = std::time::Instant::now();
         let _merging = crate::timeline::span("landing: merging fetched pieces");
         let mut written = 0;

@@ -16,6 +16,7 @@ pub(super) struct Sample {
     before: Option<Vec<u8>>,
     first_len: usize,
     first_declared_overlap: usize,
+    receipt: super::copy_witness::Receipt,
     since: Instant,
 }
 
@@ -39,7 +40,7 @@ pub(super) fn start(written: &[(usize, usize)], runs: &[&HostList]) -> Option<Sa
             }
         }
     }
-    let (src, first_len) = first?;
+    let (src, first_len) = first.unwrap_or((0, 0));
     let first_declared_overlap = written.iter().find(|&&(lo, hi)| lo < src + first_len && src < hi)
         .map_or(0, |&(lo, hi)| hi - lo);
     let shape = card_steps::fill_shape(written, runs);
@@ -47,7 +48,8 @@ pub(super) fn start(written: &[(usize, usize)], runs: &[&HostList]) -> Option<Sa
         let mut bytes = vec![0; first_len];
         read_into(src as *const u8, &mut bytes).then_some(bytes)
     }).flatten();
-    Some(Sample { counts, bytes, shape, src, before, first_len, first_declared_overlap, since: Instant::now() })
+    let receipt = super::copy_witness::Operands::gather(written, runs).arm();
+    Some(Sample { counts, bytes, shape, src, before, first_len, first_declared_overlap, receipt, since: Instant::now() })
 }
 
 impl Sample {
@@ -56,6 +58,7 @@ impl Sample {
         // the writer; equality of two samples is not proof of no intervening
         // writes, of CPU ownership, or that any wait can be removed.
         let us = self.since.elapsed().as_micros();
+        self.receipt.finish();
         let different = self.before.and_then(|before| {
             let mut after = vec![0; before.len()];
             read_into(self.src as *const u8, &mut after).then(|| after.iter().zip(before).filter(|(a, b)| **a != *b).count())
