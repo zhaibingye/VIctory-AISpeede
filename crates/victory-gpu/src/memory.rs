@@ -75,6 +75,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::descriptor::host::HostHeap;
 use crate::host::{HostList, host};
 use crate::shadow::Shadow;
+use crate::upload::Reservation;
 
 /// Copies that can be numbered (the run of heap slots is one longer).
 const COPIES: u32 = (1 << 12) - 1;
@@ -219,14 +220,28 @@ pub(crate) struct Ready {
     pub(crate) base: u32,
 }
 
+/// Admit both sides together. A descriptor number retains the backing in
+/// `copies`; only then may scanners see it and its process-lifetime pages.
+fn numbered_arena<B>(
+    pages: Reservation,
+    backing: B,
+    number: impl FnOnce(&B) -> Option<usize>,
+    publish: impl FnOnce(B),
+) -> Option<(usize, usize)> {
+    let n = number(&backing)?;
+    let at = pages.keep();
+    publish(backing);
+    Some((n, at))
+}
+
 impl Memory {
     fn new() -> Option<Memory> {
         let host = host()?;
         let bytes = u64::from(MEMORY_PAGES) * 8;
         // Zeroed, and watched for writes as the title's memory is.
-        let entries = crate::upload::reserve(bytes as usize)?;
-        let directory = crate::shadow::by_address(entries as u64, bytes)?;
-        crate::host::name(&directory.buffer, || "title memory by address: directory".into());
+        let entries = Reservation::new(bytes as usize)?;
+        let directory = crate::shadow::by_address(entries.address() as u64, bytes)?;
+        crate::host::name(&directory.shadow().buffer, || "title memory by address: directory".into());
         let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
         // SAFETY: a fresh mapping of at least that many bytes.
@@ -235,7 +250,7 @@ impl Memory {
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
         tracing::info!("title memory by address: a shader reads or writes through raw addresses");
         Some(Memory {
-            directory: (entries as *mut u32, directory),
+            directory: (entries.keep() as *mut u32, directory.publish()),
             faults: (faults, data.cast::<u32>(), gpu),
             copies: Vec::new(),
             numbers: HashMap::new(),
@@ -360,9 +375,10 @@ impl Memory {
         // Small title buffers in it: what the builder stores in them comes
         // back, so title memory itself.
         if self.windows < WINDOWS && crate::shadow::small_buffer_in(start, PAGE, BACK) {
-            if let Some(shadow) = crate::shadow::by_address(start, PAGE)
-                && let Some(n) = self.number(shadow)
+            if let Some(backing) = crate::shadow::by_address(start, PAGE)
+                && let Some(n) = self.number(backing.shadow().clone())
             {
+                drop(backing.publish());
                 self.windows += 1;
                 fill(self.entry(page), n, 0);
                 return true;
@@ -390,10 +406,14 @@ impl Memory {
 
     /// Another arena's pages.
     fn another(&mut self) -> bool {
-        let Some(at) = crate::upload::reserve(ARENA as usize) else {
+        let Some(pages) = Reservation::new(ARENA as usize) else {
             return false;
         };
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+        let Some(backing) = crate::shadow::by_address(pages.address() as u64, ARENA) else {
+            return false;
+        };
+        let arena = numbered_arena(pages, backing, |b| self.number(b.shadow().clone()), |b| drop(b.publish()));
+        let Some((n, at)) = arena else {
             return false;
         };
         self.arenas.push((n, at));
@@ -1276,6 +1296,51 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unpublished_reservation_releases_pages_on_arena_number_refusal() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_FREE, MEM_RELEASE, MEMORY_BASIC_INFORMATION, VirtualFree, VirtualQuery,
+        };
+
+        fn query(at: usize) -> MEMORY_BASIC_INFORMATION {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: VirtualQuery writes `info` without dereferencing `at`.
+            assert_ne!(unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) }, 0);
+            info
+        }
+
+        let len = 2 * PAGE as usize;
+        let unpublished = Reservation::new(len).unwrap();
+        let kept = Reservation::new(len).unwrap();
+        let at = unpublished.address();
+        let before = query(at);
+        assert_eq!(before.AllocationBase as usize, at);
+        assert_eq!(before.State, MEM_COMMIT);
+        assert!(before.RegionSize >= len);
+
+        // Inject refusal at numbering, after both sides exist, without a GPU or title data.
+        let _lock = crate::upload::RESERVATION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let backing = Arc::new(());
+        let pending = Arc::downgrade(&backing);
+        let arena = numbered_arena(unpublished, backing, |_| None, |_| panic!("published without a number"));
+        assert_eq!(arena, None);
+        assert!(pending.upgrade().is_none());
+        let after = query(at);
+        assert_eq!(after.State, MEM_FREE);
+        assert!(after.RegionSize >= len);
+
+        let at = kept.address();
+        let mut published = false;
+        assert_eq!(numbered_arena(kept, (), |_| Some(7), |()| published = true), Some((7, at)));
+        assert!(published);
+        let after = query(at);
+        assert_eq!(after.AllocationBase as usize, at);
+        assert_eq!(after.State, MEM_COMMIT);
+        assert!(after.RegionSize >= len);
+        // SAFETY: this kept allocation was never shared outside the test.
+        assert_ne!(unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }, 0);
+    }
 
     #[test]
     fn a_piece_takes_what_changed() {

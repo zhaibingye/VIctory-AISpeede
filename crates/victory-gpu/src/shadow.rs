@@ -91,6 +91,8 @@ pub(crate) struct Shadow {
     card: Option<Card>,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
+    /// Owns `len` bytes of the by-address card budget, published or not.
+    by_address_on_card: bool,
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
@@ -2684,6 +2686,9 @@ impl Drop for Shadow {
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
             KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
+        if self.by_address_on_card {
+            BY_ADDRESS_CARD_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+        }
         let window = self.window;
         if self.mapped && window {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
@@ -3187,6 +3192,7 @@ impl Shadow {
             },
             card: None,
             window: false,
+            by_address_on_card: false,
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
             mapped: false,
@@ -5444,6 +5450,56 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
         .any(|(key, entry)| entry.end > address && entry.end - key.0 <= most)
 }
 
+/// A prepared copy. Do not expose it to carded-buffer scanners until the
+/// caller has retained its source pages and any descriptor number it needs.
+pub(crate) struct ByAddressBacking(Arc<Shadow>);
+
+impl ByAddressBacking {
+    pub(crate) fn shadow(&self) -> &Arc<Shadow> {
+        &self.0
+    }
+
+    pub(crate) fn publish(self) -> Arc<Shadow> {
+        carded(&self.0);
+        self.0
+    }
+}
+
+/// Bytes reserved for by-address shader sides being made or alive in card memory.
+static BY_ADDRESS_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// An over-limit request does not take a charge; a failed allocation gives
+/// its charge back. Only a successful card-side allocation passes it to the Shadow.
+fn try_by_address_card<T>(used: &AtomicU64, len: u64, most: u64, make: impl FnOnce() -> Option<T>) -> Option<T> {
+    used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bytes| {
+        bytes.checked_add(len).filter(|&sum| sum <= most)
+    })
+    .ok()?;
+    let made = make();
+    if made.is_none() {
+        used.fetch_sub(len, Ordering::Relaxed);
+    }
+    made
+}
+
+#[cfg(test)]
+#[test]
+fn by_address_card_reserves_only_with_room_and_rolls_back_failed_allocations() {
+    // Existing charges must survive every failure on this budget.
+    let used = AtomicU64::new(1);
+    let failed = try_by_address_card(&used, 3, 4, || {
+        assert_eq!(used.load(Ordering::Relaxed), 4);
+        None::<()>
+    });
+    assert_eq!(failed, None);
+    assert_eq!(used.load(Ordering::Relaxed), 1);
+    assert_eq!(try_by_address_card::<()>(&used, 4, 4, || unreachable!()), None);
+    assert_eq!(try_by_address_card::<()>(&used, u64::MAX, u64::MAX, || unreachable!()), None);
+    assert_eq!(used.load(Ordering::Relaxed), 1);
+    assert_eq!(try_by_address_card(&used, 3, 4, || Some(())), Some(()));
+    assert_eq!(used.load(Ordering::Relaxed), 4);
+}
+
 /// A copy of the memory `[start, start + len)` (an arena of
 /// [`crate::memory`]'s, its directory, title memory around a small buffer)
 /// for the programs that find memory by address, on the card: the structures
@@ -5452,7 +5508,7 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// What shaders write there by address is not brought back, so the copy is
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
-pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+pub(crate) fn by_address(start: u64, len: u64) -> Option<ByAddressBacking> {
     let host = host()?;
     if !cards() || !host.card_ready() {
         return None;
@@ -5461,30 +5517,28 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
     // that the side shaders see is in the PC's memory.
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static USED: AtomicU64 = AtomicU64::new(0);
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(len)?;
-    let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-        host.uav_buffer(len)
+    let on_card = if room {
+        try_by_address_card(&BY_ADDRESS_CARD_BYTES, len, most, || host.uav_buffer(len))
     } else {
         None
     };
-    let buffer = match on_card {
-        Some(buffer) => buffer,
-        None => host.shared_buffer(len)?.0,
+    let (buffer, by_address_on_card) = match on_card {
+        Some(buffer) => (buffer, true),
+        None => (host.shared_buffer(len)?.0, false),
     };
     crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
-    // (Counted down with the windows' on the card when it goes.)
-    WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
+    shadow.by_address_on_card = by_address_on_card;
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
         staging,
@@ -5495,9 +5549,9 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         me: std::sync::OnceLock::new(),
         size: len,
     });
-    let shadow = Arc::new(shadow);
-    carded(&shadow);
-    Some(shadow)
+    // Both placements are counted down with the window card sides on drop.
+    WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    Some(ByAddressBacking(Arc::new(shadow)))
 }
 
 /// Copies of title memory outside buffers, by (start, length).

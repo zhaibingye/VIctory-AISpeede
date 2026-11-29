@@ -13,6 +13,7 @@
 //! address for good, so the same addresses must stay the same copy.
 //! `VICTORY_UPLOAD_LOW=0`: from the process heap, as before.
 
+use std::num::NonZeroUsize;
 use std::sync::{Mutex, OnceLock};
 
 /// What blocks are cut on: a page of the directory of memory by address.
@@ -54,10 +55,43 @@ fn gap(taken: &[bool], n: usize) -> Option<usize> {
     None
 }
 
-/// Fresh zeroed memory in [4 GiB, 2^37) (where the directory of memory by
-/// address reaches, `MEMORY_PAGES`), write-watched as the title's own
-/// pools are (copies then take only written pages).
-pub(crate) fn reserve(len: usize) -> Option<usize> {
+/// Fresh write-watched memory in [4 GiB, 2^37), within the directory of
+/// memory by address. Only published allocations are kept for the process.
+pub(crate) struct Reservation(NonZeroUsize);
+
+// Prevent reuse of the released address before the test's VirtualQuery.
+#[cfg(test)]
+pub(super) static RESERVATION_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+impl Reservation {
+    pub(crate) fn new(len: usize) -> Option<Self> {
+        #[cfg(test)]
+        let _lock = RESERVATION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        allocate(len).map(Self)
+    }
+
+    pub(crate) fn address(&self) -> usize {
+        self.0.get()
+    }
+
+    /// Transfer this allocation to the process; its address stays valid.
+    pub(crate) fn keep(self) -> usize {
+        let at = self.address();
+        std::mem::forget(self);
+        at
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        // SAFETY: this owner holds the allocation base. A size of zero with
+        // MEM_RELEASE releases the whole allocation, not just its commit.
+        unsafe { VirtualFree(self.address() as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+fn allocate(len: usize) -> Option<NonZeroUsize> {
     use windows_sys::Win32::System::Memory::{
         MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE, MemExtendedParameterAddressRequirements,
         PAGE_READWRITE, VirtualAlloc2,
@@ -84,7 +118,7 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
             1,
         )
     } as usize;
-    (at != 0).then_some(at)
+    NonZeroUsize::new(at)
 }
 
 impl Upload {
@@ -99,7 +133,7 @@ impl Upload {
             Some(place) => place,
             None => {
                 let blocks = n.max(ARENA / BLOCK);
-                let at = reserve(blocks * BLOCK)?;
+                let at = Reservation::new(blocks * BLOCK)?.keep();
                 crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
                 tracing::info!(at = format_args!("{at:#x}"), bytes = blocks * BLOCK, "memory for lists' uploads, where shaders reach it by address");
                 arenas.push(Arena { at, taken: vec![false; blocks] });
