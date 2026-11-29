@@ -3669,6 +3669,8 @@ fn relay_worker() {
                     // No slots, writes, readbacks or signals may be retired on
                     // the removal sentinel. Report outside the line lock.
                     drop(line);
+                    #[cfg(feature = "diagnostics")]
+                    if dred_any() { relay_dred::report(&host.device); }
                     fail(format_args!("host relay fence reports device removal with {flights} unretired flights"));
                 };
                 if n == 0 {
@@ -3919,6 +3921,8 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+#[cfg(feature = "diagnostics")]
+mod relay_dred;
 mod direct_packet;
 #[cfg(test)]
 mod direct_packet_native;
@@ -4574,6 +4578,8 @@ impl Host {
             };
             let _recording = crate::timeline::span("copies in the card's memory: the list");
             let (allocator, list) = &sync;
+            #[cfg(feature = "diagnostics")]
+            if dred_any() { name(list, || "VIctory card upload prelude".into()); }
             // SAFETY: the list's last run finished (it ran ahead of a
             // submission that was waited for, and came back after that);
             // live buffers, and the ranges lie in them.
@@ -4743,6 +4749,8 @@ impl Host {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
             let (allocator, list) = &check;
+            #[cfg(feature = "diagnostics")]
+            if dred_any() { name(list, || "VIctory card compare prelude".into()); }
             #[cfg(feature = "consumer-audit")]
             if flown && relay() { plan.clock = compare_clock::Pair::reserve(self); }
             // SAFETY: the list's last run finished (its submission was
