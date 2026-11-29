@@ -17,10 +17,17 @@
 //! the submission's own when they are taken from the dirty lists, and the
 //! card copies them from there. Runs of a few words, which a refresh that
 //! sends only what changed makes many of, go as pairs of offset and value,
-//! stored by one dispatch per copy; the others as a copy each.
+//! normally stored by one dispatch per copy. With `VICTORY_STREAM_SEND=1`,
+//! large relay packets own fixed-size blocks until their flight fence. A run
+//! or a scatter crossing a block boundary is issued in physical pieces.
+
+mod stream;
+#[cfg(test)]
+mod stream_native;
 
 use super::*;
 use crate::shadow::Shadow;
+use stream::{BLOCK, Blocks};
 
 pub(super) fn own() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -32,7 +39,14 @@ const SHORT: usize = 256;
 
 /// Whether a run of `len` bytes at offset `at` of a copy goes as pairs.
 fn short(at: usize, len: usize) -> bool {
-    len <= SHORT && at % 4 == 0 && len % 4 == 0
+    // The pair's destination is a shader uint. A run above 4 GiB can
+    // still go up as a copy, but never by narrowing its guest offset.
+    len <= SHORT
+        && at % 4 == 0
+        && len % 4 == 0
+        && at
+            .checked_add(len.saturating_sub(4))
+            .is_some_and(|last| u32::try_from(last).is_ok())
 }
 
 /// Whether a run of `len` bytes at offset `at` of a copy in the card's memory
@@ -82,7 +96,12 @@ struct Pass {
 fn pass(host: &Host) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
-        let code = compile(SCATTER, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
+        let code = compile(
+            SCATTER,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .ok()?;
         // SAFETY: the code lives through the calls; the root signature is
         // inside it.
         unsafe {
@@ -105,18 +124,164 @@ fn pass(host: &Host) -> Option<&'static Pass> {
     .as_ref()
 }
 
-/// Memory a submission's sends come from, mapped.
-pub(super) struct Memory {
+/// One mapped D3D allocation. It is either idle or exclusively owned by
+/// one packet (including while acquiring that packet's complete backing).
+struct Slab {
     buffer: ID3D12Resource,
+    gpu: u64,
     data: usize,
     size: u64,
 }
 
-// SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
-unsafe impl Send for Memory {}
+enum Backing {
+    Single(Slab),
+    Blocks(Blocks<Slab>),
+}
 
-/// What submissions that have run gave back.
-static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
+pub(super) struct Memory {
+    // Drop the busy charge before its mapped capacity, even if not pooled.
+    busy: Busy,
+    backing: Backing,
+}
+
+impl Memory {
+    pub(super) fn segmented(&self) -> bool {
+        matches!(self.backing, Backing::Blocks(_))
+    }
+
+    /// Physical spans of a logical byte range. Packing and recording walk
+    /// the same spans; neither assumes consecutive blocks are adjacent.
+    fn parts(&self, mut at: u64, len: u64) -> impl Iterator<Item = (&Slab, u64, u64)> {
+        let end = at.checked_add(len).expect("send range overflow");
+        assert!(end <= self.busy.requested, "range outside send packet");
+        std::iter::from_fn(move || {
+            if at == end {
+                return None;
+            }
+            let (slab, within, available) = match &self.backing {
+                Backing::Single(slab) => (slab, at, end - at),
+                Backing::Blocks(blocks) => blocks.at(at).expect("missing send block"),
+            };
+            let n = available.min(end - at);
+            at += n;
+            Some((slab, within, n))
+        })
+    }
+
+    /// Both the CPU read and the GPU write use the same guest coordinates.
+    fn run(
+        &self,
+        (mut guest, at, bytes): (usize, u64, usize),
+    ) -> impl Iterator<Item = (usize, &Slab, u64, usize)> {
+        self.parts(at, bytes as u64).map(move |(slab, within, n)| {
+            let n = usize::try_from(n).expect("send span exceeds run");
+            let start = guest;
+            guest = guest.checked_add(n).expect("send guest range overflow");
+            (start, slab, within, n)
+        })
+    }
+}
+
+impl Slab {
+    fn address(&self, within: u64) -> usize {
+        self.data
+            .checked_add(usize::try_from(within).expect("send span exceeds address space"))
+            .expect("send address overflow")
+    }
+}
+
+/// What submissions that have run gave back. Legacy allocations and blocks
+/// compete for exactly the same idle budget, including on rollback.
+static SPARE: Mutex<Vec<Slab>> = Mutex::new(Vec::new());
+
+fn streaming() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STREAM_SEND").is_some_and(|v| v == "1"))
+}
+
+#[derive(Default)]
+struct StoreMeter {
+    mapped: u64,
+    peak: u64,
+    requested: u64,
+    held: u64,
+    packets: u64,
+    segmented: u64,
+}
+
+fn meter() -> Option<&'static Mutex<StoreMeter>> {
+    static METER: OnceLock<Option<Mutex<StoreMeter>>> = OnceLock::new();
+    METER
+        .get_or_init(|| {
+            std::env::var_os("VICTORY_SEND_STORE_METER")
+                .is_some_and(|v| v == "1")
+                .then(Mutex::default)
+        })
+        .as_ref()
+}
+
+/// The periodic meter. Mapped and its process high-water mark count real
+/// mapping capacities, including idle resources and incomplete acquisitions.
+/// Busy counts complete packets; packet counts are cumulative.
+pub(super) fn report() {
+    if let Some(meter) = meter() {
+        let m = meter.lock().unwrap_or_else(|e| e.into_inner());
+        tracing::info!(
+            "send store (VICTORY_SEND_STORE_METER): mapped_live_bytes={} peak_mapped_bytes={} busy_requested_bytes={} busy_held_bytes={} packets={} segmented_packets={}",
+            m.mapped,
+            m.peak,
+            m.requested,
+            m.held,
+            m.packets,
+            m.segmented,
+        );
+    }
+}
+
+impl Drop for Slab {
+    fn drop(&mut self) {
+        if let Some(meter) = meter() {
+            meter.lock().unwrap_or_else(|e| e.into_inner()).mapped -= self.size;
+        }
+    }
+}
+
+/// Separate guard so dropping an unpublished packet is also accounted for.
+struct Busy {
+    requested: u64,
+    held: u64,
+}
+
+impl Busy {
+    fn new(requested: u64, backing: &Backing) -> Self {
+        let mut held = 0;
+        if let Some(meter) = meter() {
+            held = match backing {
+                Backing::Single(slab) => slab.size,
+                Backing::Blocks(blocks) => blocks
+                    .bytes()
+                    .checked_next_multiple_of(BLOCK)
+                    .expect("send capacity overflow"),
+            };
+            let mut m = meter.lock().unwrap_or_else(|e| e.into_inner());
+            m.requested += requested;
+            m.held += held;
+            m.packets += 1;
+            m.segmented += u64::from(matches!(backing, Backing::Blocks(_)));
+        }
+        Self { requested, held }
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        if self.held != 0 {
+            let mut m = meter().unwrap().lock().unwrap_or_else(|e| e.into_inner());
+            m.requested -= self.requested;
+            m.held -= self.held;
+        }
+    }
+}
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
@@ -135,49 +300,84 @@ fn on_card() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
 }
 
-fn memory(host: &Host, size: u64) -> Option<Memory> {
+fn slab(host: &Host, size: u64, exact: bool) -> Option<Slab> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
+        let fit = if exact {
+            spare.iter().position(|m| m.size == size)
+        } else {
+            spare
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.size >= size)
+                .min_by_key(|(_, m)| m.size)
+                .map(|(i, _)| i)
+        };
         if let Some(i) = fit {
             return Some(spare.swap_remove(i));
         }
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
+    // A dedicated allocation retains its old minimum and size classes;
+    // a stream allocation is always one block, even for the packet's tail.
+    let size = if exact {
+        size
+    } else {
+        size.max(BLOCK).checked_next_power_of_two()?
+    };
+    let mapped = if on_card() {
+        host.mapped_card_buffer(size, false)
+    } else {
+        None
+    };
     let (buffer, data) = match mapped {
         Some(made) => made,
         None => host.upload_buffer(size)?,
     };
     name(&buffer, || "bytes a submission sends up".into());
-    Some(Memory {
+    // SAFETY: this committed buffer's GPU address is stable for its lifetime.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    if let Some(meter) = meter() {
+        let mut m = meter.lock().unwrap_or_else(|e| e.into_inner());
+        m.mapped += size;
+        m.peak = m.peak.max(m.mapped);
+    }
+    Some(Slab {
         buffer,
+        gpu,
         data: data as usize,
         size,
     })
 }
 
-/// The submission has run.
-pub(super) fn give_back(memory: Memory) {
+fn recycle(slabs: impl IntoIterator<Item = Slab>) {
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+    spare.extend(slabs);
+    spare.sort_by_key(|m| m.size);
+    let mut total: u64 = spare.iter().map(|m| m.size).sum();
+    while total > kept() {
+        total -= spare.pop().unwrap().size;
+    }
+}
+
+/// The submission has run (or the blocks were never published).
+pub(super) fn give_back(memory: Memory) {
+    drop(memory.busy);
+    match memory.backing {
+        Backing::Single(slab) => recycle([slab]),
+        Backing::Blocks(blocks) => recycle(blocks.into_blocks()),
     }
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
 /// microseconds of taking them out of the CPU sides.
-pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// One copy's sends: ranges copied (offset in the copy, in the memory,
 /// bytes), and its pairs (where in the memory, how many).
 struct Copy {
     runs: Vec<(usize, u64, usize)>,
-    pairs: (u64, u32),
+    pairs: (u64, u64),
 }
 
 /// Where a submission's bytes are taken to.
@@ -189,68 +389,197 @@ pub(super) struct Own {
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
-/// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
-    let began = std::time::Instant::now();
-    pass(host)?;
-    // Runs of whole words of the copy: only those are pairs. (A byte beside
-    // them in a word may be the card's.)
-    let short = |&(a, b): &(usize, usize)| short(a, b - a);
-    let mut at = 0u64;
-    let mut copies = Vec::with_capacity(dirty.len());
-    for (_, ranges) in dirty {
-        let mut runs = Vec::new();
-        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push((a, at, b - a));
-            at += ((b - a) as u64).next_multiple_of(16);
+fn pair_bytes(words: u64) -> u64 {
+    words.checked_mul(8).expect("send pair byte count overflow")
+}
+
+/// Place a copy's long runs first, then all its pairs. Only whole, guest-
+/// addressable words are pairs (the card may own other bytes in a word).
+fn layout(at: &mut u64, ranges: &[(usize, usize)]) -> Copy {
+    let mut reserve = |n: u64| {
+        let start = *at;
+        *at = start
+            .checked_add(n)
+            .and_then(|end| end.checked_next_multiple_of(16))
+            .expect("send packet size overflow");
+        start
+    };
+    let mut runs = Vec::new();
+    let mut words = 0u64;
+    for &(a, b) in ranges {
+        let len = b.checked_sub(a).expect("reversed send range");
+        if short(a, len) {
+            words = words
+                .checked_add((len / 4) as u64)
+                .expect("send pair count overflow");
+        } else if len != 0 {
+            runs.push((a, reserve(len as u64), len));
         }
-        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-        copies.push(Copy { runs, pairs: (at, words as u32) });
-        at += (words as u64 * 8).next_multiple_of(16);
     }
+    Copy {
+        runs,
+        pairs: (reserve(pair_bytes(words)), words),
+    }
+}
+
+/// Intersect short guest runs with physical output spans. The callback sees
+/// (span, pair index in span, guest byte offset, word count); never a lookup
+/// per dword. A worker's spans can start or end in the middle of a block.
+fn pair_runs<T>(
+    ranges: &[(usize, usize)],
+    mut spans: impl Iterator<Item = (T, usize)>,
+    mut emit: impl FnMut(&T, usize, u32, u32),
+) {
+    let mut current = None;
+    let mut used = 0;
+    for &(mut a, b) in ranges.iter().filter(|&&(a, b)| short(a, b - a)) {
+        while a < b {
+            let (part, capacity) =
+                current.get_or_insert_with(|| spans.next().expect("short send output"));
+            let n = (*capacity - used).min((b - a) / 4);
+            assert!(n > 0);
+            emit(
+                part,
+                used,
+                u32::try_from(a).expect("unaddressable send word"),
+                u32::try_from(n).expect("oversized short run"),
+            );
+            a += n * 4; // bounded by b
+            used += n;
+            if used == *capacity {
+                current = None;
+                used = 0;
+            }
+        }
+    }
+    debug_assert!(current.is_none() && spans.next().is_none());
+}
+
+/// Takes what `dirty` sends up out of the CPU sides. Only a caller that
+/// will retire on a real relay flight fence may set `eligible`.
+pub(super) fn take(
+    host: &Host,
+    dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+    eligible: bool,
+) -> Option<Own> {
+    let began = std::time::Instant::now();
+    let mut at = 0;
+    let copies: Vec<_> = dirty
+        .iter()
+        .map(|(_, ranges)| layout(&mut at, ranges))
+        .collect();
     if at == 0 {
         return None;
     }
-    let memory = memory(host, at)?;
+    let segmented = eligible && at > BLOCK && streaming();
+    if pass(host).is_none() {
+        if segmented {
+            fail(format_args!(
+                "no scatter pass for immutable block-backed send packet"
+            ));
+        }
+        return None;
+    }
+    let backing = if segmented {
+        // Acquire all blocks before reading staging or publishing commands.
+        // None would make the caller copy out of *mutable* staging instead.
+        let blocks = Blocks::try_new(at, || slab(host, BLOCK, true), |block| recycle([block]))
+            .unwrap_or_else(|| {
+                fail(format_args!(
+                    "could not acquire all blocks for {at}-byte immutable send packet"
+                ))
+            });
+        Backing::Blocks(blocks)
+    } else {
+        Backing::Single(slab(host, at, false)?)
+    };
+    let memory = Memory {
+        busy: Busy::new(at, &backing),
+        backing,
+    };
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
+    let mut work = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
-        // (80,000 runs of some words a frame: in pieces of work.)
-        let mut to = memory.data + copy.pairs.0 as usize;
+        for &run in &copy.runs {
+            moves.extend(memory.run(run).map(|(guest, slab, within, n)| {
+                (
+                    from.checked_add(guest).expect("send source overflow"),
+                    slab.address(within),
+                    n,
+                )
+            }));
+        }
+        // (80,000 runs of some words a frame: in pieces of work.) Each
+        // job owns a disjoint logical range, even if it crosses a block.
+        let mut to = copy.pairs.0;
         for ranges in ranges.chunks(RUNS_AT_A_TIME) {
-            let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-            if words > 0 {
-                work.push((from, ranges, to));
-                to += words * 8;
+            let words: usize = ranges
+                .iter()
+                .filter(|&&(a, b)| short(a, b - a))
+                .map(|r| (r.1 - r.0) / 4)
+                .sum();
+            if words != 0 {
+                let bytes = pair_bytes(words as u64);
+                work.push((from, ranges, to, bytes));
+                to = to.checked_add(bytes).expect("send worker range overflow");
             }
         }
     }
     let one = |i: usize| {
-        let (from, ranges, to) = work[i];
-        let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
-            for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (its CPU side, which
-                // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
-                unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
+        let (from, ranges, at, bytes) = work[i];
+        let spans = memory.parts(at, bytes).map(|(slab, within, n)| {
+            (
+                slab.address(within),
+                usize::try_from(n / 8).expect("send worker span too large"),
+            )
+        });
+        pair_runs(ranges, spans, |&dest, index, guest, words| {
+            // SAFETY: the submitting thread holds staging unchanged until
+            // the workers join. Each output span lies in a mapped block
+            // owned by this packet; no two jobs write the same pair.
+            unsafe {
+                let src = (from as *const u8).add(guest as usize).cast::<u32>();
+                let dst = (dest as *mut [u32; 2]).add(index);
+                for i in 0..words {
+                    // short() checked that the final guest offset fits.
+                    dst.add(i as usize)
+                        .write([guest + i * 4, src.add(i as usize).read_unaligned()]);
                 }
             }
-        }
+        });
     };
     crate::land::each_under(work.len(), &one);
     STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
-    STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
+    STATS[2].fetch_add(copies.iter().map(|c| c.pairs.1).sum(), Ordering::Relaxed);
     crate::shadow::copy_all(moves);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies })
+}
+
+/// Split a *physical* pair span at both Dispatch's group limit and the
+/// shader's uint addressing window. Only large dedicated resources can
+/// need a window other than zero; a block's offsets are always local.
+fn dispatches(mut within: u64, bytes: u64) -> impl Iterator<Item = (u64, u32, u32)> {
+    const WINDOW: u64 = 1 << 32;
+    const MOST: u64 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION as u64;
+    assert!(within % 8 == 0 && bytes % 8 == 0);
+    let end = within.checked_add(bytes).expect("scatter range overflow");
+    std::iter::from_fn(move || {
+        if within == end {
+            return None;
+        }
+        let offset = within % WINDOW;
+        let base = within - offset;
+        let n = ((end - within).min(WINDOW - offset) / 8).min(MOST);
+        within += n * 8;
+        Some((
+            base,
+            u32::try_from(offset).unwrap(),
+            u32::try_from(n).unwrap(),
+        ))
+    })
 }
 
 impl Own {
@@ -272,9 +601,19 @@ impl Own {
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
-            for &(a, from, n) in &copy.runs {
-                // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
+            for &run in &copy.runs {
+                for (guest, slab, within, n) in self.memory.run(run) {
+                    // SAFETY: the caller's; live buffers, ranges inside them.
+                    unsafe {
+                        list.CopyBufferRegion(
+                            &shadow.buffer,
+                            guest as u64,
+                            &slab.buffer,
+                            within,
+                            n as u64,
+                        )
+                    };
+                }
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
             if copy.pairs.1 > 0 {
@@ -283,7 +622,9 @@ impl Own {
                 }
                 state = Some(write);
             }
-            let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+            let hashed = shadow
+                .card_sides()
+                .is_some_and(|(_, before, _)| before.is_some());
             if let Some(was) = state
                 && hashed
                 && (!copy.runs.is_empty() || copy.pairs.1 > 0)
@@ -301,18 +642,28 @@ impl Own {
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
-                list.SetComputeRootShaderResourceView(1, self.memory.buffer.GetGPUVirtualAddress());
-                for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
+                let mut bound = None;
+                for ((shadow, _), copy) in dirty
+                    .iter()
+                    .zip(&self.copies)
+                    .filter(|(_, c)| c.pairs.1 > 0)
+                {
                     list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
-                    const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
                     let (at, words) = copy.pairs;
-                    let mut done = 0;
-                    while done < words {
-                        let n = (words - done).min(MOST);
-                        let constants = [at as u32 + done * 8, n];
-                        list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
-                        list.Dispatch(n.div_ceil(64), 1, 1);
-                        done += n;
+                    for (slab, within, bytes) in self.memory.parts(at, pair_bytes(words)) {
+                        for (base, offset, n) in dispatches(within, bytes) {
+                            let srv = slab
+                                .gpu
+                                .checked_add(base)
+                                .expect("send SRV address overflow");
+                            if bound != Some(srv) {
+                                list.SetComputeRootShaderResourceView(1, srv);
+                                bound = Some(srv);
+                            }
+                            let constants = [offset, n];
+                            list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                            list.Dispatch(n.div_ceil(64), 1, 1);
+                        }
                     }
                 }
             }
@@ -325,5 +676,53 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_work_continues_the_guest_offset_across_nonadjacent_spans() {
+        let mut at = BLOCK - 16;
+        let ranges = [(16, 20), (32, 48), (256, 256)];
+        let copy = layout(&mut at, &ranges);
+        assert!(copy.runs.is_empty());
+        assert_eq!(copy.pairs, (BLOCK - 16, 5));
+        assert_eq!(at, BLOCK + 32); // 40 payload bytes and 8 padding
+        let mut emitted = Vec::new();
+        pair_runs(
+            &ranges,
+            [(9, 2), (3, 3)].into_iter(),
+            |&id, within, guest, words| emitted.push((id, within, guest, words)),
+        );
+        assert_eq!(emitted, [(9, 0, 16, 1), (9, 1, 32, 1), (3, 0, 36, 3)]);
+    }
+
+    #[test]
+    fn dispatch_count_and_source_offset_never_wrap() {
+        let most = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION * 64;
+        let window = 1u64 << 32;
+        let groups: Vec<_> = dispatches(window - 8, (u64::from(most) + 3) * 8).collect();
+        assert_eq!(
+            groups,
+            [
+                (0, u32::MAX - 7, 1),
+                (window, 0, most),
+                (window, most * 8, 2)
+            ]
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn unaddressable_guest_words_go_as_a_copy() {
+        let a = 1usize << 32;
+        let mut at = 0;
+        let copy = layout(&mut at, &[(a - 4, a), (a, a + 8)]);
+        assert_eq!(copy.runs, [(a, 0, 8)]);
+        assert_eq!(copy.pairs, (16, 1));
+        assert_eq!(at, 32);
     }
 }
