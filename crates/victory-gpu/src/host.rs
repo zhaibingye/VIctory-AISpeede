@@ -4566,7 +4566,7 @@ impl Host {
         let mut looks = None;
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = if send::own() { send::take(self, &dirty) } else { None };
+        let own = if send::own() { send::take(self, &dirty, flown && relay()) } else { None };
         taking.end();
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
@@ -4810,7 +4810,16 @@ impl Host {
     /// ([`Host::card_back`]): its lists are free for the next plan. Called
     /// when nothing of ours is on the card, so the compare's results start
     /// from the beginning again.
-    fn card_done(&self, plan: CardPlan) {
+    fn card_done(&self, plan: CardPlan, flight_fence: Option<u64>) {
+        if plan.sends.as_ref().is_some_and(send::Memory::segmented) {
+            // The prelude reads all its packet blocks on this same Direct queue.
+            // Do not recycle any block on a missing fence, an error sentinel,
+            // or progress on a different queue (including the relay fetch fence).
+            let completed = unsafe { self.fence.GetCompletedValue() };
+            if !flight_fence.is_some_and(|sent| sent != 0 && sent <= completed && completed != u64::MAX) {
+                fail(format_args!("Direct Queue did not confirm segmented immutable upload retirement"));
+            }
+        }
         if let Some(looks) = plan.looks {
             looks.read();
         }
@@ -5238,7 +5247,7 @@ impl Host {
                         read_backs(flight.lists[i].host());
                     }
                     if let Some(card) = flight.card {
-                        self.card_done(card);
+                        self.card_done(card, Some(flight.fence));
                     }
                     if let Some(own) = flight.own {
                         own.landed();
@@ -5721,7 +5730,7 @@ impl Host {
                             read_backs(flight.lists[i].host());
                         }
                         if let Some(card) = flight.card {
-                            self.card_done(card);
+                            self.card_done(card, Some(flight.fence));
                         }
                         for detached in &mut flight.lists {
                             detached.release_tables();
@@ -6217,7 +6226,7 @@ impl Host {
         let back = crate::picked::with(declared, &picked.written);
         hand_back(&back);
         if let Some(card) = card {
-            self.card_done(card);
+            self.card_done(card, None);
         }
         #[cfg(feature = "diagnostics")]
         if !back.is_empty() {
@@ -9515,6 +9524,7 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
+        send::report();
         if packed_fetch() {
             // Reset at every meter interval, not only at the five-second log.
             let [logical, copies, requested, moved] = std::array::from_fn(|i| PACKET_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
