@@ -1,6 +1,23 @@
 # VIctory：Xbox Series S 模式
 
-本项目只做 Xbox Series S（XSS）模式。**最低准入配置是 Windows PC、16 GB RAM + 6 GB 独立显存。目标是在同等正确画面、同一可操作场景下，相对最新版 `trustno1-coder/VIctory-NVIDIA` 的 Series S 路径明显提高实际渲染帧率，并降低内存、显存与带宽开销。** 每轮固定并记录上游默认分支和本分支的完整提交；分叉点不是性能基准。优化的是通用路径，不为本机单做低配版，也不能让更高配置更慢或更卡。优先消除通用的内存、显存和搬运浪费，不靠降画质、删渲染工作或给所有机器套固定资源上限达标。
+本项目只做 Xbox Series S（XSS）模式。`beta.0.1.21` 已在本机的 16 GB RAM、RTX 3060 Laptop（6 GB 独显）上，从 `play` 和 `Play-VIctory.cmd` 进入宿舍并验证了转镜头和移动。**这是预发布，不代表全流程稳定。**
+
+## 快速开始
+
+1. 打开 [beta.0.1.21 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.21-beta)，下载 Windows x64 的 ZIP 并解压。不要下载页面自动生成的 `Source code` 来当启动器。
+2. 准备自己合法持有的 Xbox Series 版游戏（本次测试的是 `v1.0.2.1`）。在解压目录打开 PowerShell，替换下面的游戏入口路径后运行：
+
+   ```powershell
+   .\victory.exe play "D:\你的游戏目录\game_scarlett_master.exe" --dlss off --no-framegen-ready --fps 30
+   ```
+
+3. 出现账户提示后按画面提示确认。也可以把 `victory.exe` 和 `Play-VIctory.cmd` 放在游戏入口旁，双击 `Play-VIctory.cmd` 启动。
+
+**首次建议关闭 DLSS 和帧生成。** 本版默认关闭 BVH 光追；旧设置如曾开启这些功能，请按 **F1** 关掉并重启。开启 BVH 后加载仍可能内存不足。包中不含游戏或存档；更新前建议备份 `%LOCALAPPDATA%\victory` 下的原数据。
+
+## 开发目标
+
+**最低准入配置是 Windows PC、16 GB RAM + 6 GB 独立显存。目标是在同等正确画面、同一可操作场景下，相对最新版 `trustno1-coder/VIctory-NVIDIA` 的 Series S 路径明显提高实际渲染帧率，并降低内存、显存与带宽开销。** 每轮固定并记录上游默认分支和本分支的完整提交；分叉点不是性能基准。优化的是通用路径，不为本机单做低配版，也不能让更高配置更慢或更卡。优先消除通用的内存、显存和搬运浪费，不靠降画质、删渲染工作或给所有机器套固定资源上限达标。
 
 ## 下一阶段：重构 CPU/GPU 缓冲同步
 
