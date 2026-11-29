@@ -65,9 +65,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SPANS_QUICK", "1"),
     ("VICTORY_SYNC_FINE", "1"),
     ("VICTORY_HEAP_SYNC_AT_SUBMIT", "1"),
-    // THE RAY-TRACING BUILD (branch `raytracing`): the title's own ray tracing runs (its structure builder
-    // and ray programs). The light estimate below switches itself off while it does (ambient.rs).
-    ("VICTORY_BVH_BUILDER", "1"),
+    // Keep the title's ray tracing opt-in on the compatibility entry. The
+    // low-memory route still fails with a real builder even after the slot fix.
+    // Enable it in F1 or with `play --set VICTORY_BVH_BUILDER=1` to retest.
     // A draw that finds no free dynamic descriptor slot waits for the next landing without the
     // submission lock (host.rs `wait_for_slots`). With ray tracing on, at 9,000 to 12,000 draws a
     // frame, the submitting thread stood about 48 ms a frame at that lock; about 13 ms with it off.
@@ -486,6 +486,21 @@ mod tests {
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_FRAMEGEN")), (None, None));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("33333"));
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_NEW")), (Some("0"), Some("2")));
+    }
+
+    #[test]
+    fn ray_tracing_is_opt_in_without_disabling_water_lighting() {
+        let mut o = options();
+        let value = |s: &BTreeMap<String, String>| s.get("VICTORY_BVH_BUILDER").cloned();
+        let defaults = settings(&o, &[], None);
+        assert_eq!(value(&defaults), None);
+        assert_eq!(defaults.get("VICTORY_WATER_LIGHT").map(String::as_str), Some("1"));
+        let enabled = parse_menu("VICTORY_BVH_BUILDER=1\r\n");
+        assert_eq!(value(&settings(&o, &enabled, None)).as_deref(), Some("1"));
+        o.more = vec!["VICTORY_BVH_BUILDER=0".to_owned()];
+        assert_eq!(value(&settings(&o, &enabled, None)).as_deref(), Some("0"));
+        o.more = vec!["VICTORY_BVH_BUILDER=1".to_owned()];
+        assert_eq!(value(&settings(&o, &[], None)).as_deref(), Some("1"));
     }
 
     #[test]
