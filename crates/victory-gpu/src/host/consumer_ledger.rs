@@ -181,6 +181,8 @@ impl Ledger {
         }
     }
 
+    pub(super) fn ordinal(&self, owner: u64) -> Option<usize> { self.ids.get(&owner).copied() }
+
     pub(super) fn summary(&self) -> String {
         let mut total = Counts::default();
         total.add(&self.other);

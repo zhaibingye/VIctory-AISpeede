@@ -3910,6 +3910,10 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+#[cfg(feature = "consumer-audit")]
+mod consumer_audit;
+#[cfg(any(feature = "consumer-audit", test))]
+mod consumer_ledger;
 pub(crate) mod indirects;
 mod font;
 mod menu;
@@ -4567,6 +4571,13 @@ impl Host {
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
                         crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                        #[cfg(feature = "consumer-audit")]
+                        if consumer_audit::active() {
+                            let base = shadow.span().0 as usize;
+                            for &(a, b) in ranges {
+                                consumer_audit::observe(consumer_ledger::Use::Upload, Some(shadow.id()), base.saturating_add(a), base.saturating_add(b));
+                            }
+                        }
                         #[cfg(feature = "diagnostics")]
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
                         if own.is_none() && before.is_some() && !ranges.is_empty() {
@@ -5057,6 +5068,8 @@ impl Host {
             }
         }
         land::spent(land::stat::CARD, merging);
+        #[cfg(feature = "consumer-audit")]
+        consumer_audit::merged(&pieces, copy_queue.is_none());
         COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
         if let Some(f) = fetch.as_mut() {
             if let Some(check) = &check {
@@ -7802,6 +7815,8 @@ impl HostList {
                         crate::heap_marks::prep_wrote();
                     }
                     crate::port::copied(dst, src, len);
+                    #[cfg(feature = "consumer-audit")]
+                    consumer_audit::observe(consumer_ledger::Use::CpuCopy, None, src, src.saturating_add(len));
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
@@ -7818,6 +7833,9 @@ impl HostList {
                         copies += 1;
                     }
                     crate::port::filled(src, len);
+                    // At the host Copy/Fill request, including wide fills which execute later.
+                    #[cfg(feature = "consumer-audit")]
+                    consumer_audit::observe(consumer_ledger::Use::CpuFill, None, src, src.saturating_add(len));
                     if wide_fills() {
                         batch.fills.push((dst, src, len));
                         bytes += len as u64;
@@ -7883,6 +7901,8 @@ impl HostList {
                     // range a dispatch writes made thousands of write-watch
                     // askings a frame).
                     batch.flush_one(shadow);
+                    #[cfg(feature = "consumer-audit")]
+                    consumer_audit::observe(consumer_ledger::Use::GpuDeclaredWrite, Some(shadow.id()), *address, address.saturating_add(*len));
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
                     shadow.writing(*address, *len);
@@ -8562,6 +8582,8 @@ impl Batch {
     fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
+        #[cfg(feature = "consumer-audit")]
+        consumer_audit::observe(consumer_ledger::Use::Refresh, Some(shadow.id()), from, to);
         let copied = shadow.update(from, to - from);
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
@@ -9345,6 +9367,8 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        #[cfg(feature = "consumer-audit")]
+        consumer_audit::present();
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
