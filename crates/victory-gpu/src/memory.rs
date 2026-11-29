@@ -1426,6 +1426,7 @@ mod tests {
     fn packed_replacement_keeps_slots_and_sweeps_old_only_claims() {
         let _turn = crate::indirect::tests::warp_turn();
         let Some(mut m) = Memory::new() else {
+            assert!(std::env::var_os("VICTORY_REQUIRE_NATIVE_BVH_FIXTURE").is_none(), "no by-address D3D12 backing");
             eprintln!("no by-address D3D12 backing; cannot exercise packed landing");
             return;
         };
