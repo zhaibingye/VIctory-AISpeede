@@ -225,10 +225,28 @@ enum Does {
     Read { from: usize, to: usize, asked: bool },
     /// A refresh of a host copy (named by its address).
     Refresh { shadow: usize, from: usize, to: usize },
-    /// A copy that its list does on the card ([`place`]).
-    Placed { dst: usize, src: usize, len: usize },
+    /// A copy that stays in its list ([`place`]), including its CPU obligations at preparation.
+    Placed { dst: usize, src: usize, len: usize, waits: place::Waits, uploads_source: bool },
     /// Anything, anywhere.
     Run,
+}
+
+impl Does {
+    fn placed(written: &[(usize, usize)], dst: usize, src: usize, len: usize, uploads_source: bool) -> Self {
+        let waits = place::Waits::for_copy(written, dst, src, len, uploads_source);
+        Self::Placed { dst, src, len, waits, uploads_source }
+    }
+
+    /// The CPU reads checked by `place::read_by`, if this step stays on the CPU.
+    fn cpu_read(self) -> Option<(usize, usize)> {
+        match self {
+            Self::Copy { src, len, .. } | Self::Fill { src, len, .. } | Self::Placed { src, len, uploads_source: true, .. } => {
+                Some((src, src + len))
+            }
+            Self::Read { from, to, .. } => Some((from, to)),
+            Self::Refresh { .. } | Self::Placed { .. } | Self::Run => None,
+        }
+    }
 }
 
 fn meet(a: (usize, usize), b: (usize, usize)) -> bool {
@@ -272,8 +290,12 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     let mut taken = vec![false; does.len()];
     let (mut read, mut written) = (Vec::new(), Vec::new());
     let mut more = Vec::new();
+    let mut placed_source_waits = false;
+    let mut placed_dests = Vec::new();
     for (i, d) in does.iter().enumerate() {
         match *d {
+            Does::Placed { waits: place::Waits::Yes, .. } => placed_source_waits = true,
+            Does::Placed { waits: place::Waits::ForReaders, dst, len, .. } => placed_dests.push((dst, dst + len)),
             Does::Run => return Err("a step of ours runs"),
             Does::Read { asked: true, .. } => return Err("a texture reads it"),
             Does::Copy { asked: true, .. } | Does::Fill { asked: true, .. } => more.push(i),
@@ -318,7 +340,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     // of them: as it should after the steps ahead of it, but not after those
     // behind it that read or write its bytes.
     for (p, d) in does.iter().enumerate() {
-        if let Does::Placed { dst, src, len } = *d
+        if let Does::Placed { dst, src, len, .. } = *d
             && (touched(&read, (dst, dst + len)) || touched(&written, (dst, dst + len)) || touched(&written, (src, src + len)))
         {
             let (to, from) = ((dst, dst + len), (src, src + len));
@@ -330,6 +352,18 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             if !by_order || found.is_some() {
                 return Err(BEHIND_PLACED);
             }
+        }
+    }
+    // `Some(Taken)` bypasses the submission's whole late_blocked wait. A placed
+    // upload is never taken. A placed destination can wait until landing only
+    // when no remaining CPU step reads it (in any of the submission's lists).
+    if placed_source_waits {
+        return Err("a copy at its place must upload its source after flights land");
+    }
+    if !placed_dests.is_empty() {
+        join_ranges(&mut placed_dests, []);
+        if does.iter().enumerate().any(|(i, d)| !taken[i] && d.cpu_read().is_some_and(|r| touched(&placed_dests, r))) {
+            return Err("a CPU step reads a placed destination before flights land");
         }
     }
     let order: Vec<usize> = (0..does.len()).filter(|&i| taken[i]).collect();
@@ -469,7 +503,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     to: *at + *len,
                 },
                 Step::Run(_) => Does::Run,
-                Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
+                Step::Placed(p) => Does::placed(written, p.dst, p.src, p.len, p.uploads_source()),
                 Step::GpuWrite(..) | Step::Host(..) => continue,
             });
             steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
@@ -794,7 +828,7 @@ impl Host {
                 _ => match fill_to(runs, steps[i]) {
                     Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
                     Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
-                    None => continue,
+                    None => return Err("a chosen fill has no card destination"),
                 },
             };
             ops.push(Op {
@@ -1047,7 +1081,7 @@ mod tests {
     /// bytes behind it, not of what did ahead of it.
     #[test]
     fn copies_at_their_place_stand_in_the_way_of_what_is_behind_them() {
-        let placed = Does::Placed { dst: 2000, src: 3000, len: 64 };
+        let placed = Does::placed(&[], 2000, 3000, 64, false);
         let behind = |does: &[Does]| {
             let mut found = None;
             let refused = plan(does, 2, true, &mut found);
@@ -1064,6 +1098,36 @@ mod tests {
         assert_eq!(behind(&[placed, copy(3000, 5000, 8, true)]), Some((0, 1)));
         assert_eq!(behind(&[copy(2060, 5000, 8, true), placed]), None);
         assert_eq!(behind(&[placed, copy(2060, 5000, 8, true)]), Some((0, 1)));
+    }
+
+    #[test]
+    fn placed_waits_survive_an_independent_card_fill() {
+        // The fill is blocked and can be taken. The first blocker alone says
+        // nothing about the placed copy that run_deferred will still prepare.
+        let written = [(1000, 1064), (3000, 3001)];
+        let independent = fill(1000, 64, true);
+        let placed = |upload| Does::placed(&written, 2000, 3000, 64, upload);
+        for by_order in [false, true] {
+            let choose = |does: &[Does]| plan(does, 1, by_order, &mut None);
+            assert!(choose(&[independent, placed(true)]).is_err()); // Waits::Yes
+            assert_eq!(choose(&[independent, placed(false)]), Ok(vec![(0, 0)])); // ForReaders, no reader
+            for reader in [
+                fill(2063, 8, false),
+                copy(4000, 2063, 8, false),
+                Does::Read { from: 2063, to: 2071, asked: false },
+                Does::placed(&written, 4000, 2063, 8, true),
+            ] {
+                assert!(choose(&[independent, placed(false), reader]).is_err(), "residual reader: {reader:?}");
+            }
+            assert_eq!(choose(&[independent, placed(false), fill(2064, 8, false)]), Ok(vec![(0, 0)]));
+        }
+        // With ordered placed copies, a reader taken *ahead* of the copy is no
+        // longer a CPU reader. One behind it still cannot be moved in front.
+        let written = [(1000, 1064), (2000, 2001)];
+        let placed = Does::placed(&written, 2000, 3000, 64, true); // destination only: ForReaders
+        let reader = fill(2000, 8, true);
+        assert_eq!(plan(&[independent, reader, placed], 1, true, &mut None), Ok(vec![(0, 0), (1, 0)]));
+        assert_eq!(plan(&[independent, placed, reader], 1, true, &mut None), Err(BEHIND_PLACED));
     }
 
     /// Whatever the steps, done level by level (in a level every read

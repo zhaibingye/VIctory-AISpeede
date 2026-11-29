@@ -62,16 +62,13 @@ pub(super) struct Placed {
 }
 
 impl Placed {
+    pub(super) fn uploads_source(&self) -> bool {
+        self.from.is_some()
+    }
+
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
-        let source = touches(written, self.src, self.src + self.len);
-        if source && self.from.is_some() {
-            return Waits::Yes;
-        }
-        match source || touches(written, self.dst, self.dst + self.len) {
-            true => Waits::ForReaders,
-            false => Waits::No,
-        }
+        Waits::for_copy(written, self.dst, self.src, self.len, self.uploads_source())
     }
 
     /// At submission, in the order of the steps: the list's upload memory
@@ -103,10 +100,24 @@ impl Placed {
 /// Whether a copy waits for flights before its submission is prepared: not;
 /// yes, as it takes a source on the CPU that they may write; or only if
 /// another step of the submission reads its destination on the CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Waits {
     No,
     ForReaders,
     Yes,
+}
+
+impl Waits {
+    pub(super) fn for_copy(written: &[(usize, usize)], dst: usize, src: usize, len: usize, uploads_source: bool) -> Self {
+        let source = touches(written, src, src + len);
+        if source && uploads_source {
+            Self::Yes
+        } else if source || touches(written, dst, dst + len) {
+            Self::ForReaders
+        } else {
+            Self::No
+        }
+    }
 }
 
 /// Whether a step of `runs` reads one of `ranges` on the CPU.
@@ -121,7 +132,7 @@ pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bo
             }
             &Step::Plane((at, len), _) => touches(&ranges, at, at.saturating_add(len)),
             Step::Host(_, (from, to)) => touches(&ranges, *from, *to),
-            Step::Placed(p) => p.from.is_some() && touches(&ranges, p.src, p.src + p.len),
+            Step::Placed(p) => p.uploads_source() && touches(&ranges, p.src, p.src + p.len),
             _ => false,
         })
     })
