@@ -39,8 +39,11 @@ pub(crate) struct Staging {
     buffer: ID3D12Resource,
     /// Where in `buffer` it begins (the footprints count from there).
     base: u64,
-    /// Back in the pool with the last list that names it.
-    _piece: Option<crate::pool::StagingPiece>,
+    /// Dropped only with the last owner, including the cache. A confirmed
+    /// ahead copy can cover this piece only if no other reader acquired it.
+    piece: Option<crate::pool::StagingPiece>,
+    /// Immutable creation policy, not proof that the copy remains exclusive.
+    single_ahead: bool,
     /// Its bytes.
     #[cfg(feature = "diagnostics")]
     size: u64,
@@ -1324,6 +1327,12 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
 }
 
 impl Staging {
+    /// Only these allocations could require a provenance update. Ordinary
+    /// allocations and the default-off path need no atomic write for one.
+    fn ahead_piece(&self) -> Option<&crate::pool::StagingPiece> {
+        if self.single_ahead { self.piece.as_ref() } else { None }
+    }
+
     /// Levels on demand: what says, beside the mapping, which levels of
     /// the texture are the title's now. First the lowest level a live view
     /// of the texture shows (0 without a view that says): the title's own
@@ -1901,6 +1910,8 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let s = {
         let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        // Pin the same entry while asking about title memory; neither the
+        // staging buffer nor its upload mapping is used or returned here.
         map.as_ref()?.get(&(resource as usize))?.clone()
     };
     let whole = !ask
@@ -2115,8 +2126,26 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     there
 }
 
-/// The staging state of a title texture, made on first use.
+/// All list readers (recorded copies, prelude uploads and deferred refreshes)
+/// acquire their staging here. A new piece for one of these is never exclusive.
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
+    staging_for(resource, copy, first, false)
+}
+
+/// Only the ahead claim may request a new piece with a single reader,
+/// and only when the fenced retirement experiment was explicitly enabled.
+fn ahead_staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
+    static FENCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let fenced = *FENCED.get_or_init(|| std::env::var_os("VICTORY_FENCED_AHEAD_STAGING").is_some_and(|v| v == "1"));
+    staging_for(resource, copy, first, fenced)
+}
+
+fn staging_for(
+    resource: This,
+    copy: &crate::resource::HostTexture,
+    first: u32,
+    single_ahead: bool,
+) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
@@ -2127,6 +2156,13 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         && s.first <= first.max(copy.base)
         && s.serial == copy.serial
     {
+        // Another caller can now record a copy from this piece. Its list
+        // may still be running after the ahead fence and the last Arc drop.
+        // Revoke under the cache lock *before* handing out the Arc, even
+        // for another ahead claim or a caller that ends up not copying.
+        if let Some(piece) = s.ahead_piece() {
+            piece.shared();
+        }
         return Some(s.clone());
     }
     let (memory, desc) = crate::resource::texture_memory(resource)?;
@@ -2170,7 +2206,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             Some(&mut total),
         );
     }
-    let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
+    let (piece, buffer, base, data) = match crate::pool::staging(host, total, single_ahead) {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
         None => {
             let speculative = PICKING.get().is_some() && !BAKING.get();
@@ -2196,7 +2232,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     let s = Arc::new(Staging {
         buffer,
         base,
-        _piece: piece,
+        piece,
+        single_ahead,
         #[cfg(feature = "diagnostics")]
         size: total,
         data,

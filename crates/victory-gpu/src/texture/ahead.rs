@@ -13,7 +13,7 @@
 //! it as any texture.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -52,6 +52,9 @@ pub(crate) struct Job {
     staging: Arc<Staging>,
     copy: Arc<HostTexture>,
     asked: std::time::Instant,
+    /// Shared by all handles, and never reset: a second queue submission
+    /// would introduce a GPU reader not covered by the first completion.
+    sent: AtomicBool,
     /// What to do when it has run; `None`: it has.
     then: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
 }
@@ -123,7 +126,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         return turned_down();
     }
     super::PICKING.set(Some(there));
-    let staging = super::staging(resource, &copy, first);
+    let staging = super::ahead_staging(resource, &copy, first);
     super::PICKING.set(None);
     let Some(staging) = staging.filter(|s| {
         !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
@@ -134,7 +137,13 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
-    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
+    let job = Arc::new(Job {
+        staging,
+        copy,
+        asked: std::time::Instant::now(),
+        sent: AtomicBool::new(false),
+        then: Mutex::new(Some(Vec::new())),
+    });
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
@@ -144,15 +153,25 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     Some(Taken::New(job))
 }
 
-/// Sends a job of [`take`] on its way.
-pub(crate) fn send(job: &Arc<Job>) {
-    QUEUE.0.lock().unwrap_or_else(|e| e.into_inner()).push_back(job.clone());
-    QUEUE.1.notify_one();
+/// Sends a job of [`take`] on its way. False if another handle already sent it.
+pub(crate) fn send(job: &Arc<Job>) -> bool {
+    enqueue_once(&job.sent, &QUEUE, job)
 }
 
-/// Waits until every upload currently on its way here has finished copying
-/// and run its completion callbacks (queuing slot flips into `FLIPS`).
-/// Returns how many jobs were waited for.
+fn enqueue_once<T: Clone>(sent: &AtomicBool, queue: &(Mutex<VecDeque<T>>, Condvar), job: &T) -> bool {
+    // Only arbitration: the queue mutex publishes the job to the worker.
+    if sent.swap(true, Relaxed) {
+        return false;
+    }
+    queue.0.lock().unwrap_or_else(|e| e.into_inner()).push_back(job.clone());
+    queue.1.notify_one();
+    true
+}
+
+/// Waits for tracked jobs to finish copying and queue their slot flips,
+/// subject to the existing timeout. Returns the count seen at entry. A
+/// claim not yet inserted in `ON_THEIR_WAY` can be missed; this result
+/// is not evidence of copy completion for staging retirement.
 pub(crate) fn drain() -> usize {
     if IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return 0;
@@ -169,8 +188,9 @@ pub(crate) fn drain() -> usize {
     waiting
 }
 
-/// A list is about to record an upload into `copy`: one on its way here runs
-/// first, and no other is taken after it.
+/// A list is about to record an upload into `copy`: prevent a new claim
+/// or wait for a tracked job. This bounded wait can miss a pending claim
+/// not yet inserted into `ON_THEIR_WAY`; it is not a fence.
 pub(crate) fn listed(copy: &HostTexture) {
     if copy.ahead.compare_exchange(NONE, LISTED, Relaxed, Relaxed) != Err(PENDING) {
         return;
@@ -336,6 +356,12 @@ impl Job {
 /// The jobs' copies have run.
 fn finish(jobs: &[Arc<Job>]) {
     for job in jobs {
+        // finish is reached only through publish_if_complete for this
+        // worker's submission. Mark the copy, not the allocation: a cache
+        // hit can still make the piece shared, even after this point.
+        if let Some(piece) = job.staging.ahead_piece() {
+            piece.copy_finished();
+        }
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
         job.staging.note_held();
@@ -390,6 +416,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn concurrent_sends_and_a_late_send_queue_only_one_copy() {
+        let sent = AtomicBool::new(false);
+        let queue = (Mutex::new(VecDeque::new()), Condvar::new());
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| enqueue_once(&sent, &queue, &7));
+            }
+        });
+        assert_eq!(queue.0.lock().unwrap().pop_front(), Some(7));
+        // A handle may outlive both dequeue and completion.
+        assert!(!enqueue_once(&sent, &queue, &7));
+        assert!(queue.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn host_error_reaches_the_worker_without_publishing() {
         use windows::Win32::Foundation::E_OUTOFMEMORY;
         let failed = Err(Error::from_hresult(E_OUTOFMEMORY));
@@ -435,9 +476,11 @@ mod tests {
         assert!(Arc::ptr_eq(&job, &same));
         job.then(move || told.send(1).unwrap());
         same.then(move || also.send(2).unwrap());
-        send(&job);
+        assert!(send(&job));
+        assert!(!send(&same));
         let wait = std::time::Duration::from_secs(20);
         assert_eq!((heard.recv_timeout(wait), heard.recv_timeout(wait)), (Ok(1), Ok(2)));
+        assert!(!send(&job));
         assert!(there(texture) && claim(texture, 0, u64::MAX).is_none());
         // Level 0 as the card has it, and as the layout says.
         let layout = crate::resource::texture_memory(texture)
