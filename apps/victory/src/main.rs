@@ -139,7 +139,7 @@ enum Command {
     /// (about 70 MB) to where `play` looks for them.
     #[cfg(windows)]
     GetDlss,
-    /// Prepare, map and bind a title executable; with --execute, run it.
+    /// Prepare and bind a title; with --execute, use the same settings as play.
     Run {
         exe: PathBuf,
         /// What unimplemented imports do when called.
@@ -151,6 +151,13 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
+        /// Bypass the play preset and F1 settings (the old run behaviour; for comparisons).
+        #[cfg(windows)]
+        #[arg(long, requires = "execute")]
+        engine_defaults: bool,
+        #[cfg(windows)]
+        #[command(flatten)]
+        graphics: play::LaunchOptions,
         /// Compatibility option; only the Series S profile is supported.
         #[arg(long = "console", value_name = "MODEL", value_parser = ["series-s"])]
         _console: Option<String>,
@@ -203,11 +210,11 @@ fn main() -> Result<()> {
     // Started with nothing after its name (a double click): play.
     let bare = std::env::args_os().len() == 1;
     let cli = if bare && cfg!(windows) { Cli::parse_from(["victory", "play"]) } else { Cli::parse() };
-    // Play puts its settings into the environment and names its log file
-    // before anything else is set up.
+    // Normal launches apply the same settings and name their log before
+    // logging starts. Bind-only and the explicit diagnostic bypass do not.
     #[cfg(windows)]
     if let Command::Play(options) = &cli.command {
-        let done = play::prepare(options).and_then(|exe| {
+        let done = play::prepare(options.exe.as_deref(), &options.graphics, true).and_then(|exe| {
             victory_core::logging::init("info");
             run::run(&exe, Unimplemented::Trap, false, true)
         });
@@ -219,6 +226,20 @@ fn main() -> Result<()> {
         }
         return done;
     }
+    #[cfg(windows)]
+    let prepared = match &cli.command {
+        Command::Run { exe, execute, engine_defaults, graphics, unimplemented, strict, title_args, .. } => {
+            if *execute && !engine_defaults {
+                let restart = !strict && matches!(unimplemented, Unimplemented::Trap) && title_args.is_empty();
+                Some(play::prepare(Some(exe), graphics, restart)?)
+            } else {
+                anyhow::ensure!(*graphics == play::LaunchOptions::default(),
+                    "graphics options require run --execute without --engine-defaults");
+                None
+            }
+        }
+        _ => None,
+    };
     victory_core::logging::init("info");
     match cli.command {
         Command::Inspect {
@@ -274,6 +295,8 @@ fn main() -> Result<()> {
             ..
         } => {
             victory_hle::runtime::set_title_args(title_args);
+            #[cfg(windows)]
+            let exe = prepared.unwrap_or(exe);
             run::run(&exe, unimplemented, strict, execute)
         }
         #[cfg(all(windows, feature = "diagnostics"))]

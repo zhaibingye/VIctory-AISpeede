@@ -108,13 +108,20 @@ const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performanc
 pub(crate) struct Play {
     /// The title's executable. Without it, use VICTORY_GAME_DIR if set,
     /// otherwise look beside the launcher and in the current folder.
-    exe: Option<PathBuf>,
+    pub(crate) exe: Option<PathBuf>,
     /// Compatibility flag; Series S is the only supported profile.
     #[arg(long = "series-s")]
     _series_s: bool,
-    /// DLSS in place of the title's upscaling (needs NVIDIA's files).
-    #[arg(long, default_value = "quality", value_parser = DLSS_MODES)]
-    dlss: String,
+    #[command(flatten)]
+    pub(crate) graphics: LaunchOptions,
+}
+
+/// One graphics profile for all normal ways of starting the game.
+#[derive(clap::Args, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LaunchOptions {
+    /// DLSS in place of the title's upscaling (needs NVIDIA's files; default: quality).
+    #[arg(long, value_parser = DLSS_MODES)]
+    dlss: Option<String>,
     /// DLSS frame generation on from the start: frames shown for each one
     /// rendered, 2 to 6. Without it, it is ready and the F1 menu switches it.
     #[arg(long, value_parser = clap::value_parser!(u32).range(2..=6))]
@@ -122,9 +129,9 @@ pub(crate) struct Play {
     /// Frame generation not made ready at the start.
     #[arg(long)]
     no_framegen_ready: bool,
-    /// Frames a second at most (30: the title's own rate; 1000: no cap).
-    #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=1000))]
-    fps: u32,
+    /// Frames a second at most (30: the title's own rate; default: no cap).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1000))]
+    fps: Option<u32>,
     /// Add or override a switch, as often as needed: `--set VICTORY_X=1`.
     #[arg(long = "set", value_name = "NAME=VALUE")]
     more: Vec<String>,
@@ -170,9 +177,15 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
 /// (`menu`), `--set` over both. Only current menu choices are applied, so
 /// older saved console and resolution selections are ignored.
 /// `streamline`: the folder with NVIDIA's files, if there is one.
-fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> BTreeMap<String, String> {
+fn dlss_mode<'a>(o: &'a LaunchOptions, menu: &'a [(String, String)]) -> &'a str {
+    menu.iter().rev().find(|(name, _)| name == "VICTORY_MENU_DLSS")
+        .map(|(_, value)| value.as_str()).filter(|d| DLSS_MODES.contains(d))
+        .or(o.dlss.as_deref()).unwrap_or("quality")
+}
+
+fn settings(o: &LaunchOptions, menu: &[(String, String)], streamline: Option<&Path>) -> BTreeMap<String, String> {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-    let dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss);
+    let dlss = dlss_mode(o, menu);
     // 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
     let (mut framegen, mut times) = (o.framegen.is_some(), o.framegen.unwrap_or(2));
     if let Some(saved) = saved("VICTORY_MENU_FRAMEGEN") {
@@ -185,7 +198,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> B
     let fps = saved("VICTORY_MENU_FPS")
         .and_then(|f| f.parse::<u32>().ok())
         .filter(|f| (1..=1000).contains(f))
-        .unwrap_or(o.fps);
+        .or(o.fps).unwrap_or(1000);
 
     let mut s: BTreeMap<String, String> = SETTINGS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
@@ -332,11 +345,11 @@ fn title_path(explicit: Option<&Path>, game_dir: Option<&Path>, here: &Path, exi
 /// Returns the title's path, puts the settings into the environment and names
 /// the log file (`VICTORY_LOG_FILE`). Called first thing, before any thread of
 /// ours is started and before logging is set up.
-pub(crate) fn prepare(o: &Play) -> Result<PathBuf> {
+pub(crate) fn prepare(explicit: Option<&Path>, o: &LaunchOptions, auto_restart: bool) -> Result<PathBuf> {
     let program = std::env::current_exe().context("this program's own path")?;
     let here = program.parent().map(Path::to_path_buf).unwrap_or_default();
     let game_dir = std::env::var_os("VICTORY_GAME_DIR").map(PathBuf::from);
-    let exe = title_path(o.exe.as_deref(), game_dir.as_deref(), &here, Path::is_file)?;
+    let exe = title_path(explicit, game_dir.as_deref(), &here, Path::is_file)?;
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     // (Windows' own long form `\\?\C:\...` back to the plain one.)
     let exe = PathBuf::from(exe.to_string_lossy().trim_start_matches(r"\\?\").to_owned());
@@ -345,13 +358,7 @@ pub(crate) fn prepare(o: &Play) -> Result<PathBuf> {
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     let menu_file = home.join("victory-settings.txt");
     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
-    let wants_dlss = menu
-        .iter()
-        .rev()
-        .find(|(k, _)| k == "VICTORY_MENU_DLSS")
-        .map_or(o.dlss.as_str(), |(_, v)| v.as_str())
-        != "off";
-    if wants_dlss && streamline_dir(&here).is_none() {
+    if dlss_mode(o, &menu) != "off" && streamline_dir(&here).is_none() {
         offer_dlss();
     }
     let streamline = streamline_dir(&here);
@@ -359,11 +366,19 @@ pub(crate) fn prepare(o: &Play) -> Result<PathBuf> {
     // Where the menu saves, and how it starts the title again (`--set` is not carried over).
     let quoted = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
-    s.insert("VICTORY_MENU_PLAY".to_owned(), program.to_string_lossy().into_owned());
-    s.insert(
-        "VICTORY_MENU_ARGS".to_owned(),
-        format!("play {}{}", quoted(&exe), if o.no_framegen_ready { " --no-framegen-ready" } else { "" }),
-    );
+    // Normal run and play restart through the same entry. Debug runs with
+    // custom loader or title arguments must be restarted manually, lest F1
+    // silently discard those arguments.
+    if auto_restart {
+        s.insert("VICTORY_MENU_PLAY".to_owned(), program.to_string_lossy().into_owned());
+        s.insert(
+            "VICTORY_MENU_ARGS".to_owned(),
+            format!("play {}{}", quoted(&exe), if o.no_framegen_ready { " --no-framegen-ready" } else { "" }),
+        );
+    } else {
+        s.remove("VICTORY_MENU_PLAY");
+        s.remove("VICTORY_MENU_ARGS");
+    }
     let log = log_file(&home.join("logs"))?;
     let line: Vec<String> = s.iter().map(|(k, v)| format!("{k}={v}")).collect();
     std::fs::write(&log, format!("# console=series-s build=release switches: {}\n", line.join(" ")))
@@ -414,16 +429,8 @@ mod tests {
         assert_eq!(title_path(None, None, here, |p| p == Path::new(GAME)).unwrap(), Path::new(GAME));
     }
 
-    fn options() -> Play {
-        Play {
-            exe: None,
-            _series_s: false,
-            dlss: "quality".to_owned(),
-            framegen: None,
-            no_framegen_ready: false,
-            fps: 1000,
-            more: Vec::new(),
-        }
+    fn options() -> LaunchOptions {
+        LaunchOptions::default()
     }
 
     #[test]
@@ -478,7 +485,7 @@ mod tests {
     #[test]
     fn options_and_set_are_applied() {
         let mut o = options();
-        (o.dlss, o.framegen, o.fps) = ("off".to_owned(), Some(4), 30);
+        (o.dlss, o.framegen, o.fps) = (Some("off".to_owned()), Some(4), Some(30));
         o.more = vec!["VICTORY_AMBIENT=0".to_owned(), "VICTORY_NEW = 2".to_owned()];
         let s = settings(&o, &[], Some(Path::new("x")));
         let get = |k: &str| s.get(k).map(String::as_str);
@@ -501,6 +508,26 @@ mod tests {
         assert_eq!(value(&settings(&o, &enabled, None)).as_deref(), Some("0"));
         o.more = vec!["VICTORY_BVH_BUILDER=1".to_owned()];
         assert_eq!(value(&settings(&o, &[], None)).as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn normal_run_and_play_accept_and_resolve_the_same_graphics_options() {
+        use crate::{Cli, Command};
+        use clap::Parser;
+        let menu = parse_menu("VICTORY_MENU_FPS=60\r\nVICTORY_BVH_BUILDER=1\r\n");
+        for flags in [
+            &[][..],
+            &["--dlss", "off", "--no-framegen-ready", "--fps", "30", "--set", "VICTORY_BVH_BUILDER=0"][..],
+            &["--dlss", "performance", "--framegen", "3"][..],
+        ] {
+            let play = Cli::try_parse_from(["victory", "play", "my game.exe"].into_iter().chain(flags.iter().copied())).unwrap();
+            let run = Cli::try_parse_from(["victory", "run", "my game.exe", "--execute", "--console", "series-s"].into_iter().chain(flags.iter().copied())).unwrap();
+            let Command::Play(play) = play.command else { panic!("expected play") };
+            let Command::Run { execute: true, engine_defaults: false, graphics, .. } = run.command else { panic!("expected normal run") };
+            assert_eq!(play.graphics, graphics);
+            assert_eq!(settings(&play.graphics, &menu, Some(Path::new("sdk"))), settings(&graphics, &menu, Some(Path::new("sdk"))));
+        }
+        assert!(Cli::try_parse_from(["victory", "run", "game.exe", "--engine-defaults"]).is_err());
     }
 
     #[test]
