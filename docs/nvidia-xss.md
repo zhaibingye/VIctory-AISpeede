@@ -1,6 +1,6 @@
 # VIctory-NVIDIA 对照与窄移植
 
-主要对照和更新／PR 优先参照改为 `trustno1-coder/VIctory-NVIDIA`，保留本项目及原 `arch/xss-buffer-sync` 历史，并非换成 NVIDIA 整树。`fxceless/victory-fork@368967f` 只留作历史对照。2026-11-29 核实 NVIDIA `main` 与 `v2026.11.29.01` 均为 `829188e969ffd2907e5867c5d9aca29bd91cb1b6`。未修改参照单独离线编译：`cargo build --locked --offline --target x86_64-pc-windows-msvc --release -p victory --features blake3/pure`。原日志、图像、存档以及其他试验包只保留在本机；经授权仅公开下述 `beta.0.1.21`。每次使用独立配置、应用缓存、存档副本及临时目录；应用缓存为空，系统驱动缓存未清。原始九文件存档未变。
+主要对照和更新／PR 优先参照改为 `trustno1-coder/VIctory-NVIDIA`，保留本项目及原 `arch/xss-buffer-sync` 历史，并非换成 NVIDIA 整树。`fxceless/victory-fork@368967f` 只留作历史对照。2026-11-29 核实 NVIDIA `main` 与 `v2026.11.29.01` 均为 `829188e969ffd2907e5867c5d9aca29bd91cb1b6`。未修改参照单独离线编译：`cargo build --locked --offline --target x86_64-pc-windows-msvc --release -p victory --features blake3/pure`。原日志、图像、存档以及其他试验包只保留在本机；已授权公开的本轮版本见下方发布记录。每次使用独立配置、应用缓存、存档副本及临时目录；应用缓存为空，系统驱动缓存未清。原始九文件存档未变。
 
 ## 保留 BVH 的修复与复测、默认回退
 
@@ -17,7 +17,7 @@
 
 ## 公开预发布
 
-[`v0.1.21-beta`](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.21-beta) 只指向上述已验证源码 `ffe0bb27c2eec1f376dfb8f532eefac2dda0a72e`，标记为 GitHub 预发布，不设为 Latest。公开下载的 ZIP SHA-256 为 `2600e2d690cb8fb35d8a5779cc5f91a8ced82e0246d6d37a6fd995344fb3f2ba`；下载后已核对档案只含 EXE、CMD、中文 README、许可、构建元数据和校验文件，且 EXE 是原测试二进制。线上 `main` 的 `e1e856f3` 仅更新中文使用教程，未推送本地开发分支或其他包。
+[`v0.1.21-beta`](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.21-beta) 只指向上述已验证源码 `ffe0bb27c2eec1f376dfb8f532eefac2dda0a72e`，标记为 GitHub 预发布，不设为 Latest。公开下载的 ZIP SHA-256 为 `2600e2d690cb8fb35d8a5779cc5f91a8ced82e0246d6d37a6fd995344fb3f2ba`；下载后已核对档案只含 EXE、CMD、中文 README、许可、构建元数据和校验文件，且 EXE 是原测试二进制。线上 `main` 的 `e1e856f3` 只更新中文使用教程。该 Release 后按用户要求被 `.24` 替换，旧下载已移除；源码标签和本地包保留。
 
 ## 未修改对照的本机兼容性阻塞
 
@@ -60,4 +60,6 @@ NVIDIA `4dcd6460` 的 `TEAM_FAST` 依赖后台线程在先前航班落地后读�
 | `run --execute --engine-defaults`，冷应用缓存 | +72 s 仍黑；+95/+121/+150 s 看到多段实渲过场 | +180 s |
 | 普通 `play`，仅复制上一轮同 EXE 的 shader 和 PSO 缓存 | +72/+95 s 过场可见；+121 s 到章节过渡 | +150 s，随后核对转镜头和走动 |
 
-前两轮都从空应用缓存开始；系统驱动缓存并非独立或可重置，三轮也不是交错复测。按 A 后 +45～170 s 的周期日志中，冷 `play` 的“正在制作”管线数中位 668，每帧约 1,955 个因无宿主管线而丢弃的 Draw/Dispatch；冷 `--engine-defaults` 和复用缓存 `play` 的对应中位为 0、约 1,488／971。三轮区间包含不同过场阶段，**这些数字只支持优先排查冷启动所缺的管线，不证明全部黑屏由管线编译造成**。复用缓存和旧入口都还可见宿舍局部紫色块，不能当作画面修复；也不应为了掩盖材质错误默认改色或跳过渲染。原始存档未变，原始画面不入仓，本地 `.24` 不发布。
+前两轮都从空应用缓存开始；系统驱动缓存并非独立或可重置，三轮也不是交错复测。按 A 后 +45～170 s 的周期日志中，冷 `play` 的“正在制作”管线数中位 668，每帧约 1,955 个因无宿主管线而丢弃的 Draw/Dispatch；冷 `--engine-defaults` 和复用缓存 `play` 的对应中位为 0、约 1,488／971。三轮区间包含不同过场阶段，**这些数字只支持优先排查冷启动所缺的管线，不证明全部黑屏由管线编译造成**。复用缓存和旧入口都还可见宿舍局部紫色块，不能当作画面修复；也不应为了掩盖材质错误默认改色或跳过渲染。原始存档未变，原始画面不入仓。
+
+经用户授权，将已验证的同一 EXE 发布为 [`v0.1.24-beta`](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.24-beta)，标记为预发布（不是 Latest）。下载后核对 ZIP SHA-256 `c3ebdcf1fbef24008984394f3e7e80ed2b5f0ff4864e37d4c586b4561d8342a4`、内含 EXE 哈希和六文件白名单。先更新公开 README 的中文教程和下载入口，再删除 `.21` 的 GitHub Release；无关历史预览、本地包及用户存档未动。

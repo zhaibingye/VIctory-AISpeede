@@ -1,19 +1,19 @@
 # VIctory：Xbox Series S 模式
 
-本项目只做 Xbox Series S（XSS）模式。`beta.0.1.21` 已在本机的 16 GB RAM、RTX 3060 Laptop（6 GB 独显）上，从 `play` 和 `Play-VIctory.cmd` 进入宿舍并验证了转镜头和移动。**这是预发布，不代表全流程稳定。**
+本项目只做 Xbox Series S（XSS）模式。`beta.0.1.24` 让 `play` 和 `run --execute` 共用旧 `run` 的渲染默认设置，并保留 F1 菜单。已在 Windows、16 GB RAM、RTX 3060 Laptop（6 GB 独显）上用 `play` 进入宿舍并验证转镜头和移动。**冷启动仍可能出现过场黑屏，部分材质仍可能异常；这是预发布，不代表全流程稳定。**
 
 ## 快速开始
 
-1. 打开 [beta.0.1.21 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.21-beta)，下载 Windows x64 的 ZIP 并解压。不要下载页面自动生成的 `Source code` 来当启动器。
+1. 打开 [beta.0.1.24 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.24-beta)，下载 Windows x64 的 ZIP 并解压。不要下载页面自动生成的 `Source code` 来当启动器。
 2. 准备自己合法持有的 Xbox Series 版游戏（本次测试的是 `v1.0.2.1`）。在解压目录打开 PowerShell，替换下面的游戏入口路径后运行：
 
    ```powershell
-   .\victory.exe play "D:\你的游戏目录\game_scarlett_master.exe" --dlss off --no-framegen-ready --fps 30
+   .\victory.exe play "D:\你的游戏目录\game_scarlett_master.exe" --dlss off --no-framegen-ready --set VICTORY_BVH_BUILDER=0
    ```
 
 3. 出现账户提示后按画面提示确认。也可以把 `victory.exe` 和 `Play-VIctory.cmd` 放在游戏入口旁，双击 `Play-VIctory.cmd` 启动。
 
-**首次建议关闭 DLSS 和帧生成。** 本版默认关闭 BVH 光追；旧设置如曾开启这些功能，请按 **F1** 关掉并重启。开启 BVH 后加载仍可能内存不足。包中不含游戏或存档；更新前建议备份 `%LOCALAPPDATA%\victory` 下的原数据。
+**没有旧设置时，DLSS、帧生成和 BVH 光追默认关闭。** 以前在 F1 保存过的设置仍会读取，启动后可按 **F1** 检查，必要时修改后重启。开启 BVH 后加载仍可能内存不足。包中不含游戏或存档；更新前建议备份 `%LOCALAPPDATA%\victory`，不必删除旧缓存或存档。
 
 ## 开发目标
 
@@ -25,7 +25,7 @@
 
 先取一个真实可操作帧，追踪 GPU 写过的大缓冲：谁写了哪些字节，下一位消费者是谁，最迟何时需要看到新值？若后续只由 GPU 使用，应让数据留在 GPU；若 CPU 或别名要读，必须在读取前同步。先量出可安全省掉的成本，再决定是否替换；收益上限不足就改查 GPU 执行或提交架构。详见[架构路线与交付条件](docs/development.md#架构路线与交付条件)。
 
-**正常入口：** 从本地 `beta.0.1.23` 起，`victory.exe play`、`victory.exe run <游戏入口> --execute`、双击 `victory.exe` 和新包的 `Play-VIctory.cmd` 共用一套 Series S 预设和 F1 设置。公开的 `beta.0.1.21` 仍按原行为运行。新版本的 `run --execute --engine-defaults` 可显式跳过这套预设用于排查，`run` 不带 `--execute` 仍只检查加载。游戏不在 EXE 旁或当前目录时，可设 `VICTORY_GAME_DIR` 指向自己的游戏目录，或使用 `victory.exe play "<游戏可执行文件>"`。本地 `beta.0.1.24` 在保持入口统一的同时，改用原 `run` 的引擎渲染默认，不再强制套用旧 `play` 的快速预设。没有 F1 已保存设置时，BVH、DLSS 和帧生成默认关闭，水面走引擎默认；`--dlss off` 可覆盖已保存的 DLSS 设置。已有存档和缓存不动。冷启动过场仍可能黑屏，详见 [过场黑屏与回退实测](docs/nvidia-xss.md#过场黑屏与回退实测beta0124)。
+**正常入口：** `victory.exe play`、`victory.exe run <游戏入口> --execute`、双击 `victory.exe` 和新包的 `Play-VIctory.cmd` 共用一套 Series S 运行设置。 `run --execute --engine-defaults` 可显式跳过这套预设用于排查，`run` 不带 `--execute` 仍只检查加载。游戏不在 EXE 旁或当前目录时，可设 `VICTORY_GAME_DIR` 指向自己的游戏目录，或使用 `victory.exe play "<游戏可执行文件>"`。`beta.0.1.24` 改用原 `run` 的引擎渲染默认，不再强制套用旧 `play` 的快速预设。没有 F1 已保存设置时，BVH、DLSS 和帧生成默认关闭，水面走引擎默认；`--dlss off` 可覆盖已保存的 DLSS 设置。已有存档和缓存不动。冷启动过场仍可能黑屏，详见 [过场黑屏与回退实测](docs/nvidia-xss.md#过场黑屏与回退实测beta0124)。
 
 **默认缓冲设置：** 新构建中，1 MiB 及以上的游戏缓冲可竞争显存预算，`run`、`play` 和双击一致。这个值不是分配块大小，也不提高显存总预算。显式设置（包括已有 F1 配置）仍优先。对标上游时双方使用相同门槛。
 
