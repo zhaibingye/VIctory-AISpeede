@@ -2330,6 +2330,8 @@ impl CardPlan {
 
 /// What a submission does for copies in the card's memory.
 struct CardPlan {
+    #[cfg(feature = "consumer-audit")]
+    clock: Option<compare_clock::Pair>,
     ranges: Vec<CardRange>,
     /// The compare, run after the submission's lists.
     check: Option<ID3D12CommandList>,
@@ -3926,6 +3928,8 @@ mod fixed_constant_native;
 mod fill_witness;
 #[cfg(feature = "consumer-audit")]
 mod copy_witness;
+#[cfg(feature = "consumer-audit")]
+mod compare_clock;
 
 /// Physical transport only. CPU publication, alias order and flight retirement
 /// remain the responsibility of the original ordered logical piece list.
@@ -4674,6 +4678,8 @@ impl Host {
         }
         drop(order);
         let mut plan = CardPlan {
+            #[cfg(feature = "consumer-audit")]
+            clock: None,
             ranges: Vec::new(),
             check: None,
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
@@ -4737,6 +4743,8 @@ impl Host {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
             let (allocator, list) = &check;
+            #[cfg(feature = "consumer-audit")]
+            if flown && relay() { plan.clock = compare_clock::Pair::reserve(self); }
             // SAFETY: the list's last run finished (its submission was
             // waited for, and it came back after that); live buffers; the
             // compare's own root signature.
@@ -4744,6 +4752,9 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    // Include the ordering barrier in the measured post-list stage.
+                    #[cfg(feature = "consumer-audit")]
+                    if let Some(pair) = &plan.clock { pair.mark(list, false); }
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -4768,6 +4779,8 @@ impl Host {
                         card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
+                    #[cfg(feature = "consumer-audit")]
+                    if let Some(pair) = &plan.clock { pair.mark(list, true); }
                     list.Close()?;
                     list.cast()
                 })()
@@ -5173,6 +5186,10 @@ impl Host {
                     ));
                 }
                 let plans: Vec<(&CardPlan, u64)> = flights.iter().filter_map(|f| Some((f.card.as_ref()?, f.fence))).collect();
+                #[cfg(feature = "consumer-audit")]
+                for &(p, fence) in &plans {
+                    if let Some(stamp) = &p.clock { stamp.report(self, fence, p.ranges.iter().filter(|r| r.compared).map(|r| u64::from(r.span.pieces)).sum()); }
+                }
                 // (Each byte once: the ranges are joined.)
                 let mut back: Vec<Declared> = Vec::new();
                 for flight in &flights {

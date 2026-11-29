@@ -33,7 +33,11 @@ struct Owner {
     shape: super::readback_shape::Shape,
 }
 
-pub(super) fn active() -> bool { (PRODUCE..FINISH).contains(&PHASE.load(Ordering::Acquire)) }
+pub(super) fn phase() -> Option<u8> {
+    let p = PHASE.load(Ordering::Acquire);
+    (PRODUCE..FINISH).contains(&p).then_some(p)
+}
+pub(super) fn active() -> bool { phase().is_some() }
 
 pub(super) fn present() {
     let phase = PHASE.load(Ordering::Acquire);
