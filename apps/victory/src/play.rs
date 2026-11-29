@@ -25,64 +25,6 @@ const GAME: &str = "game_scarlett_master.exe";
 /// `scripts\get-nvidia-sdks.ps1`, run by Windows PowerShell.
 const FETCH: &str = include_str!("../../../scripts/get-nvidia-sdks.ps1");
 
-/// The settings the title is started with.
-const SETTINGS: &[(&str, &str)] = &[
-    // Submission and copy machinery
-    ("VICTORY_THIN", "1"),
-    ("VICTORY_JOIN_PARTS", "8"),
-    ("VICTORY_RELAY", "2"),
-    ("VICTORY_RELAY_COPY", "1"),
-    ("VICTORY_WIDE_BACK", "1"),
-    ("VICTORY_CARD_REHASH_RUNS", "1"),
-    ("VICTORY_JOIN_COPIES", "1"),
-    ("VICTORY_CARD_STEPS", "2"),
-    ("VICTORY_CARD_AWAKE", "1"),
-    ("VICTORY_INDIRECT_WINDOW", "1"),
-    ("VICTORY_INDIRECT_BATCH", "2"),
-    ("VICTORY_UPLOAD_AHEAD", "1"),
-    ("VICTORY_SHOW_AFTER", "1"),
-    ("VICTORY_MAP_THREADS", "1"),
-    // Shader writes into big write-combined copies stay on the card
-    ("VICTORY_WC_NO_BACK", "1"),
-    ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
-    // The title's page-mapping copies kept without Windows views
-    ("VICTORY_SOFT_VIEWS", "copies"),
-    // Textures
-    ("VICTORY_TEXTURE_POOL", "1"),
-    ("VICTORY_RIPE_BLOCKS", "0"),
-    ("VICTORY_TEXTURE_NO_WAIT", "1"),
-    ("VICTORY_TEXTURE_CATCHUP", "0"),
-    ("VICTORY_TEXTURE_STAGE_MS", "16"),
-    ("VICTORY_LEVELS_ON_DEMAND", "0"),
-    ("VICTORY_PRELUDE_UPLOADS", "1"),
-    ("VICTORY_SHOW_NEW_LATER", "1"),
-    ("VICTORY_POOL_SMALL", "0"),
-    ("VICTORY_TABLED_REREAD", "1"),
-    ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
-    // Descriptor heaps' records
-    ("VICTORY_HEAP_SYNC_FIRST", "1"),
-    ("VICTORY_SYNC_IN_PLACE", "1"),
-    ("VICTORY_SPANS_QUICK", "1"),
-    ("VICTORY_SYNC_FINE", "1"),
-    ("VICTORY_HEAP_SYNC_AT_SUBMIT", "1"),
-    // The water's tiled light runs (it is left out on 32-lane hosts otherwise, make.rs): its dark
-    // tiles came from a skip the translator left out around a loop (emit: kept now).
-    ("VICTORY_WATER_LIGHT", "1"),
-    // Keep the title's ray tracing opt-in on the compatibility entry. The
-    // low-memory route still fails with a real builder even after the slot fix.
-    // Enable it in F1 or with `play --set VICTORY_BVH_BUILDER=1` to retest.
-    // Light without the title's ray tracing
-    ("VICTORY_AMBIENT", "0.8"),
-    ("VICTORY_AMBIENT_AIR", "1.5"),
-    ("VICTORY_AMBIENT_SPECULAR", "1"),
-    // Pixel programs keep the console's early depth test
-    ("VICTORY_EARLY_DEPTH", "1"),
-    // Left out: the decal heap's defragmentation and the heat-haze pass
-    ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
-    // Pipelines the title makes are written down, for `victory warm`
-    ("VICTORY_PIPELINE_BOOK", "1"),
-];
-
 /// Path settings a start keeps from its surroundings; every other
 /// `VICTORY_...` variable is cleared before the settings are put in (a
 /// restart from the menu inherits the last run's).
@@ -112,7 +54,7 @@ pub(crate) struct Play {
 /// One graphics profile for all normal ways of starting the game.
 #[derive(clap::Args, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LaunchOptions {
-    /// DLSS in place of the title's upscaling (needs NVIDIA's files; default: quality).
+    /// DLSS in place of the title's upscaling (needs NVIDIA's files; default: off).
     #[arg(long, value_parser = DLSS_MODES)]
     dlss: Option<String>,
     /// DLSS frame generation on from the start: frames shown for each one
@@ -122,7 +64,7 @@ pub(crate) struct LaunchOptions {
     /// Frame generation not made ready at the start.
     #[arg(long)]
     no_framegen_ready: bool,
-    /// Frames a second at most (30: the title's own rate; default: no cap).
+    /// Override the title's frame rate (1000: no cap; default: the title's own rate).
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1000))]
     fps: Option<u32>,
     /// Add or override a switch, as often as needed: `--set VICTORY_X=1`.
@@ -166,16 +108,14 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The settings of a start: the options, what the menu saved over them
-/// (`menu`), `--set` over both. Only current menu choices are applied, so
-/// older saved console and resolution selections are ignored.
-/// `streamline`: the folder with NVIDIA's files, if there is one.
 fn dlss_mode<'a>(o: &'a LaunchOptions, menu: &'a [(String, String)]) -> &'a str {
-    menu.iter().rev().find(|(name, _)| name == "VICTORY_MENU_DLSS")
-        .map(|(_, value)| value.as_str()).filter(|d| DLSS_MODES.contains(d))
-        .or(o.dlss.as_deref()).unwrap_or("quality")
+    o.dlss.as_deref().or_else(|| menu.iter().rev().find(|(name, _)| name == "VICTORY_MENU_DLSS")
+        .map(|(_, value)| value.as_str()).filter(|d| DLSS_MODES.contains(d))).unwrap_or("off")
 }
 
+/// Start from the renderer's own defaults, as the old run did. Applying the
+/// former play preset to both commands regressed cutscenes and room lighting.
+/// Keep explicit and saved choices without adding implicit rendering switches.
 fn settings(o: &LaunchOptions, menu: &[(String, String)], streamline: Option<&Path>) -> BTreeMap<String, String> {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let dlss = dlss_mode(o, menu);
@@ -191,9 +131,9 @@ fn settings(o: &LaunchOptions, menu: &[(String, String)], streamline: Option<&Pa
     let fps = saved("VICTORY_MENU_FPS")
         .and_then(|f| f.parse::<u32>().ok())
         .filter(|f| (1..=1000).contains(f))
-        .or(o.fps).unwrap_or(1000);
+        .or(o.fps);
 
-    let mut s: BTreeMap<String, String> = SETTINGS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+    let mut s = BTreeMap::new();
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     let (mut dlss_on, mut framegen_x) = (false, None);
     if dlss != "off"
@@ -217,7 +157,9 @@ fn settings(o: &LaunchOptions, menu: &[(String, String)], streamline: Option<&Pa
             set("VICTORY_TEXTURE_ROOM_PERCENT", if framegen { "80" } else { "86" });
         }
     }
-    set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
+    if let Some(fps) = fps {
+        set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
+    }
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
         if v.is_empty() {
             s.remove(k);
@@ -232,7 +174,7 @@ fn settings(o: &LaunchOptions, menu: &[(String, String)], streamline: Option<&Pa
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_MENU_DLSS", if dlss_on { dlss } else { "off" });
     set("VICTORY_MENU_FRAMEGEN", &framegen_x.unwrap_or(0).to_string());
-    set("VICTORY_MENU_FPS", &fps.to_string());
+    set("VICTORY_MENU_FPS", &fps.unwrap_or(30).to_string());
     s
 }
 
@@ -427,28 +369,36 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_start_is_the_launchers() {
+    fn a_plain_start_keeps_the_renderer_defaults_even_with_the_sdk_present() {
+        let s = settings(&options(), &[], Some(Path::new("sdk")));
+        assert_eq!(s, parse_menu("VICTORY_MENU_DLSS=off\nVICTORY_MENU_FRAMEGEN=0\nVICTORY_MENU_FPS=30")
+            .into_iter().collect());
+    }
+
+    #[test]
+    fn dlss_quality_must_be_requested() {
         let dir = Path::new(r"C:\nvidia");
-        let s = settings(&options(), &[], Some(dir));
-        for (k, v) in SETTINGS {
-            assert_eq!(s.get(*k).map(String::as_str), Some(*v), "{k}");
-        }
+        let mut o = options();
+        o.dlss = Some("quality".to_owned());
+        let s = settings(&o, &[], Some(dir));
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_DLSS_MODE")), (Some("1"), Some("quality")));
         assert_eq!(get("VICTORY_STREAMLINE_DIR"), Some(r"C:\nvidia"));
         // frame generation ready, off, with a little memory held back for it
         assert_eq!((get("VICTORY_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("0")));
         assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("86"));
-        assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
+        assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), None);
         assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
-        assert_eq!(get("VICTORY_MENU_FPS"), Some("1000"));
+        assert_eq!(get("VICTORY_MENU_FPS"), Some("30"));
         assert_eq!(get("VICTORY_CARD_BUFFERS_MIN_KB"), None);
         assert_eq!(get("VICTORY_CARD_BUFFERS_MIN_MB"), None);
     }
 
     #[test]
     fn without_nvidias_files_there_is_no_dlss() {
-        let s = settings(&options(), &[], None);
+        let mut o = options();
+        o.dlss = Some("quality".to_owned());
+        let s = settings(&o, &[], None);
         assert!(!s.contains_key("VICTORY_DLSS") && !s.contains_key("VICTORY_FRAMEGEN"));
         assert!(!s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
         assert_eq!(s.get("VICTORY_MENU_DLSS").map(String::as_str), Some("off"));
@@ -480,21 +430,22 @@ mod tests {
         let mut o = options();
         (o.dlss, o.framegen, o.fps) = (Some("off".to_owned()), Some(4), Some(30));
         o.more = vec!["VICTORY_AMBIENT=0".to_owned(), "VICTORY_NEW = 2".to_owned()];
-        let s = settings(&o, &[], Some(Path::new("x")));
+        let old_menu = parse_menu("VICTORY_MENU_DLSS=quality\nVICTORY_MENU_FRAMEGEN=6");
+        let s = settings(&o, &old_menu, Some(Path::new("x")));
         let get = |k: &str| s.get(k).map(String::as_str);
-        // no DLSS, so no frame generation either
+        // explicit off overrides the previous F1 choice; no DLSS, so no frame generation either
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_FRAMEGEN")), (None, None));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("33333"));
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_NEW")), (Some("0"), Some("2")));
     }
 
     #[test]
-    fn ray_tracing_is_opt_in_without_disabling_water_lighting() {
+    fn ray_tracing_is_opt_in_and_water_uses_the_engine_default() {
         let mut o = options();
         let value = |s: &BTreeMap<String, String>| s.get("VICTORY_BVH_BUILDER").cloned();
         let defaults = settings(&o, &[], None);
         assert_eq!(value(&defaults), None);
-        assert_eq!(defaults.get("VICTORY_WATER_LIGHT").map(String::as_str), Some("1"));
+        assert_eq!(defaults.get("VICTORY_WATER_LIGHT"), None);
         let enabled = parse_menu("VICTORY_BVH_BUILDER=1\r\n");
         assert_eq!(value(&settings(&o, &enabled, None)).as_deref(), Some("1"));
         o.more = vec!["VICTORY_BVH_BUILDER=0".to_owned()];
