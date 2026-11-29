@@ -3910,6 +3910,18 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod direct_packet;
+#[cfg(test)]
+mod direct_packet_native;
+
+/// Physical transport only. CPU publication, alias order and flight retirement
+/// remain the responsibility of the original ordered logical piece list.
+fn packed_fetch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DIRECT_PACKET").is_some_and(|v| v == "1"))
+}
+// Logical pieces, issued copies, logical bytes, bytes copied; Direct Queue only.
+static PACKET_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 #[cfg(feature = "consumer-audit")]
 mod consumer_audit;
 #[cfg(any(feature = "consumer-audit", test))]
@@ -4961,6 +4973,18 @@ impl Host {
         let Some(f) = fetch.as_mut() else {
             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
         };
+        // No source writes can interleave these buffer copies on the same
+        // Direct Queue. Never apply this to asynchronously fetched/torn pieces.
+        // Construct the whole layout before changing offsets. A disjoint plan
+        // with no savings or an unavailable plan uses the original copies.
+        let logical_bytes = total;
+        let packet = (packed_fetch() && f.queue.is_none() && pieces.len() > 1)
+            .then(|| direct_packet::plan(pieces.iter().map(|(s, lo, hi, _)| (s.id(), *lo, *hi))))
+            .flatten().filter(|p| p.regions.len() < pieces.len());
+        if let Some(packet) = &packet {
+            for (piece, &offset) in pieces.iter_mut().zip(&packet.offsets) { piece.3 = offset; }
+            total = packet.bytes;
+        }
         let growth = grow_relay_fetch(&mut f.buffer, total, |size| {
             self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize))
         });
@@ -4987,8 +5011,14 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
-                for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                if let Some(p) = &packet {
+                    for r in &p.regions {
+                        list.CopyBufferRegion(&buffer, r.dst, &pieces[r.source].0.buffer, r.lo as u64, (r.hi - r.lo) as u64);
+                    }
+                } else {
+                    for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
+                        list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                    }
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -5018,6 +5048,12 @@ impl Host {
             Err(e) => fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e}, VICTORY_RELAY=1)")),
         };
         let us = waiting.elapsed().as_micros() as u64;
+        if packed_fetch() && copy_queue.is_none() {
+            let copies = packet.as_ref().map_or(pieces.len(), |p| p.regions.len());
+            for (stat, n) in PACKET_STATS.iter().zip([pieces.len() as u64, copies as u64, logical_bytes, total]) {
+                stat.fetch_add(n, Ordering::Relaxed);
+            }
+        }
         RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
         {
             use crate::shadow::CARD_STATS;
@@ -9721,6 +9757,10 @@ impl Meter {
                 slow[1] as f64 / 1e3 / frames,
                 slow[2] as f64 / 1e3
             );
+            if packed_fetch() {
+                let [logical, copies, requested, moved] = std::array::from_fn(|i| PACKET_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                tracing::info!("direct packets per frame: {logical:.1} logical slices, {copies:.1} GPU copies, {requested:.0} logical bytes, {moved:.0} physical copy bytes");
+            }
             if crate::shadow::cards() {
                 let per_frame = |i: usize| card[i] as f64 / frames;
                 tracing::info!(
