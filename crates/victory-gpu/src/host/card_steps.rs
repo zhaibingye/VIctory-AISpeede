@@ -462,6 +462,15 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
     (does, steps)
 }
 
+/// Audit only: would the pure dependency planner accept this submission's
+/// blocked fills alone? No mapping lookup, GPU allocation, descriptor update
+/// or list edit. An accepted shape is not evidence that its bytes are valid.
+#[cfg(feature = "consumer-audit")]
+pub(super) fn fill_shape(written: &[(usize, usize)], runs: &[&HostList]) -> Result<usize, &'static str> {
+    let (steps, _) = does_of(written, runs);
+    plan(&steps, 1, false, &mut None).map(|p| p.len())
+}
+
 /// With flights in the air: before which of `runs` the submission is cut so
 /// that what reads or writes the bytes of a copy at its place in an earlier
 /// list ([`BEHIND_PLACED`]) is done on the card in front of a submission of

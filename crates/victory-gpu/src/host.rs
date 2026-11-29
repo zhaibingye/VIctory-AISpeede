@@ -2913,7 +2913,7 @@ fn flying() -> bool {
 /// CPU (the title's buffer copies, fills of upload memory, textures) and
 /// runs steps of ours that may read or write it anywhere; what the
 /// flights' shaders write is not there yet.
-fn late_blocked(runs: &[&HostList]) -> Option<usize> {
+fn late_blocked(runs: &[&HostList], #[cfg(feature = "consumer-audit")] sample: &mut Option<fill_witness::Sample>) -> Option<usize> {
     let (written, copies) = {
         let line = line();
         if line.written.is_empty() {
@@ -2921,7 +2921,12 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
         }
         (line.written.clone(), card_steps::copies(&line))
     };
-    blocked_by(&written, runs, true).or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ))
+    let why = blocked_by(&written, runs, true).or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ));
+    #[cfg(feature = "consumer-audit")]
+    if why == Some(WHY_READ) && consumer_audit::active() {
+        *sample = fill_witness::start(&written, runs);
+    }
+    why
 }
 
 /// Whether a small fill of upload memory, or copy of a title buffer, goes on without waiting for
@@ -3913,6 +3918,8 @@ mod card_steps;
 mod direct_packet;
 #[cfg(test)]
 mod direct_packet_native;
+#[cfg(feature = "consumer-audit")]
+mod fill_witness;
 
 /// Physical transport only. CPU publication, alias order and flight retirement
 /// remain the responsibility of the original ordered logical piece list.
@@ -5800,10 +5807,12 @@ impl Host {
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
         let mut waited_for_flights = false;
+        #[cfg(feature = "consumer-audit")]
+        let mut sample = None;
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if own.is_none()
-            && let Some(why) = late_blocked(runs)
+            && let Some(why) = late_blocked(runs, #[cfg(feature = "consumer-audit")] &mut sample)
         {
             waited_for_flights = true;
             if relay_exact() && why == WHY_READ {
@@ -5815,6 +5824,8 @@ impl Host {
             } else {
                 self.settle(&mut submitted, why);
             }
+            #[cfg(feature = "consumer-audit")]
+            if let Some(sample) = sample { sample.finish(); }
         }
         ahead.part(13);
         // Descriptors the title copied into placed heaps directly, before
@@ -9456,6 +9467,11 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
+        if packed_fetch() {
+            // Reset at every meter interval, not only at the five-second log.
+            let [logical, copies, requested, moved] = std::array::from_fn(|i| PACKET_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            tracing::info!("direct packets per frame: {logical:.1} logical slices, {copies:.1} GPU copies, {requested:.0} logical bytes, {moved:.0} physical copy bytes");
+        }
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
         card_clock_line(frames, ms);
@@ -9757,10 +9773,6 @@ impl Meter {
                 slow[1] as f64 / 1e3 / frames,
                 slow[2] as f64 / 1e3
             );
-            if packed_fetch() {
-                let [logical, copies, requested, moved] = std::array::from_fn(|i| PACKET_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
-                tracing::info!("direct packets per frame: {logical:.1} logical slices, {copies:.1} GPU copies, {requested:.0} logical bytes, {moved:.0} physical copy bytes");
-            }
             if crate::shadow::cards() {
                 let per_frame = |i: usize| card[i] as f64 / frames;
                 tracing::info!(
