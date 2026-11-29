@@ -175,8 +175,8 @@ pub(crate) fn cards() -> bool {
 /// Default `(min_mb, max_mb)` for [`card_limits`] chosen from the adapter's
 /// local VRAM budget (`DXGI_QUERY_VIDEO_MEMORY_INFO.Budget`), in bytes.
 ///
-/// - Unknown (`None`, e.g. WARP): `(16, 512)` MiB.
-/// - `<= 12 GiB` (8–12 GB cards, whose WDDM budget is below 12 GiB): 16 MiB,
+/// - Unknown (`None`, e.g. WARP): `(1, 512)` MiB.
+/// - `<= 12 GiB` local budget: 1 MiB,
 ///   and 18% of the budget between 512 and 2048 MiB. At 512 an RTX 4070
 ///   SUPER (budget 11,229 MB) kept 592 MB of copies on the card and 5.7 GB in
 ///   the PC's memory, which its shaders read over the bus: the opening
@@ -186,24 +186,18 @@ pub(crate) fn cards() -> bool {
 ///   27-44 ms a frame, and the release build ran gameplay at 21-25 fps
 ///   (2026-11-26, logs coolfox-20261126-134258 / -140021 / -140546).
 /// - `> 12 GiB` and `< 20 GiB` (16 GB cards, whose WDDM budget is typically
-///   ~13.5–15.2 GiB): `(4, 2048)` MiB.
+///   ~13.5–15.2 GiB): `(1, 2048)` MiB.
 /// - `>= 20 GiB` (24–32+ GB cards): `(1, (budget_mb / 4).min(8192))` MiB,
 ///   capping at 25% of local budget (at most 8 GiB) so "before" twins (up to 2x)
 ///   still leave headroom for textures and render targets.
 fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
-    let Some(budget_bytes) = local_vram_budget else {
-        return (16, 512);
+    let max_mb = match local_vram_budget.map(|bytes| bytes >> 20) {
+        None => 512,
+        Some(mb) if mb <= 12 * 1024 => (mb * 18 / 100).clamp(512, 2048),
+        Some(mb) if mb < 20 * 1024 => 2048,
+        Some(mb) => (mb / 4).min(8192),
     };
-    let budget_mb = budget_bytes >> 20;
-    const TWELVE_GIB_MB: u64 = 12 * 1024;
-    const TWENTY_GIB_MB: u64 = 20 * 1024;
-    if budget_mb <= TWELVE_GIB_MB {
-        (16, (budget_mb * 18 / 100).clamp(512, 2048))
-    } else if budget_mb < TWENTY_GIB_MB {
-        (4, 2048)
-    } else {
-        (1, (budget_mb / 4).min(8192))
-    }
+    (1, max_mb)
 }
 
 /// Resolve `(min_bytes, max_bytes)` from the adapter's local VRAM budget and
@@ -225,9 +219,8 @@ fn resolve_card_limits(
 /// most bytes of such copies (their "before" twins not counted: a copy
 /// shaders write takes its size twice), both in bytes:
 /// `VICTORY_CARD_BUFFERS_MIN_MB` and `VICTORY_CARD_BUFFERS_MB`.
-/// Defaults scale with the adapter's local VRAM budget (16 MiB / 512 MiB on
-/// `<= 12 GiB` budgets, 4 MiB / 2048 MiB on 16 GB cards, 1 MiB / up to 8192 MiB
-/// on `>= 20 GiB` budgets), and explicit env vars always override.
+/// Default minimum: 1 MiB. The maximum still follows the local VRAM budget;
+/// explicit overrides take precedence.
 fn card_limits() -> (u64, u64) {
     static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     *LIMITS.get_or_init(|| {
@@ -1849,7 +1842,7 @@ pub(crate) fn back_line(frames: f64) {
     tracing::info!(
         "shader writes looked for on the CPU per frame: {:.1} MB compared in {:.0} ranges of windows outside buffers ({:.1} MB \
          snapshotted), {:.1} MB in {:.0} ranges of title buffers' copies ({:.1} MB snapshotted), of them {:.1} MB in copies \
-         of 1 MiB or more (VICTORY_CARD_BUFFERS_MIN_MB=1 would have the card look there)",
+         of 1 MiB or more (eligible by default, subject to card budget)",
         mb(c[2]),
         c[5],
         mb(c[0]),
@@ -5745,19 +5738,18 @@ mod window_tests {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
 
-        // Unknown (WARP / query failure): the old baseline. <= 12 GiB: 18% of
-        // the budget, 512 to 2048 MiB.
-        assert_eq!(default_card_limits_mb(None), (16, 512));
-        assert_eq!(default_card_limits_mb(Some(2 * GIB)), (16, 512));
-        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (16, 1474));
-        assert_eq!(default_card_limits_mb(Some(11229 * MIB)), (16, 2021));
-        assert_eq!(default_card_limits_mb(Some(12 * GIB)), (16, 2048));
+        // Common eligibility floor; unchanged budget ceilings.
+        assert_eq!(default_card_limits_mb(None), (1, 512));
+        assert_eq!(default_card_limits_mb(Some(2 * GIB)), (1, 512));
+        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (1, 1474));
+        assert_eq!(default_card_limits_mb(Some(11229 * MIB)), (1, 2021));
+        assert_eq!(default_card_limits_mb(Some(12 * GIB)), (1, 2048));
 
         // 16 GB tier (> 12 GiB, < 20 GiB), including WDDM budgets around 13.5–15 GiB.
-        assert_eq!(default_card_limits_mb(Some(13 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(14 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(15 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(16 * GIB)), (4, 2048));
+        assert_eq!(default_card_limits_mb(Some(13 * GIB)), (1, 2048));
+        assert_eq!(default_card_limits_mb(Some(14 * GIB)), (1, 2048));
+        assert_eq!(default_card_limits_mb(Some(15 * GIB)), (1, 2048));
+        assert_eq!(default_card_limits_mb(Some(16 * GIB)), (1, 2048));
 
         // 24–32+ GB tier (>= 20 GiB): 1 MiB min, 25% of budget capped at 8192 MiB.
         assert_eq!(default_card_limits_mb(Some(20 * GIB)), (1, 5120));
@@ -5769,7 +5761,7 @@ mod window_tests {
         assert_eq!(resolve_card_limits(Some(32 * GIB), Some(8), Some(4096)), (8 * MIB, 4096 * MIB));
         assert_eq!(resolve_card_limits(Some(12 * GIB), Some(0), Some(1024)), (MIB, 1024 * MIB));
         assert_eq!(resolve_card_limits(None, Some(u64::MAX), Some(u64::MAX)), (u64::MAX, u64::MAX));
-        assert_eq!(resolve_card_limits(None, None, None), (16 * MIB, 512 * MIB));
+        assert_eq!(resolve_card_limits(None, None, None), (MIB, 512 * MIB));
     }
 
     #[test]
