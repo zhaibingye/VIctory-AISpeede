@@ -9857,6 +9857,29 @@ struct Presenter {
     menu: menu::Menu,
 }
 
+const RUNTIME_TITLE: &str = "Victory-AISpeed";
+
+/// Base caption, without the performance counters or Win32's trailing NUL.
+/// A guest-created window may already have its own useful title.
+fn runtime_caption(original: &[u16]) -> Vec<u16> {
+    let mut caption: Vec<_> = RUNTIME_TITLE.encode_utf16().collect();
+    let name = String::from_utf16_lossy(original);
+    if !name.is_empty() && !name.eq_ignore_ascii_case("Victory") && !name.eq_ignore_ascii_case(RUNTIME_TITLE) {
+        caption.extend(" | ".encode_utf16());
+        caption.extend_from_slice(original);
+    }
+    caption
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_window_caption_preserves_guest_text_but_does_not_repeat_the_brand() {
+    for (original, expected) in [("", "Victory-AISpeed"), ("VIctory", "Victory-AISpeed"),
+        ("Victory-AISpeed", "Victory-AISpeed"), ("游戏", "Victory-AISpeed | 游戏")] {
+        assert_eq!(runtime_caption(&original.encode_utf16().collect::<Vec<_>>()), expected.encode_utf16().collect::<Vec<_>>());
+    }
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 /// The frame rate the meter last counted, in tenths of a frame a second (0: none yet): for the
@@ -10351,13 +10374,13 @@ impl Meter {
             // SAFETY: a window handle and a buffer of that length.
             let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
             buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
+            self.caption = Some(runtime_caption(&buffer));
         }
         let Some(caption) = &self.caption else { return };
         // With frame generation showing more frames than are rendered, both rates.
         let text = match crate::streamline::shown_per_frame() {
-            1 => format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
-            per => format!(" | VIctory {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
+            1 => format!(" | {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
+            per => format!(" | {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
         };
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
@@ -11256,8 +11279,9 @@ extern "system" fn window_proc(
 }
 
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
-    const CLASS: PCWSTR = w!("VIctory");
-    // SAFETY: registers our class once and creates a window of it.
+    const CLASS: PCWSTR = w!("VIctory"); // Keep the Win32 class identifier stable.
+    let caption: Vec<_> = RUNTIME_TITLE.encode_utf16().chain([0]).collect();
+    // SAFETY: registers our class once; caption lives through CreateWindowExW.
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let class = WNDCLASSEXW {
@@ -11279,7 +11303,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("VIctory"),
+            PCWSTR(caption.as_ptr()),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
