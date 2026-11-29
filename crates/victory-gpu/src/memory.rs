@@ -15,7 +15,7 @@
 //!
 //! - the **directory**: per 64 KiB page of title address space the number
 //!   of the copy that holds the page (0: none) and the page's byte offset
-//!   in it; one for all lists, entries only ever go from empty to filled.
+//!   in it; one for all lists. Giving a page back clears its entry.
 //!   The CPU writes it in memory of its own and shaders read a copy of that
 //!   on the card, brought up to date as title memory is (over the bus, every
 //!   step of every ray waited for it);
@@ -61,12 +61,15 @@
 //!
 //! A packed structure is gone when title memory has no header of it any more
 //! (looked at over [`SWEEP`] frames); the pages it alone has are given back.
+//! A replacement at the same address keeps the intersecting pages' slots;
+//! old-only pages are eligible for return in a later sweep, not at submission.
 //!
 //! shortcut: a page held for anything else is kept for the rest of the run.
 //! shortcut: pages a list does not name are looked at again in turn, over
 //! [`SWEEP`] frames.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
@@ -142,6 +145,9 @@ struct Packed {
     len: u64,
     /// Its first two dwords in title memory.
     header: u64,
+    /// Arena pages actually claimed, in page order. A failed admission or
+    /// a page already backed by a title buffer does not add an arena claim.
+    owned: Vec<u64>,
 }
 
 struct Memory {
@@ -166,6 +172,9 @@ struct Memory {
     /// Their addresses in the order they came, and where the sweep is.
     packed_order: Vec<u64>,
     packed_sweep: usize,
+    /// Old-only claims from replacements: the submission that landed them
+    /// and the pages still held on its behalf, in submission order.
+    replaced: VecDeque<(u64, Vec<u64>)>,
     /// Places of pages that are free: the copy, the address in the arena.
     free: Vec<(usize, usize)>,
     /// Copies of title buffers the builder may store in.
@@ -262,6 +271,7 @@ impl Memory {
             packed: HashMap::new(),
             packed_order: Vec::new(),
             packed_sweep: 0,
+            replaced: VecDeque::new(),
             free: Vec::new(),
             open: Default::default(),
             faulted: 0,
@@ -429,19 +439,25 @@ impl Memory {
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
     }
 
-    /// The packed structure at `address` is gone: the pages it alone had are
-    /// given back.
-    fn gone(&mut self, address: u64) {
-        let Some(packed) = self.packed.remove(&address) else { return };
-        for page in address / PAGE..=(address + packed.len - 1) / PAGE {
-            let Some(held) = self.pages.get_mut(&page) else { continue };
-            held.owners = held.owners.saturating_sub(1);
-            if held.owners == 0 && held.theirs {
-                self.free.push((held.copy, held.at));
-                self.pages.remove(&page);
-                // SAFETY: an entry of the directory, under the mutex.
-                unsafe { self.entry(page).write_volatile(0) };
-            }
+    /// Drops one packed claim. The last claim on a packed-only page gives
+    /// back its slot. Called only by the recording-side sweep.
+    fn release_packed(&mut self, page: u64) {
+        let held = self.pages.get_mut(&page).expect("a packed claim has an arena page");
+        held.owners -= 1;
+        if held.owners == 0 && held.theirs {
+            self.free.push((held.copy, held.at));
+            self.pages.remove(&page);
+            // SAFETY: an entry of the directory, under the mutex.
+            unsafe { self.entry(page).write_volatile(0) };
+        }
+    }
+
+    /// The packed structure at this position in the sweep is gone.
+    fn gone(&mut self, index: usize) {
+        let address = self.packed_order.swap_remove(index);
+        let packed = self.packed.remove(&address).expect("packed order contains only live addresses");
+        for page in packed.owned {
+            self.release_packed(page);
         }
         self.stats.gone += 1;
     }
@@ -469,16 +485,29 @@ impl Memory {
                 }
             }
         }
+        self.sweep_packed(crate::host::submissions().1);
+    }
+
+    fn sweep_packed(&mut self, finished: u64) {
+        // Do not return an old slot while the submission that replaced its
+        // owner may still see the old directory. From here we rely on the
+        // same directory refresh and lifetime assumptions as ordinary gone.
+        while self.replaced.front().is_some_and(|(submission, _)| *submission <= finished) {
+            let (_, pages) = self.replaced.pop_front().unwrap();
+            for page in pages {
+                self.release_packed(page);
+            }
+        }
         for _ in 0..self.packed_order.len().div_ceil(SWEEP) {
-            self.packed_sweep = (self.packed_sweep + 1) % self.packed_order.len();
-            let address = self.packed_order[self.packed_sweep];
-            if !self.packed.contains_key(&address) {
-                self.packed_order.swap_remove(self.packed_sweep);
+            let index = self.packed_sweep % self.packed_order.len();
+            if self.there(self.packed_order[index]) {
+                self.packed_sweep = index + 1;
+            } else {
+                self.gone(index);
+                self.packed_sweep = index;
                 if self.packed_order.is_empty() {
                     break;
                 }
-            } else if !self.there(address) {
-                self.gone(address);
             }
         }
     }
@@ -582,7 +611,7 @@ impl Memory {
     /// there now goes up. When the dispatch is recorded it may not be there
     /// yet: the title's queue waits for its streaming. (Nothing is asked of
     /// the write watch here: the submission's asking stands.)
-    fn land(&mut self, address: u64) {
+    fn land(&mut self, address: u64, submission: u64) {
         let page = address / PAGE;
         if !crate::texture::committed((page * PAGE) as *const u8, PAGE as usize) {
             return;
@@ -596,38 +625,62 @@ impl Memory {
             }
             return;
         };
-        if let Some(known) = self.packed.get_mut(&address) {
-            let soon = known.frame + AGAIN >= self.frame;
-            known.frame = self.frame;
-            if known.header == header && soon {
-                return;
-            }
-            if known.header != header {
-                self.gone(address);
-            }
-        }
-        let last = (address + len - 1) / PAGE;
-        if !self.packed.contains_key(&address) {
-            self.packed.insert(address, Packed { frame: self.frame, len, header });
-            self.packed_order.push(address);
-            for page in page..=last {
-                let new = self.copy_of(page).is_none();
-                if new && !self.place(page) {
-                    continue;
-                }
-                if let Some(held) = self.pages.get_mut(&page) {
-                    held.owners += 1;
-                    held.theirs |= new;
+        match self.packed.get_mut(&address) {
+            Some(known) if known.header == header => {
+                debug_assert_eq!(known.len, len);
+                let soon = known.frame + AGAIN >= self.frame;
+                known.frame = self.frame;
+                if soon {
+                    return;
                 }
             }
-            self.stats.packed_bytes += len;
+            _ => self.claim_packed(address, len, header, submission),
         }
-        for page in page..=last {
+        for page in packed_pages(address, len) {
             let from = address.max(page * PAGE) - page * PAGE;
             let to = (address + len).min((page + 1) * PAGE) - page * PAGE;
             self.take(page, from as usize, to as usize, true);
         }
         self.stats.packed += 1;
+    }
+
+    fn claim_packed(&mut self, address: u64, len: u64, header: u64, submission: u64) {
+        // The directory's shadow may already have been snapped. Freeing and
+        // placing intersecting pages again can change their slots (the free
+        // list is LIFO), so the builder would unpack into the wrong places.
+        let before = if let Some(old) = self.packed.remove(&address) {
+            self.stats.gone += 1;
+            old.owned
+        } else {
+            self.packed_order.push(address);
+            Vec::new()
+        };
+        let pages = packed_pages(address, len);
+        let mut owned = Vec::new();
+        let mut before = before.into_iter().peekable();
+        for page in pages {
+            if before.next_if_eq(&page).is_some() {
+                // Transfer the old claim without touching the slot or directory.
+                owned.push(page);
+                continue;
+            }
+            let new = self.copy_of(page).is_none();
+            if new && !self.place(page) {
+                continue;
+            }
+            if let Some(held) = self.pages.get_mut(&page) {
+                held.owners += 1;
+                held.theirs |= new;
+                owned.push(page);
+            }
+        }
+        // Same start, so any claims not transferred are beyond the new end.
+        // Keep them out of the free list at this cut, even if unshared.
+        if before.peek().is_some() {
+            self.replaced.push_back((submission, before.collect()));
+        }
+        self.packed.insert(address, Packed { frame: self.frame, len, header, owned });
+        self.stats.packed_bytes += len;
     }
 
     /// A place in an arena for a page of committed title memory, at a
@@ -876,6 +929,11 @@ fn fill(entry: *mut u32, n: usize, offset: u64) {
     }
 }
 
+/// The directory pages intersecting a nonempty packed range.
+fn packed_pages(address: u64, len: u64) -> Range<u64> {
+    address / PAGE..(address + len).div_ceil(PAGE)
+}
+
 /// The bytes of a packed structure whose first two dwords these are: the
 /// version (6) with the marks of a bottom level and of one that is packed,
 /// and its size unpacked in 64-byte nodes.
@@ -988,7 +1046,8 @@ pub(crate) fn ready(
             // list is submitted ([`Memory::land`]).
             if let Some((len, _)) = m.packed_at(at) {
                 packed = true;
-                for page in at / PAGE..=(at + len - 1) / PAGE {
+                let pages = packed_pages(at, len);
+                for page in pages.clone() {
                     let new = m.copy_of(page).is_none();
                     if m.map(page)
                         && new
@@ -997,11 +1056,11 @@ pub(crate) fn ready(
                         held.theirs = true;
                     }
                 }
-                m.bring(at / PAGE, (at + len - 1) / PAGE + 1);
+                m.bring(pages.start, pages.end);
             }
             list.defer_host(move || {
                 if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                    m.land(at);
+                    m.land(at, crate::host::submissions().0);
                 }
             });
             m.bring_up(list);
@@ -1353,6 +1412,103 @@ mod tests {
         title[41] = 8;
         assert_eq!(merge(&title, &mut ours, false), 1);
         assert_eq!(ours, title);
+    }
+
+    #[test]
+    fn packed_pages_account_for_the_offset_and_exclude_a_boundary_end() {
+        let address = 3 * PAGE - 0x100;
+        assert_eq!(packed_pages(address, 0x100), 2..3);
+        assert_eq!(packed_pages(address, PAGE + 0x100), 2..4);
+        assert_eq!(packed_pages(address, PAGE + 0x140), 2..5);
+    }
+
+    #[test]
+    fn packed_replacement_keeps_slots_and_sweeps_old_only_claims() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(mut m) = Memory::new() else {
+            eprintln!("no by-address D3D12 backing; cannot exercise packed landing");
+            return;
+        };
+        assert!(m.another());
+        let title = Reservation::new(4 * PAGE as usize).unwrap();
+        let first = title.address() as u64 / PAGE;
+        let address = (first + 1) * PAGE - 0x100;
+        let shared = (first + 2) * PAGE;
+        let set_header = |at: u64, len: u64| {
+            let header = 0x8102_0006 | ((len / 64 - 1) << 32);
+            // SAFETY: these aligned headers are inside the fixture's reservation.
+            unsafe { (at as *mut u64).write(header.to_le()) };
+        };
+        let slot = |m: &Memory, page| {
+            let entry = m.entry(page);
+            // SAFETY: a live directory entry owned by this test's Memory.
+            unsafe { (entry.read(), entry.add(1).read()) }
+        };
+
+        // A nonmonotonic slot order: returning all four to the LIFO free
+        // list and placing the new range would name different offsets.
+        let last = m.free.len() - 1;
+        m.free.swap(last, last - 2);
+        m.frame = 1;
+        set_header(address, 3 * PAGE);
+        m.land(address, 1);
+        let slots: Vec<_> = (first..first + 4).map(|p| slot(&m, p)).collect();
+        assert!(slots[0].1 > slots[1].1);
+        let old_only = &m.pages[&(first + 3)];
+        let released = (old_only.copy, old_only.at);
+        let free = m.free.len();
+        set_header(shared, 0x100);
+        m.land(shared, 2);
+        assert_eq!(m.pages[&(first + 2)].owners, 2);
+
+        set_header(address, PAGE);
+        // SAFETY: the sentinels are inside the fixture's reservation. Two
+        // fall just outside the new packed range and must not be sent by land.
+        unsafe {
+            ((address - 1) as *mut u8).write(0x11);
+            ((address + 8) as *mut u8).write(0x22);
+            ((address + PAGE - 1) as *mut u8).write(0x33);
+            ((address + PAGE) as *mut u8).write(0x44);
+        }
+        m.land(address, 3);
+        assert_eq!(m.packed[&address].owned, [first, first + 1]);
+        assert_eq!(m.packed_order, [address, shared]);
+        assert_eq!(m.pages[&first].owners, 1);
+        assert_eq!(m.pages[&(first + 1)].owners, 1);
+        assert_eq!(m.free.len(), free);
+        assert_eq!((first..first + 4).map(|p| slot(&m, p)).collect::<Vec<_>>(), slots);
+        let arena_byte = |m: &Memory, at: u64| {
+            let held = &m.pages[&(at / PAGE)];
+            // SAFETY: a byte inside the arena page held for this title address.
+            unsafe { ((held.at + (at % PAGE) as usize) as *const u8).read() }
+        };
+        assert_eq!(arena_byte(&m, address - 1), 0);
+        assert_eq!(arena_byte(&m, address + 8), 0x22);
+        assert_eq!(arena_byte(&m, address + PAGE - 1), 0x33);
+        assert_eq!(arena_byte(&m, address + PAGE), 0);
+
+        m.sweep_packed(2);
+        assert_eq!(m.free.len(), free);
+        assert_eq!(slot(&m, first + 3), slots[3]);
+        m.sweep_packed(3);
+        assert_eq!(m.free.len(), free + 1);
+        assert_eq!(m.free.last().copied(), Some(released));
+        assert!(!m.pages.contains_key(&(first + 3)));
+        assert_eq!(m.copy_of(first + 3), None);
+        assert_eq!(slot(&m, first + 2), slots[2]);
+        assert_eq!(m.pages[&(first + 2)].owners, 1);
+
+        // The ordinary gone sweep removes its order entry immediately, so
+        // landing it again cannot revive a stale duplicate.
+        // SAFETY: the header lies in the fixture's reservation.
+        unsafe { (shared as *mut u64).write(0) };
+        m.sweep_packed(3);
+        m.sweep_packed(3);
+        assert_eq!(m.copy_of(first + 2), None);
+        assert_eq!(m.packed_order, [address]);
+        set_header(shared, 0x100);
+        m.land(shared, 4);
+        assert_eq!(m.packed_order, [address, shared]);
     }
 
     #[test]
