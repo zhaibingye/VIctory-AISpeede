@@ -1,6 +1,6 @@
 # VIctory-NVIDIA 对照与窄移植
 
-主要对照和更新／PR 优先参照改为 `trustno1-coder/VIctory-NVIDIA`，保留本项目及原 `arch/xss-buffer-sync` 历史，并非换成 NVIDIA 整树。`fxceless/victory-fork@368967f` 只留作历史对照。2026-11-29 核实 NVIDIA `main` 与 `v2026.11.29.01` 均为 `829188e969ffd2907e5867c5d9aca29bd91cb1b6`。未修改参照单独离线编译：`cargo build --locked --offline --target x86_64-pc-windows-msvc --release -p victory --features blake3/pure`。本轮包、原日志、图像与存档均只保留在本机。每次使用独立配置、应用缓存、存档副本及临时目录；应用缓存为空，系统驱动缓存未清。原始九文件存档未变。
+主要对照和更新／PR 优先参照改为 `trustno1-coder/VIctory-NVIDIA`，保留本项目及原 `arch/xss-buffer-sync` 历史，并非换成 NVIDIA 整树。`fxceless/victory-fork@368967f` 只留作历史对照。2026-11-29 核实 NVIDIA `main` 与 `v2026.11.29.01` 均为 `829188e969ffd2907e5867c5d9aca29bd91cb1b6`。未修改参照单独离线编译：`cargo build --locked --offline --target x86_64-pc-windows-msvc --release -p victory --features blake3/pure`。原日志、图像、存档以及其他试验包只保留在本机；经授权仅公开下述 `beta.0.1.21`。每次使用独立配置、应用缓存、存档副本及临时目录；应用缓存为空，系统驱动缓存未清。原始九文件存档未变。
 
 ## 保留 BVH 的修复与复测、默认回退
 
@@ -14,6 +14,10 @@
 `7a52e57`（`beta.0.1.20`）默认不启用 BVH，经受控 `play` 在 +210 s 进入宿舍，镜头和移动响应，但人物有头发和浮动的眼牙、缺面部。出问题轮次中，头部变形映射用的计算管线在首次绑定后约 **159 ms** 才创建成功；不能只由这个差值断言每次都丢了同一个 dispatch。源码中没有 NVIDIA 的 LDS bounds 实现，不按相同症状照搬对该检查的豁免。挑选 NVIDIA 已给单次头部映射生产者前移的 `3a9f195b`，`ffe0bb2`（主线 `851d632d`）复用现有首场景生产者机制，在创建时优先编译、沿用该类首次调度的等待策略，不取消渲染或替换游戏数据。
 
 `ffe0bb27c2eec1f376dfb8f532eefac2dda0a72e` 本地 `beta.0.1.21`，EXE SHA-256 `fcb4decfb6b7f41efef52c937b863e62e0d484d6d6cd5a7d48f9a0f9561eed97`。含真实设备 BVH 夹具和入口在内，定向测试 26 项通过。受控 `play` 中管线在首次绑定前约 **93.2 s** 创建成功；+210 s 核对同一宿舍，之后分别转镜头、后退和横移，拍到面部及皮肤连续渲染，录像未开。窗前 +220～256 s（未输入段）的 **7** 份周期报告中位 **9.2 FPS / 108.9 ms**；按 A 后前 210 s 采样私有峰值 **17,317 MiB**，不是该 FPS 时间窗的内存峰值。随后用同一构建真实启动 `Play-VIctory.cmd`，只在隔离偏好里关闭 DLSS 和帧生成、设 FPS 上限与测试输入；没有写入 BVH 开关。约 +210 s 再次进同一宿舍，面部正常，确认右转镜头和走动。两轮由测试者结束，不记为崩溃；隔离存档未重载验证，不当作可用检查点。不声明整条路线的所有材质、遮挡及光照都已验证。
+
+## 公开预发布
+
+[`v0.1.21-beta`](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.21-beta) 只指向上述已验证源码 `ffe0bb27c2eec1f376dfb8f532eefac2dda0a72e`，标记为 GitHub 预发布，不设为 Latest。公开下载的 ZIP SHA-256 为 `2600e2d690cb8fb35d8a5779cc5f91a8ced82e0246d6d37a6fd995344fb3f2ba`；下载后已核对档案只含 EXE、CMD、中文 README、许可、构建元数据和校验文件，且 EXE 是原测试二进制。线上 `main` 的 `e1e856f3` 仅更新中文使用教程，未推送本地开发分支或其他包。
 
 ## 未修改对照的本机兼容性阻塞
 
