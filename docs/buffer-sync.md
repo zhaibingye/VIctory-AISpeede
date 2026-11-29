@@ -4,7 +4,7 @@
 
 ## 上游修复核对（2026-11-29）
 
-历史对照 `fxceless/victory-fork`：远端 `main` 和 `raytracing` 都仍指向 `368967f8fea2a982cea134c5a051b2afe7d9fc8f`，该仓库本次查询没有公开 Release 或 tag。其 README 的二进制下载链接指向另一个仓库 `trustno1-coder/VIctory-NVIDIA`。后者已发布 [`v2026.11.29.01`](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/tag/v2026.11.29.01)，标签指向 `829188e969ffd2907e5867c5d9aca29bd91cb1b6`。发布说明提到上传缓冲在回收空闲内存后重试、已逐出块的回收、8/12 GB 显存处理、比较范围和 GPU 等待，以及 Series S 1080p 下 DLAA 的启动问题。我们的受控 BVH `play` 已关闭 DLSS，不能把 DLAA 修复当作本机 OOM 的解释。该标签已在本机独立编译、复测，三轮均未进入可操作场景，其 Series X / RTX 5070 的成绩不是本项目基线。今后以 NVIDIA 为主要参照，从其源码/PR 挑选修复移入本项目，不反过来用它的整树作为产品；旧 fork 仍保留供历史复核。移植 `49269a79` 后开启 BVH 仍遇 OOM；在用户允许的默认关闭路线，已实测 `play` 和 CMD 到宿舍并核对操控。见 [NVIDIA 对照与窄移植](nvidia-xss.md)。
+历史对照 `fxceless/victory-fork`：远端 `main` 和 `raytracing` 都仍指向 `368967f8fea2a982cea134c5a051b2afe7d9fc8f`，该仓库本次查询没有公开 Release 或 tag。其 README 的二进制下载链接指向另一个仓库 `trustno1-coder/VIctory-NVIDIA`。后者已发布 [`v2026.11.29.01`](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/tag/v2026.11.29.01)，标签指向 `829188e969ffd2907e5867c5d9aca29bd91cb1b6`。发布说明提到上传缓冲在回收空闲内存后重试、已逐出块的回收、8/12 GB 显存处理、比较范围和 GPU 等待，以及 Series S 1080p 下 DLAA 的启动问题。我们的受控 BVH `play` 已关闭 DLSS，不能把 DLAA 修复当作本机 OOM 的解释。该标签已在本机独立编译、复测，未进入可操作场景，其 Series X / RTX 5070 的成绩不是本项目基线。今后以 NVIDIA 为主要参照，从其源码/PR 挑选修复移入本项目，不反过来用它的整树作为产品；旧 fork 仍保留供历史复核。移植 `49269a79` 后开启 BVH 仍遇 OOM；在用户允许的默认关闭路线，已实测 `play` 和 CMD 到宿舍并核对操控。见 [NVIDIA 对照与窄移植](nvidia-xss.md)。
 
 ## 观测范围
 
