@@ -17,7 +17,8 @@
 
 #[cfg(windows)]
 mod ambient;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(all(windows, any(feature = "diagnostics", feature = "consumer-audit")))]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 mod capture;
 #[cfg(windows)]
 mod compose;

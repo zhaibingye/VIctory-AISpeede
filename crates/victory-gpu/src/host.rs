@@ -9942,6 +9942,15 @@ impl Host {
             let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
+            // Read only the actual composed game image when the local observer
+            // explicitly requests a still; independent of OS window capture.
+            #[cfg(feature = "consumer-audit")]
+            let audit_still = crate::capture::folder().is_some_and(|dir| {
+                let request = dir.join("consumer-frame.once");
+                request.is_file() && std::fs::remove_file(request).is_ok()
+            });
+            #[cfg(feature = "consumer-audit")]
+            let read_now = read_now || audit_still;
             let slot = if late_free_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
@@ -10031,8 +10040,18 @@ impl Host {
                 list.ResourceBarrier(&pre);
                 list.CopyResource(&back, texture);
             }
-            #[cfg(feature = "diagnostics")]
-            let capture = crate::capture::wanted(frame)
+            #[cfg(any(feature = "consumer-audit", feature = "diagnostics"))]
+            let want_still = {
+                #[cfg(not(feature = "diagnostics"))]
+                let wanted = false;
+                #[cfg(feature = "diagnostics")]
+                let wanted = crate::capture::wanted(frame);
+                #[cfg(feature = "consumer-audit")]
+                let wanted = wanted || audit_still;
+                wanted
+            };
+            #[cfg(any(feature = "consumer-audit", feature = "diagnostics"))]
+            let capture = want_still
                 .then(|| {
                     if composed {
                         list.ResourceBarrier(&[transition(
@@ -10104,7 +10123,7 @@ impl Host {
             }
             #[cfg(not(feature = "diagnostics"))]
             let _ = flown;
-            #[cfg(feature = "diagnostics")]
+            #[cfg(any(feature = "consumer-audit", feature = "diagnostics"))]
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
