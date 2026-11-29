@@ -4256,6 +4256,8 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod awake;
+#[cfg(test)]
+mod writable_native;
 mod card_steps;
 pub(crate) mod indirects;
 mod font;
@@ -10298,6 +10300,7 @@ impl Meter {
                 slow[2] as f64 / 1e3
             );
             if crate::shadow::cards() {
+                crate::shadow::log_writable_placement();
                 let per_frame = |i: usize| card[i] as f64 / frames;
                 tracing::info!(
                     "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
