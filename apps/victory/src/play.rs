@@ -99,8 +99,8 @@ const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performanc
 
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct Play {
-    /// The title's executable. Without it: `game_scarlett_master.exe` beside
-    /// this program, else in the current folder.
+    /// The title's executable. Without it, use VICTORY_GAME_DIR if set,
+    /// otherwise look beside the launcher and in the current folder.
     exe: Option<PathBuf>,
     /// Compatibility flag; Series S is the only supported profile.
     #[arg(long = "series-s")]
@@ -309,23 +309,27 @@ fn offer_dlss() {
     }
 }
 
+/// One resolver for explicit play, double-clicking the EXE, and the CMD
+/// wrapper. A bad explicit path must not silently start another title.
+fn title_path(explicit: Option<&Path>, game_dir: Option<&Path>, here: &Path, exists: impl Fn(&Path) -> bool) -> Result<PathBuf> {
+    let selected = explicit.map(Path::to_path_buf).or_else(|| game_dir.filter(|p| !p.as_os_str().is_empty()).map(|p| p.join(GAME)));
+    if let Some(exe) = selected {
+        anyhow::ensure!(exists(&exe), "no {}", exe.display());
+        return Ok(exe);
+    }
+    [here.join(GAME), PathBuf::from(GAME)].into_iter().find(|p| exists(p)).with_context(|| {
+        format!("no {GAME} beside the launcher or in the current folder; set VICTORY_GAME_DIR to your own dump folder or use `victory play <path to {GAME}>`")
+    })
+}
+
 /// Returns the title's path, puts the settings into the environment and names
 /// the log file (`VICTORY_LOG_FILE`). Called first thing, before any thread of
 /// ours is started and before logging is set up.
 pub(crate) fn prepare(o: &Play) -> Result<PathBuf> {
     let program = std::env::current_exe().context("this program's own path")?;
     let here = program.parent().map(Path::to_path_buf).unwrap_or_default();
-    let exe = match &o.exe {
-        Some(exe) => exe.clone(),
-        None => [here.join(GAME), PathBuf::from(GAME)].into_iter().find(|p| p.is_file()).with_context(|| {
-            format!(
-                "no {GAME} beside this program ({}): put the program into your own dump's folder, \
-                 or name the title's executable (`victory play <path to {GAME}>`)",
-                here.display()
-            )
-        })?,
-    };
-    anyhow::ensure!(exe.is_file(), "no {}", exe.display());
+    let game_dir = std::env::var_os("VICTORY_GAME_DIR").map(PathBuf::from);
+    let exe = title_path(o.exe.as_deref(), game_dir.as_deref(), &here, Path::is_file)?;
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     // (Windows' own long form `\\?\C:\...` back to the plain one.)
     let exe = PathBuf::from(exe.to_string_lossy().trim_start_matches(r"\\?\").to_owned());
@@ -389,6 +393,19 @@ pub(crate) fn hold_window() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_resolution_honours_explicit_selection_and_rejects_wrong_roots() {
+        let root = Path::new("own dump");
+        let here = Path::new("launcher");
+        let explicit = Path::new("named program");
+        assert_eq!(title_path(Some(explicit), Some(root), here, |_| true).unwrap(), explicit);
+        assert_eq!(title_path(None, Some(root), here, |_| true).unwrap(), root.join(GAME));
+        assert!(title_path(Some(explicit), Some(root), here, |p| p != explicit).is_err());
+        assert!(title_path(None, Some(root), here, |p| p != root.join(GAME)).is_err());
+        assert_eq!(title_path(None, Some(Path::new("")), here, |_| true).unwrap(), here.join(GAME));
+        assert_eq!(title_path(None, None, here, |p| p == Path::new(GAME)).unwrap(), Path::new(GAME));
+    }
 
     fn options() -> Play {
         Play {
