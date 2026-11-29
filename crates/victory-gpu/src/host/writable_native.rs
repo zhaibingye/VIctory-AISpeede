@@ -33,9 +33,10 @@ impl Drop for Mapping {
 }
 
 #[test]
-#[ignore = "isolated process: VICTORY_PLACE_WRITABLE=1 VICTORY_RELAY=0 VICTORY_CARD_BUFFERS_MIN_MB=1"]
+#[ignore = "isolated process with default placement: VICTORY_RELAY=0 VICTORY_CARD_BUFFERS_MIN_MB=1"]
 fn writable_class_keeps_untouched_bytes_after_a_real_direct_write() -> windows::core::Result<()> {
-    assert!(crate::switch::on("VICTORY_PLACE_WRITABLE") && !relay());
+    assert!(std::env::var_os("VICTORY_PLACE_WRITABLE").is_none(), "test the inherited default");
+    assert!(!relay());
     let h = host().expect("native host");
     if cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DEBUG") {
         assert!(h.messages.is_some(), "debug layer requested");

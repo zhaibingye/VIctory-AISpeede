@@ -5001,9 +5001,10 @@ struct Entry {
 /// An explicitly UAV-capable guest buffer may be accessed from many GPU
 /// lanes or with atomics. Admit its first backing to the existing local
 /// budget even below the bulk threshold, not after descriptors name it.
+/// `VICTORY_PLACE_WRITABLE=0` restores the size-only placement policy.
 fn writable_placement() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACE_WRITABLE"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACE_WRITABLE").is_none_or(|v| v == "1"))
 }
 
 static SMALL_WRITABLE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
