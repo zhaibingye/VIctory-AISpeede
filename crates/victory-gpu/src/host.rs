@@ -836,9 +836,37 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
 /// The host GPU if it is made already.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn made_host() -> Option<&'static Host> {
     HOST.get()?.as_ref()
+}
+
+/// Budget queries on failure only. Never initialize the host or lock submission state here:
+/// prelude failures can already hold the submission lock. Keep the HRESULT even without counters.
+fn command_list_error(op: &str, error: &windows::core::Error, host: Option<&Host>) -> String {
+    use std::fmt::Write;
+    let mut text = format!("D3D12 command list failure: {op}; HRESULT {:#010X} ({error})", error.code().0 as u32);
+    let (started, landed) = submissions();
+    let _ = write!(text, "; frame={} submissions_started={started} submissions_landed={landed} lists_alive={} lists_never_reset={} prelude_attempts={}",
+        crate::frame::current(), ALIVE[0].load(Ordering::Relaxed), LISTS[3].load(Ordering::Relaxed), LISTS[1].load(Ordering::Relaxed));
+    if let Some(host) = host {
+        // SAFETY: a free-threaded D3D12 fence owned by the live host.
+        let completed = unsafe { host.fence.GetCompletedValue() };
+        if completed == u64::MAX {
+            text.push_str("; direct_fence=device_removed_sentinel");
+        } else {
+            let _ = write!(text, "; direct_fence_completed={completed}");
+        }
+    }
+    if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+        if let Some(m) = crate::residency::memory_status() {
+            let _ = write!(text, "; physical_free_mib={} available_commit_mib={}", m.ullAvailPhys >> 20, m.ullAvailPageFile >> 20);
+        }
+        if let Some([local, shared]) = host.and_then(Host::video_memory_groups) {
+            let _ = write!(text, "; DXGI local_use_mib={} local_budget_mib={} nonlocal_use_mib={} nonlocal_budget_mib={}",
+                local[1] >> 20, local[0] >> 20, shared[1] >> 20, shared[0] >> 20);
+        }
+    }
+    text
 }
 
 /// The host GPU, created on first use; `None` without one (a run then
@@ -1213,6 +1241,18 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn command_list_error_keeps_operation_and_hresult_without_a_device() {
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+        use windows::core::Error;
+        let oom = command_list_error("prelude allocator creation", &Error::from_hresult(E_OUTOFMEMORY), None);
+        assert!(oom.contains("prelude allocator creation; HRESULT 0x8007000E"), "{oom}");
+        assert!(!oom.contains("direct_fence_completed="), "{oom}");
+        let bad = command_list_error("main list reset", &Error::from_hresult(E_INVALIDARG), None);
+        assert!(bad.contains("main list reset; HRESULT 0x80070057"), "{bad}");
+        assert!(!bad.contains("available_commit_mib="), "{bad}");
+    }
 
     #[test]
     fn warp_adapter_accepts_only_software() {
@@ -4329,22 +4369,23 @@ impl Host {
     /// An allocator and a closed list for a prelude.
     fn make_prelude(&self) -> Option<Prelude> {
         // SAFETY: plain object creation.
-        let made: windows::core::Result<Prelude> = unsafe {
+        let made: Result<Prelude, (&'static str, windows::core::Error)> = unsafe {
             (|| {
-                let allocator: ID3D12CommandAllocator =
-                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                let list: ID3D12GraphicsCommandList =
-                    self.device
-                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
-                list.Close()?;
+                let allocator: ID3D12CommandAllocator = self.device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .map_err(|e| ("prelude allocator creation", e))?;
+                let list: ID3D12GraphicsCommandList = self.device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                    .map_err(|e| ("prelude list creation", e))?;
+                list.Close().map_err(|e| ("prelude initial list close", e))?;
                 Ok((allocator, list))
             })()
         };
         LISTS[1].fetch_add(1, Ordering::Relaxed);
         match made {
             Ok(prelude) => Some(prelude),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host list for a prelude");
+            Err((op, e)) => {
+                tracing::warn!("{}", command_list_error(op, &e, Some(self)));
                 None
             }
         }
@@ -4355,13 +4396,14 @@ impl Host {
         unsafe {
             let allocator: ID3D12CommandAllocator = self
                 .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .inspect_err(|e| tracing::warn!("{}", command_list_error("main allocator creation", e, Some(self))))?;
             let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
                 0,
                 D3D12_COMMAND_LIST_TYPE_DIRECT,
                 &allocator,
                 None,
-            )?;
+            ).inspect_err(|e| tracing::warn!("{}", command_list_error("main list creation", e, Some(self))))?;
             let prelude = OnceLock::new();
             if !lazy_prelude() {
                 let _ = prelude.set(self.make_prelude());
@@ -6690,9 +6732,7 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
-            fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
-            ));
+            fail(format_args!("{}", command_list_error("main list close", &e, made_host())));
         }
     }
 
@@ -6806,13 +6846,12 @@ impl HostList {
             FRESH_OPEN[1].fetch_add(1, Ordering::Relaxed);
         } else {
             // SAFETY: the list is not executing.
-            let reset = unsafe {
-                self.allocator
-                    .Reset()
-                    .and_then(|()| self.list.Reset(&self.allocator, None))
-            };
-            if let Err(e) = reset {
-                fail(format_args!("a host command list did not reset ({e})"));
+            if let Err(e) = unsafe { self.allocator.Reset() } {
+                fail(format_args!("{}", command_list_error("main allocator reset", &e, made_host())));
+            }
+            // SAFETY: the list is not executing and the allocator was reset.
+            if let Err(e) = unsafe { self.list.Reset(&self.allocator, None) } {
+                fail(format_args!("{}", command_list_error("main list reset", &e, made_host())));
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -7255,31 +7294,35 @@ impl HostList {
         else {
             fail(format_args!("no host list for a state prelude"));
         };
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live.
-        let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
-                list.Reset(allocator, None)?;
-                if !aliasing.is_empty() {
-                    list.ResourceBarrier(&aliasing);
-                }
-                if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
-                }
-                for (depth, twin, colour) in &syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
-                }
-                for (upload, _) in uploads {
-                    upload.record(list);
-                }
-                if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
-                }
-                list.Close()
-            })
+        // SAFETY: the prelude is not executing (every submission is waited for).
+        if let Err(e) = unsafe { allocator.Reset() } {
+            fail(format_args!("{}", command_list_error("prelude allocator reset", &e, made_host())));
+        }
+        // SAFETY: the prelude is not executing and the allocator was reset.
+        if let Err(e) = unsafe { list.Reset(allocator, None) } {
+            fail(format_args!("{}", command_list_error("prelude list reset", &e, made_host())));
+        }
+        // SAFETY: the list is open and the textures are live.
+        let closed = unsafe {
+            if !aliasing.is_empty() {
+                list.ResourceBarrier(&aliasing);
+            }
+            if !to_copy.is_empty() {
+                list.ResourceBarrier(&to_copy);
+            }
+            for (depth, twin, colour) in &syncs {
+                record_twin_copy(list, &depth.texture, twin, *colour);
+            }
+            for (upload, _) in uploads {
+                upload.record(list);
+            }
+            if !barriers.is_empty() {
+                list.ResourceBarrier(&barriers);
+            }
+            list.Close()
         };
-        if let Err(e) = recorded {
-            fail(format_args!("a host state prelude did not record ({e})"));
+        if let Err(e) = closed {
+            fail(format_args!("{}", command_list_error("prelude list close after recording", &e, made_host())));
         }
         list.cast().ok()
     }
