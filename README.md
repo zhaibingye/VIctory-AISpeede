@@ -1,6 +1,6 @@
 # VIctory-AISpeed · 架构开发树
 
-当前开发版 `play`、双击和 `run --execute` 默认 Series X；用 `--console series-s` 或 `--series-s` 显式切换。正常入口也读取 F1 保存的主机档位，显式参数优先。没有旧设置时 BVH、DLSS 和帧生成仍默认关闭。本树延续 VIctory-AISpeed 的原有开发，不以 NVIDIA Release 整树替换。
+当前开发版 `play`、双击和 `run --execute` 默认 Series S；用 `--console series-x` 显式切换到 Series X。正常入口也读取 F1 保存的主机档位，显式参数优先。没有旧设置时 BVH、DLSS 和帧生成仍默认关闭。本树延续 VIctory-AISpeed 的原有开发，不以 NVIDIA Release 整树替换。
 
 ## 旧 fork 的历史说明（不代表本树的默认设置）
 
