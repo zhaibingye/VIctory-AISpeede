@@ -4,12 +4,12 @@
 
 ## 当前状态与接续顺序
 
-- **下载与工作树要分清。** 当前公开版是 [`v0.1.25-beta`](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.25-beta)，源码 `arch/xss-buffer-sync@1c0a4d74`，已核对公开 ZIP 和同一测试 EXE；`.24` 保留。`.21` 的 Release/下载已应用户要求下架，源码标签和本地包保留；`.23` 未发布，历史 `43321ee` 预览未动。公开 `main` 的中文教程不等于构建源码，本地开发 `main` 也不含完整架构线。实作树在 `依赖/xss-buffer-sync`，未修改的 NVIDIA `829188e` 对照在 `依赖/xss-nvidia-ref-829188e`；`refactor/unified-memory-engine` 仅归档，不是前置条件。
+- **下载与工作树要分清。** 当前公开版是 [`v0.1.26-beta`](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.26-beta)，源码 `arch/xss-buffer-sync@021f32b3`，已核对公开 ZIP 和同一测试 EXE；`.25`、`.24` 保留。`.21` 的 Release/下载已应用户要求下架，源码标签和本地包保留；`.23` 未发布，历史 `43321ee` 预览未动。公开 `main` 的中文教程不等于构建源码，本地开发 `main` 也不含完整架构线。实作树在 `依赖/xss-buffer-sync`，未修改的 NVIDIA `829188e` 对照在 `依赖/xss-nvidia-ref-829188e`；`refactor/unified-memory-engine` 仅归档，不是前置条件。
 - **正常入口已对齐，不默认跑开发测试。** `.24` 的 `play`、双击、普通 `run --execute` 共用旧 `run` 的引擎渲染默认及 F1，不再强加 `.23` 的快速预设。`run --execute --engine-defaults` 才绕开 F1、继承环境；`run` 不带 `--execute` 仅检查加载。空 F1 的 BVH、DLSS、帧生成默认关闭，水面走引擎默认。旧 F1 仍可能改变设置；不要为升级删除缓存、偏好或存档。覆盖与诊断规则见[入口设置与排查](docs/development.md#入口设置与排查)。
-- **当前优先修画面，每处最多三次。** [验收与重启条件](docs/xss-render-correctness.md#实机结果与重启条件)：实际 GPU 平面探针确认抽样黑色在送显前已存在，三种 PSO 排队候选皆未通过，归档。宿舍窗右墙纸张紫色已在同镜头复现，原生捕捉的疑似基础色层同位置仍正常；下一步是按真实提交缩小光照／反射首次错写。heap sampler 保留点 mip 是另一个可证明的缺陷，已在两本地分支修复，不能算消除紫色。几何 quad mask 夹具通过且实机命中，未锁定独立坏对象，不合入。BVH 轮确认 53 个 builder，分别在前导创建 OOM 或 relay Fence 设备失败；延后初始空列表仍未进宿舍，未合入。冷暖普通 `play` 与隔离的无参数入口已确认宿舍操控，仅作兼容路线。公开包和标签仍为 `.25`。
+- **当前优先修画面，每处最多三次。** [验收与重启条件](docs/xss-render-correctness.md#实机结果与重启条件)：实际 GPU 平面探针确认抽样黑色在送显前已存在，三种 PSO 排队候选皆未通过，归档。宿舍窗右墙纸张紫色已在同镜头复现，原生捕捉的疑似基础色层同位置仍正常；下一步是按真实提交缩小光照／反射首次错写。heap sampler 保留点 mip 是另一个可证明的缺陷，已在两本地分支修复，不能算消除紫色。几何 quad mask 夹具通过且实机命中，未锁定独立坏对象，不合入。BVH 轮确认 53 个 builder，分别在前导创建 OOM 或 relay Fence 设备失败；延后初始空列表仍未进宿舍，未合入。冷暖普通 `play` 与隔离的无参数入口已确认宿舍操控，仅作兼容路线。此轮画面实验以 `.25` 为基座；`.26` 仅发布已验证的点 mip 修正和合格的上传优化，不表示剩余画面问题已修。
 - **定到 GPU 访问瓶颈，有整帧收益，但未交付。** [小型可写缓冲放置](docs/writable-placement-study.md)按来宾用途在首次创建时分配显存。相同网格的最重 dispatch 由 4.324 降至 0.036 ms；同一普通 EXE 宿舍 B/A/A/B 的兼容路线由 7.9 到 9.4 FPS，少约 20–21 ms/帧。候选 RAM／显存及回读计数上升，开启 BVH 自然退出；8 GB+ 未验证。未改 NVIDIA `fbe3dc20521247298809e978abb05fe7b8cebe0f` 的 `run` 也未到同场景并有大量 PSO `E_OUTOFMEMORY`，不是零 FPS。用户要求比较前两项后择优合并：追加纹理退役的 B/A/A/B 在两组里分别快 2.6 ms、慢 1.5 ms，暂存池少 128／192 MiB 但私有提交峰值多 98／71 MiB。因此只把小型可写缓冲合入并默认开启，退役仍关、生产不包含冻结回读；已作为 `.25` 兼容路线预发布，不等于完成整体性能验收。跨半波交换减少 barrier 但没缩短热点；[冻结回读](docs/relay-readback-study.md)也未证明值得替换生产路径（少等 25–28 ms/帧，整帧仅少 1.3–2.9 ms）。不豁免未证明的 35,968 B Copy 依赖。
 
-- **择优采用按需分块不可变上传（未发布）。** [实测与代码](docs/stream-upload-study.md)：只在对齐后真能少分配、且可以拿实际 Direct flight Fence 退役时默认用 8 MiB 分块，按现有 RAM 策略释放闲置块。分配失败仅尝试完整的不可变连续后备。两组普通 EXE 同场景的上传存储高水位少 552／784 MiB，宿舍私有提交峰值少 124／263 MiB，未宣称提速。兼容路线默认生效，`VICTORY_STREAM_SEND=0` 回退；BVH／显式 BAR 路线默认不启用。未把稀疏后备、纹理退役或冻结回读一并合入。
+- **择优采用按需分块不可变上传（`.26` 预发布）。** [实测与代码](docs/stream-upload-study.md)：只在对齐后真能少分配、且可以拿实际 Direct flight Fence 退役时默认用 8 MiB 分块，按现有 RAM 策略释放闲置块。分配失败仅尝试完整的不可变连续后备。两组普通 EXE 同场景的上传存储高水位少 552／784 MiB，宿舍私有提交峰值少 124／263 MiB，未宣称提速。兼容路线默认生效，`VICTORY_STREAM_SEND=0` 回退；BVH／显式 BAR 路线默认不启用。未把稀疏后备、纹理退役或冻结回读一并合入。
 
 ## 长期决策
 

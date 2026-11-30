@@ -2,7 +2,14 @@
 
 普通发布包和诊断包分开。公开附件与构建目录不是同一回事：发布只用指定版本的普通构建，不从包含存档、缓存和日志的运行目录打包。未经用户授权不发布、替换或下架。
 
-## 当前下载：beta.0.1.25
+## 当前下载：beta.0.1.26
+
+- [GitHub 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.26-beta) · [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.26-beta/Victory-AISpeed-XSS-beta.0.1.26-windows-x64.zip) · [ZIP 校验文件](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.26-beta/SHA256SUMS.txt)。未设为 Latest；旧发布保留。
+- **源码标签** `v0.1.26-beta` → `021f32b32c875a2dc126fd9fcd5faaef4168c81e`（`arch/xss-buffer-sync`）。普通 Release：`cargo build --locked --offline --target x86_64-pc-windows-msvc --release -p victory --features blake3/pure`。公开 `main@dee46e34` 只更新下载教程，本地开发主线未推送。
+- **ZIP SHA-256** `302dc9446b5b87a85dd90acf578837c337311a979840947f2d14229644778508`；**EXE SHA-256** `a10306c8e61e8f417e6cb4bbc708db16488913302344bd919ccbadb0547184fa`。从公开地址下载两项附件，校验 ZIP、包内六项与实际测试构建一致，并核对源码标签及 `.25` 仍公开。包中没有游戏、存档、缓存或日志。
+- **改动与限制**：非 BVH 路线默认[按需分块不可变上传](stream-upload-study.md)，`--set VICTORY_STREAM_SEND=0` 可回退；支持的显卡保留各向异性点 mip。发布 EXE 冷缓存 `play` 已验证宿舍镜头和移动；过场黑屏、局部紫色材质及 BVH 高压失败未修，不宣称降低实际带宽、全流程稳定或 8 GB+ 无回退。
+
+## 上一预发布：beta.0.1.25
 
 - [GitHub 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.25-beta) · [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.25-beta/Victory-AISpeed-XSS-beta.0.1.25-windows-x64.zip) · [ZIP 校验文件](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.25-beta/SHA256SUMS.txt)。未设为 Latest，旧发布保留。
 - **源码标签** `v0.1.25-beta` → `1c0a4d74c9d7567e6bb99d6f3f02087e18c1ea52`（`arch/xss-buffer-sync`）。普通 Release：`cargo build --locked --offline --target x86_64-pc-windows-msvc --release -p victory --features blake3/pure`。

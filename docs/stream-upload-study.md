@@ -1,6 +1,6 @@
 # Series S：按需分块的不可变缓冲上传
 
-本地 `arch/xss-buffer-sync@021f32b32c875a2dc126fd9fcd5faaef4168c81e`、`main` 的代码提交 `d3ac4ba02f75d895557362a78b6db251ffbc4f19` 默认启用这项优化的**限定路径**。公开 `.25` 包未改。不开 VNME，不启用冻结回读、稀疏游戏后备或纹理暂存提前退役。
+本地 `arch/xss-buffer-sync@021f32b32c875a2dc126fd9fcd5faaef4168c81e`、`main` 的代码提交 `d3ac4ba02f75d895557362a78b6db251ffbc4f19` 默认启用这项优化的**限定路径**。架构版已作为 [`.26` 预发布](releases.md#当前下载beta0126)，公开 `.25` 包未改。不开 VNME，不启用冻结回读、稀疏游戏后备或纹理暂存提前退役。
 
 ## 采用的路径与边界
 
