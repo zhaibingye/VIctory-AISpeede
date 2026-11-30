@@ -24,7 +24,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[command(
     name = "victory",
     version,
-    about = "Run an Xbox Series title natively on Windows (Series X by default)"
+    about = "Run an Xbox Series title natively on Windows (Series S by default)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -193,8 +193,8 @@ enum Command {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 enum ConsoleModel {
-    #[default]
     SeriesX,
+    #[default]
     SeriesS,
 }
 
@@ -218,7 +218,7 @@ impl From<ConsoleModel> for victory_hle::console::Console {
 
 #[derive(clap::Args, Clone, Debug)]
 struct ConsoleChoice {
-    /// Console profile (default: series-x, unless a normal launch has a saved F1 choice).
+    /// Console profile (default: series-s, unless a normal launch has a saved F1 choice).
     #[arg(long, value_enum, value_name = "MODEL")]
     console: Option<ConsoleModel>,
     /// Use Series S (same as --console series-s).

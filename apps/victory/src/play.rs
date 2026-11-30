@@ -1,7 +1,7 @@
 //! `victory play`, and `victory` started with no command at all (a double
 //! click): the title with the settings this fork plays with, so that the
 //! program alone, put beside the title's `game_scarlett_master.exe`, is all
-//! there is to start. The default profile is Series X; Series S is selectable.
+//! there is to start. The default profile is Series S; Series X is selectable.
 //!
 //! Nothing is written beside the program or into the title's folder: the
 //! settings the F1 menu saves (`victory-settings.txt`), the logs and NVIDIA's
@@ -493,15 +493,15 @@ mod tests {
     }
 
     #[test]
-    fn console_defaults_to_series_x_and_explicit_flags_win_over_f1() {
+    fn console_defaults_to_series_s_and_explicit_flags_win_over_f1() {
         use crate::{Cli, Command};
         use clap::Parser;
         use ConsoleModel::{SeriesS, SeriesX};
 
-        let saved = parse_menu("VICTORY_MENU_CONSOLE=series-s");
-        assert_eq!(console_model(None, &[]), SeriesX);
-        assert_eq!(console_model(None, &saved), SeriesS);
-        assert_eq!(console_model(None, &parse_menu("VICTORY_MENU_CONSOLE=unknown")), SeriesX);
+        let saved = parse_menu("VICTORY_MENU_CONSOLE=series-x");
+        assert_eq!(console_model(None, &[]), SeriesS);
+        assert_eq!(console_model(None, &saved), SeriesX);
+        assert_eq!(console_model(None, &parse_menu("VICTORY_MENU_CONSOLE=unknown")), SeriesS);
         for (flags, selected) in [
             (&[][..], None),
             (&["--console", "series-x"][..], Some(SeriesX)),
@@ -514,7 +514,7 @@ mod tests {
             let Command::Run { console, .. } = run.command else { panic!("expected run") };
             assert_eq!(play.console.selected(), selected);
             assert_eq!(console.selected(), selected);
-            assert_eq!(console_model(play.console.selected(), &saved), selected.unwrap_or(SeriesS));
+            assert_eq!(console_model(play.console.selected(), &saved), selected.unwrap_or(SeriesX));
         }
         assert!(Cli::try_parse_from(["victory", "play", "--console", "series-x", "--series-s"]).is_err());
     }
