@@ -2,7 +2,14 @@
 
 普通发布包和诊断包分开。公开附件与构建目录不是同一回事：发布只用指定版本的普通构建，不从包含存档、缓存和日志的运行目录打包。未经用户授权不发布、替换或下架。
 
-## 当前下载：beta.0.1.24
+## 当前下载：beta.0.1.25
+
+- [GitHub 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.25-beta) · [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.25-beta/Victory-AISpeed-XSS-beta.0.1.25-windows-x64.zip) · [ZIP 校验文件](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.25-beta/SHA256SUMS.txt)。未设为 Latest，旧发布保留。
+- **源码标签** `v0.1.25-beta` → `1c0a4d74c9d7567e6bb99d6f3f02087e18c1ea52`（`arch/xss-buffer-sync`）。普通 Release：`cargo build --locked --offline --target x86_64-pc-windows-msvc --release -p victory --features blake3/pure`。
+- **ZIP SHA-256** `2ff391e5445a4c9491c67bec6f838c64499a2e11e588cf1ca810911aa1948799`；**EXE SHA-256** `9baba682747856460007b6ca9595e3a47365e0bf4dabf5a3a589ce8f43f8674a`。已从公开地址下载，并核对同一实测 EXE、ZIP 校验和六项白名单。没有打包游戏资料、存档、缓存或测试记录。
+- **改动与限制**：小型可写缓冲显存放置默认开启；纹理暂存提前回收保持关闭，不包含冻结回读。确认冷缓存 `play` 到宿舍且可操控，过场黑屏、材质异常及 BVH 路线的宿主内存不足仍未解决。不宣称超过上游或 8 GB+ 无回退。见[画面验收](xss-render-correctness.md)与[实测取舍](writable-placement-study.md)。
+
+## 上一预发布：beta.0.1.24
 
 - [GitHub 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.24-beta) · [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.24-beta/Victory-AISpeed-XSS-beta.0.1.24-windows-x64.zip)。未设为 Latest；不要用 GitHub 自动生成的 Source code 压缩包当启动器。
 - **源码标签** `v0.1.24-beta` → `6e62335a529a312d9cd2f1ea38f3e3dfe4060afe`（`arch/xss-buffer-sync`）。公开默认分支的中文下载教程更新于 `58db8471`；不是构建来源，本地开发主线没有推送。

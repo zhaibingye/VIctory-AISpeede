@@ -1,10 +1,10 @@
 # VIctory：Xbox Series S 模式
 
-本项目只做 Xbox Series S（XSS）模式。`beta.0.1.24` 让 `play` 和 `run --execute` 共用旧 `run` 的渲染默认设置，并保留 F1 菜单。已在 Windows、16 GB RAM、RTX 3060 Laptop（6 GB 独显）上用 `play` 进入宿舍并验证转镜头和移动。**冷启动仍可能出现过场黑屏，部分材质仍可能异常；这是预发布，不代表全流程稳定。**
+本项目只做 Xbox Series S（XSS）模式。`beta.0.1.25` 默认让小型可写缓冲在原有预算内参与显存分配，并保留 `.24` 的启动方式和 F1 菜单。已在 Windows、16 GB RAM、RTX 3060 Laptop（6 GB 独显）上用冷缓存的 `play` 进入宿舍并验证转镜头和移动。**仍有过场黑屏、局部材质异常和保留 BVH 时的内存不足问题；这是预发布，不代表全流程稳定。**
 
 ## 快速开始
 
-1. 打开 [beta.0.1.24 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.24-beta)，下载 Windows x64 的 ZIP 并解压。不要下载页面自动生成的 `Source code` 来当启动器。
+1. 打开 [beta.0.1.25 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.25-beta)，下载 Windows x64 的 ZIP 并解压。不要下载页面自动生成的 `Source code` 来当启动器。
 2. 准备自己合法持有的 Xbox Series 版游戏（本次测试的是 `v1.0.2.1`）。在解压目录打开 PowerShell，替换下面的游戏入口路径后运行：
 
    ```powershell
@@ -27,7 +27,7 @@
 
 **正常入口：** `play`、普通 `run <游戏入口> --execute` 和双击都使用旧 `run` 的渲染默认，再应用已保存的 F1 设置和显式参数；不会自动跑开发测试或启用诊断采集。游戏不在 EXE 旁或当前目录时，可设 `VICTORY_GAME_DIR` 或给 `play` 传入游戏路径。排查时可用 `run --execute --engine-defaults` 绕过 F1、直接继承环境；不带 `--execute` 的 `run` 只检查加载。详见[入口设置与排查](docs/development.md#入口设置与排查)。
 
-**默认缓冲设置：** 新构建中，1 MiB 及以上的游戏缓冲可竞争显存预算，`run`、`play` 和双击一致。这个值不是分配块大小，也不提高显存总预算。显式设置（包括已有 F1 配置）仍优先。对标上游时双方使用相同门槛。
+**默认缓冲设置：** 常规显存准入门槛为 1 MiB；从 `.25` 起，允许着色器写入的较小缓冲也可竞争原有预算。二者均不提高显存总预算；`--set VICTORY_PLACE_WRITABLE=0` 可回到只按大小准入。
 
 ## 当前证据与验收
 
