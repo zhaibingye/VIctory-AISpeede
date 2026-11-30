@@ -1,7 +1,7 @@
 //! `victory play`, and `victory` started with no command at all (a double
 //! click): the title with the settings this fork plays with, so that the
 //! program alone, put beside the title's `game_scarlett_master.exe`, is all
-//! there is to start. The title always runs with the Series S profile.
+//! there is to start. The default profile is Series X; Series S is selectable.
 //!
 //! Nothing is written beside the program or into the title's folder: the
 //! settings the F1 menu saves (`victory-settings.txt`), the logs and NVIDIA's
@@ -18,6 +18,8 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+
+use crate::{ConsoleChoice, ConsoleModel};
 
 /// The title's executable, looked for beside this program.
 const GAME: &str = "game_scarlett_master.exe";
@@ -44,9 +46,8 @@ pub(crate) struct Play {
     /// The title's executable. Without it, use VICTORY_GAME_DIR if set,
     /// otherwise look beside the launcher and in the current folder.
     pub(crate) exe: Option<PathBuf>,
-    /// Compatibility flag; Series S is the only supported profile.
-    #[arg(long = "series-s")]
-    _series_s: bool,
+    #[command(flatten)]
+    pub(crate) console: ConsoleChoice,
     #[command(flatten)]
     pub(crate) graphics: LaunchOptions,
 }
@@ -111,6 +112,16 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
 fn dlss_mode<'a>(o: &'a LaunchOptions, menu: &'a [(String, String)]) -> &'a str {
     o.dlss.as_deref().or_else(|| menu.iter().rev().find(|(name, _)| name == "VICTORY_MENU_DLSS")
         .map(|(_, value)| value.as_str()).filter(|d| DLSS_MODES.contains(d))).unwrap_or("off")
+}
+
+fn console_model(explicit: Option<ConsoleModel>, menu: &[(String, String)]) -> ConsoleModel {
+    explicit.or_else(|| {
+        match menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_CONSOLE").map(|(_, v)| v.as_str()) {
+            Some("series-x") => Some(ConsoleModel::SeriesX),
+            Some("series-s") => Some(ConsoleModel::SeriesS),
+            _ => None,
+        }
+    }).unwrap_or_default()
 }
 
 /// Start from the renderer's own defaults, as the old run did. Applying the
@@ -280,7 +291,12 @@ fn title_path(explicit: Option<&Path>, game_dir: Option<&Path>, here: &Path, exi
 /// Returns the title's path, puts the settings into the environment and names
 /// the log file (`VICTORY_LOG_FILE`). Called first thing, before any thread of
 /// ours is started and before logging is set up.
-pub(crate) fn prepare(explicit: Option<&Path>, o: &LaunchOptions, auto_restart: bool) -> Result<PathBuf> {
+pub(crate) fn prepare(
+    explicit: Option<&Path>,
+    o: &LaunchOptions,
+    console: Option<ConsoleModel>,
+    auto_restart: bool,
+) -> Result<(PathBuf, ConsoleModel)> {
     let program = std::env::current_exe().context("this program's own path")?;
     let here = program.parent().map(Path::to_path_buf).unwrap_or_default();
     let game_dir = std::env::var_os("VICTORY_GAME_DIR").map(PathBuf::from);
@@ -297,7 +313,9 @@ pub(crate) fn prepare(explicit: Option<&Path>, o: &LaunchOptions, auto_restart: 
         offer_dlss();
     }
     let streamline = streamline_dir(&here);
+    let model = console_model(console, &menu);
     let mut s = settings(o, &menu, streamline.as_deref());
+    s.insert("VICTORY_MENU_CONSOLE".to_owned(), model.arg().to_owned());
     // Where the menu saves, and how it starts the title again (`--set` is not carried over).
     let quoted = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
@@ -316,7 +334,7 @@ pub(crate) fn prepare(explicit: Option<&Path>, o: &LaunchOptions, auto_restart: 
     }
     let log = log_file(&home.join("logs"))?;
     let line: Vec<String> = s.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    std::fs::write(&log, format!("# console=series-s build=release switches: {}\n", line.join(" ")))
+    std::fs::write(&log, format!("# console={} build=release switches: {}\n", model.arg(), line.join(" ")))
         .with_context(|| format!("writing {}", log.display()))?;
     println!("Log: {}", log.display());
     s.insert("VICTORY_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
@@ -334,7 +352,7 @@ pub(crate) fn prepare(explicit: Option<&Path>, o: &LaunchOptions, auto_restart: 
             std::env::set_var(k, v);
         }
     }
-    Ok(exe)
+    Ok((exe, model))
 }
 
 /// After a start that went wrong in a window of its own (a double click):
@@ -405,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn what_the_menu_saved_goes_over_the_options_except_series_x_choices() {
+    fn saved_graphics_switches_do_not_select_a_resolution_patch() {
         let menu = parse_menu(
             "# Saved by the F1 menu\r\nVICTORY_MENU_FRAMEGEN=6\r\nVICTORY_MENU_CONSOLE=series-x\r\n\
              VICTORY_MENU_RES=1080to1440\r\nVICTORY_MENU_DLSS=performance\r\nVICTORY_MENU_FPS=60\r\n\
@@ -413,7 +431,7 @@ mod tests {
         );
         let s = settings(&options(), &menu, Some(Path::new("x")));
         let get = |k: &str| s.get(k).map(String::as_str);
-        // The fixed Series S launch must not forward any Series X choices.
+        // Console selection is resolved separately. Old resolution hints must not silently patch the output.
         assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_RES")), (None, None));
         assert_eq!((get("VICTORY_RENDER_1080P"), get("VICTORY_NATIVE_1440P")), (None, None));
         assert_eq!((get("VICTORY_DLSS_MODE"), get("VICTORY_FRAMEGEN_X")), (Some("performance"), Some("6")));
@@ -472,6 +490,33 @@ mod tests {
             assert_eq!(settings(&play.graphics, &menu, Some(Path::new("sdk"))), settings(&graphics, &menu, Some(Path::new("sdk"))));
         }
         assert!(Cli::try_parse_from(["victory", "run", "game.exe", "--engine-defaults"]).is_err());
+    }
+
+    #[test]
+    fn console_defaults_to_series_x_and_explicit_flags_win_over_f1() {
+        use crate::{Cli, Command};
+        use clap::Parser;
+        use ConsoleModel::{SeriesS, SeriesX};
+
+        let saved = parse_menu("VICTORY_MENU_CONSOLE=series-s");
+        assert_eq!(console_model(None, &[]), SeriesX);
+        assert_eq!(console_model(None, &saved), SeriesS);
+        assert_eq!(console_model(None, &parse_menu("VICTORY_MENU_CONSOLE=unknown")), SeriesX);
+        for (flags, selected) in [
+            (&[][..], None),
+            (&["--console", "series-x"][..], Some(SeriesX)),
+            (&["--console", "series-s"][..], Some(SeriesS)),
+            (&["--series-s"][..], Some(SeriesS)),
+        ] {
+            let play = Cli::try_parse_from(["victory", "play"].into_iter().chain(flags.iter().copied())).unwrap();
+            let run = Cli::try_parse_from(["victory", "run", "game.exe", "--execute", "--engine-defaults"].into_iter().chain(flags.iter().copied())).unwrap();
+            let Command::Play(play) = play.command else { panic!("expected play") };
+            let Command::Run { console, .. } = run.command else { panic!("expected run") };
+            assert_eq!(play.console.selected(), selected);
+            assert_eq!(console.selected(), selected);
+            assert_eq!(console_model(play.console.selected(), &saved), selected.unwrap_or(SeriesS));
+        }
+        assert!(Cli::try_parse_from(["victory", "play", "--console", "series-x", "--series-s"]).is_err());
     }
 
     #[test]

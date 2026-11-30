@@ -1,7 +1,7 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 rem The old selector is accepted for existing shortcuts. Runtime presets,
-rem title selection, F1 settings and the Series S profile all belong to play.
+rem title selection, F1 settings and the default Series X profile belong to play.
 if not "%~2"=="" goto :usage
 if not "%~1"=="" if /i not "%~1"=="pareto-residency" goto :usage
 set "runner=%~dp0victory.exe"
