@@ -1,6 +1,6 @@
-# VIctory：Xbox Series S 模式
+# VIctory：Xbox Series X / Series S
 
-本项目只做 Xbox Series S（XSS），延续现有 `main` 和 `arch/xss-buffer-sync`。以 [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) 为主要源码参考，择取经过验证的改动合入本项目，不更换代码基座或项目历史。`beta.0.1.26` 在非 BVH 路线上默认按需分块上传，降低上传缓冲内存占用，并修正支持设备的各向异性点 mip 过滤。已在 Windows、16 GB RAM、RTX 3060 Laptop（6 GB 独显）上用发布包冷缓存 `play` 进入宿舍并验证转镜头和移动。**仍有过场黑屏、局部材质异常和开启 BVH 后内存不足的问题；这是预发布，不代表全流程稳定。**
+当前开发版恢复 Xbox Series X（XSX）并设为默认，Series S（XSS）仍可选。开发延续现有 `main` 和 `arch/xss-buffer-sync`。以 [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) 为主要源码参考，择取经过验证的改动合入本项目，不更换代码基座或项目历史。`beta.0.1.26` 在非 BVH 路线上默认按需分块上传，降低上传缓冲内存占用，并修正支持设备的各向异性点 mip 过滤。已在 Windows、16 GB RAM、RTX 3060 Laptop（6 GB 独显）上用发布包冷缓存 `play` 进入宿舍并验证转镜头和移动。**仍有过场黑屏、局部材质异常和开启 BVH 后内存不足的问题；这是预发布，不代表全流程稳定。**
 
 ## 快速开始
 
@@ -13,13 +13,13 @@
 
 3. 出现账户提示后按画面提示确认。也可以把 `victory.exe` 和 `Play-VIctory.cmd` 放在游戏入口旁，双击 `Play-VIctory.cmd` 启动。
 
-**没有旧设置时，DLSS、帧生成和 BVH 光追默认关闭。** 以前在 F1 保存过的设置仍会读取，启动后可按 **F1** 检查，必要时修改后重启。开启 BVH 后加载仍可能内存不足。包中不含游戏或存档；更新前建议备份 `%LOCALAPPDATA%\victory`，不必删除旧缓存或存档。
+**旧 `.26` 发布包仍是 Series S。** 当前开发版 `play`、普通 `run --execute` 和双击默认 Series X；用 `--console series-s`、`--series-s` 或 F1 的主机档位切回 Series S，显式参数优先于 F1。没有旧设置时，DLSS、帧生成和 BVH 光追仍默认关闭。开启 BVH 后加载仍可能内存不足。包中不含游戏或存档；更新前建议备份 `%LOCALAPPDATA%\victory`，不必删除旧缓存或存档。
 
 ## 开发目标
 
-**最低准入配置是 Windows PC、16 GB RAM + 6 GB 独立显存。目标是在同等正确画面、同一可操作场景下，相对 [VIctory-NVIDIA 的最新正式发布](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/latest) 明显提高实际渲染帧率，并降低内存、显存与带宽开销。** 每轮固定发布标签、完整源码提交和官方 EXE 校验值；默认以 Series S、双方关闭 BVH 对照，不用上游分支 HEAD 代替发布包。保留 BVH 的验收另做。优化的是通用路径，不为本机单做低配版，也不能让更高配置更慢或更卡。优先消除通用的内存、显存和搬运浪费，不靠降画质、删渲染工作或给所有机器套固定资源上限达标。
+**最低准入配置是 Windows PC、16 GB RAM + 6 GB 独立显存。目标是在同等正确画面、同一可操作场景下，相对 [VIctory-NVIDIA 的最新正式发布](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/latest) 明显提高实际渲染帧率，并降低内存、显存与带宽开销。** 每轮固定发布标签、完整源码提交和官方 EXE 校验值；对照统一主机模式（Series X 与 Series S 分开）、关闭 BVH，不用上游分支 HEAD 代替发布包。保留 BVH 的验收另做。优化的是通用路径，不为本机单做低配版，也不能让更高配置更慢或更卡。优先消除通用的内存、显存和搬运浪费，不靠降画质、删渲染工作或给所有机器套固定资源上限达标。
 
-## 当前优先：修复 Series S 画面
+## 当前优先：修复画面
 
 在现有 `.26` 架构线上继续定位可复现的错误材质和丢绘。有对应的 NVIDIA 修复时，先核对是否解决同一问题，再在本项目里单独移植和复测。每处最多三次独立修复尝试，未通过就归档并转下一处；不开关遮掩、不降低画质。保留 BVH 的高压路线单独验收。见[画面验收与止损规则](docs/xss-render-correctness.md)。
 
@@ -37,7 +37,7 @@
 
 **已验证首次可控：** 本机在 `3845c25` 的 `run --execute --console series-s` 路径进入监狱宿舍，同一场景内已独立验证左右转镜头、走动改变角色位置并推进教学。启动、菜单、过场或仅渲染出 3D 画面均不算通过。这条历史基线在宿舍约 4–5 FPS。随后 `beta.0.1.21` 的 `play` 和实际 `Play-VIctory.cmd` 在默认关闭 BVH、隔离关闭 DLSS 和帧生成时也进入同一宿舍，并验证镜头、走动和修复后的面部。首次可控不是全流程稳定或已超越上游的结论。
 
-[与 NVIDIA 官方发布的冷启动对照](docs/nvidia-release-baseline.md)中，`.26` 显示并可操作宿舍，NVIDIA 版在同配置下未显示该场景，不能比较同场景帧率或内存。[原 victory-fork 冷暖 `run` 数据](docs/victory-fork-run.md)保留作历史参考。新架构须通过两道实机验收：一是在宿舍同场景验证画面与操控，并实测性能和资源改善；二是保留 BVH 构建，在高压力路线验证正确性和稳定性，最终从 `play` 或双击正常启动到可操作。上游和候选均使用同等设置；不能用关闭渲染工作的 `run` 成绩替代第二道验收。自然存档用于固定对照场景，不替代正常启动。
+[Series X 单轮对照](docs/series-x-restore.md)中，本项目显示宿舍及操控提示，但未验证操控；NVIDIA 在同一宿舍前因 D3D12 命令列表关闭失败退出。不能据此比较同场景性能。[原 Series S 对照](docs/nvidia-release-baseline.md)中，`.26` 通过宿舍操控验证。[原 victory-fork 冷暖 `run` 数据](docs/victory-fork-run.md)保留作历史参考。新架构须通过两道实机验收：一是在宿舍同场景验证画面与操控，并实测性能和资源改善；二是保留 BVH 构建，在高压力路线验证正确性和稳定性，最终从 `play` 或双击正常启动到可操作。上游和候选均使用同等设置；不能用关闭渲染工作的 `run` 成绩替代第二道验收。自然存档用于固定对照场景，不替代正常启动。
 
 早期源码从 [fxceless/victory-fork](https://github.com/fxceless/victory-fork) 的提交 [`6b3ce6ce54288df514585caa6880f91468c8bc54`](https://github.com/fxceless/victory-fork/commit/6b3ce6ce54288df514585caa6880f91468c8bc54) 起步，感谢 [VIctory](https://github.com/Marvisak/VIctory)、[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) 和各分支的贡献者。[Xenia](https://github.com/xenia-project/xenia) 只作思路参考，不合用就不用，也不是项目依赖。
 

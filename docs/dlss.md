@@ -1,6 +1,6 @@
 # DLSS and DLSS Frame Generation (NVIDIA Streamline)
 
-This upstream technical note includes historical Series X observations. The current launcher supports Series S only; the Series X launch recipes below no longer apply. From `beta.0.1.24`, `play` and normal `run --execute` do not request DLSS or frame generation with clean F1 settings, even when the SDK is installed. Saved choices are still read. See [launcher settings](development.md#入口设置与排查) for overrides and the F1 bypass.
+This upstream technical note includes historical Series X observations. The development launcher defaults to Series X again; choose Series S with `--console series-s`. The published `.26` remains Series S only. Treat the hardware results and launch examples below as historical. From `beta.0.1.24`, `play` and normal `run --execute` do not request DLSS or frame generation with clean F1 settings, even when the SDK is installed. Saved choices are still read. See [launcher settings](development.md#入口设置与排查) for overrides and the F1 bypass.
 
 Two engine switches, both off when unset:
 
