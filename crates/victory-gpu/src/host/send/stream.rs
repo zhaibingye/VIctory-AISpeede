@@ -51,6 +51,21 @@ impl<B> Blocks<B> {
     }
 }
 
+/// The single allocation is attempted only after all partially acquired
+/// blocks have been released. Neither strategy publishes a partial packet.
+pub(super) fn with_contiguous_fallback<B, T>(
+    bytes: u64,
+    take_block: impl FnMut() -> Option<B>,
+    take_single: impl FnOnce() -> Option<B>,
+    segmented: impl FnOnce(Blocks<B>) -> T,
+    contiguous: impl FnOnce(B) -> T,
+) -> Option<T> {
+    match Blocks::try_new(bytes, take_block, drop) {
+        Some(blocks) => Some(segmented(blocks)),
+        None => take_single().map(contiguous),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +122,43 @@ mod tests {
             assert_eq!(attempts, kth);
             returned.sort_unstable();
             assert_eq!(returned, (1..kth).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn contiguous_fallback_releases_every_partial_block_first() {
+        use std::cell::Cell;
+        struct Claim<'a>(&'a Cell<usize>);
+        impl Drop for Claim<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() - 1);
+            }
+        }
+        let live = Cell::new(0);
+        for success in [true, false] {
+            let result = with_contiguous_fallback(
+                3 * BLOCK + 1,
+                || {
+                    if live.get() == 2 {
+                        return None;
+                    }
+                    live.set(live.get() + 1);
+                    Some(Claim(&live))
+                },
+                || {
+                    assert_eq!(live.get(), 0);
+                    success.then(|| {
+                        live.set(1);
+                        Claim(&live)
+                    })
+                },
+                |_| panic!("partial packet published"),
+                |one| one,
+            );
+            assert_eq!(result.is_some(), success);
+            assert_eq!(live.get(), usize::from(success));
+            drop(result);
+            assert_eq!(live.get(), 0);
         }
     }
 
