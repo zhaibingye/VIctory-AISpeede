@@ -1,6 +1,6 @@
 # VIctory-NVIDIA 对照与窄移植
 
-主要对照和更新／PR 优先参照改为 `trustno1-coder/VIctory-NVIDIA`，保留本项目及原 `arch/xss-buffer-sync` 历史，并非换成 NVIDIA 整树。`fxceless/victory-fork@368967f` 只留作历史对照。2026-11-29 核实 NVIDIA `main` 与 `v2026.11.29.01` 均为 `829188e969ffd2907e5867c5d9aca29bd91cb1b6`。未修改参照单独离线编译：`cargo build --locked --offline --target x86_64-pc-windows-msvc --release -p victory --features blake3/pure`。原日志、图像、存档以及其他试验包只保留在本机；已公开的版本及哈希见[发布记录](releases.md)。各轮使用独立配置、应用缓存、存档副本及临时目录；除明确标记的复用缓存轮次外，应用缓存为空，系统驱动缓存未清。原始九文件存档未变。
+这里保留以 `trustno1-coder/VIctory-NVIDIA` 为参照时的对照与修复记录，本项目仍使用原 `arch/xss-buffer-sync` 历史，并未换成 NVIDIA 整树。当前主要性能基线见 [未修改 victory-fork 的 `run` 对照](victory-fork-run.md)。2026-11-29 核实 NVIDIA `main` 与 `v2026.11.29.01` 均为 `829188e969ffd2907e5867c5d9aca29bd91cb1b6`。未修改参照单独离线编译：`cargo build --locked --offline --target x86_64-pc-windows-msvc --release -p victory --features blake3/pure`。原日志、图像、存档以及其他试验包只保留在本机；已公开的版本及哈希见[发布记录](releases.md)。各轮使用独立配置、应用缓存、存档副本及临时目录；除明确标记的复用缓存轮次外，应用缓存为空，系统驱动缓存未清。原始九文件存档未变。
 
 ## 保留 BVH 的修复与复测、默认回退
 
