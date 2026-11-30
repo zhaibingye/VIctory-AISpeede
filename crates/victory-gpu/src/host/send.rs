@@ -17,9 +17,11 @@
 //! the submission's own when they are taken from the dirty lists, and the
 //! card copies them from there. Runs of a few words, which a refresh that
 //! sends only what changed makes many of, go as pairs of offset and value,
-//! normally stored by one dispatch per copy. With `VICTORY_STREAM_SEND=1`,
-//! large relay packets own fixed-size blocks until their flight fence. A run
-//! or a scatter crossing a block boundary is issued in physical pieces.
+//! normally stored by one dispatch per copy. In the verified compatibility
+//! path large relay packets own fixed-size blocks until their flight fence.
+//! A run or a scatter crossing a block boundary is issued in physical pieces.
+//! `VICTORY_STREAM_SEND=0` keeps contiguous packets. BVH and explicit BAR
+//! upload keep the contiguous default unless requested with `=1`.
 
 mod stream;
 #[cfg(test)]
@@ -131,6 +133,8 @@ struct Slab {
     gpu: u64,
     data: usize,
     size: u64,
+    /// Once used by a stream, even after lending it to a small packet.
+    stream_block: bool,
 }
 
 enum Backing {
@@ -191,12 +195,33 @@ impl Slab {
 }
 
 /// What submissions that have run gave back. Legacy allocations and blocks
-/// compete for exactly the same idle budget, including on rollback.
-static SPARE: Mutex<Vec<Slab>> = Mutex::new(Vec::new());
+/// share the same idle budget, but idle stream blocks are also reclaimable
+/// by the normal system-RAM sweep.
+static SPARE: Mutex<Vec<Idle<Slab>>> = Mutex::new(Vec::new());
+
+struct Idle<T> {
+    value: T,
+    /// Milliseconds on the host clock; None keeps the legacy policy.
+    returned: Option<u64>,
+}
+
+impl<T> Idle<T> {
+    fn expired(&self, now: u64, max_idle: u64) -> bool {
+        self.returned.is_some_and(|at| now.saturating_sub(at) >= max_idle)
+    }
+}
+
+fn stream_policy(request: Option<&std::ffi::OsStr>, bvh: bool, bar: bool) -> bool {
+    request.map_or(!bvh && !bar, |v| v == "1")
+}
 
 fn streaming() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_STREAM_SEND").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        let request = std::env::var_os("VICTORY_STREAM_SEND");
+        let bvh = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        stream_policy(request.as_deref(), bvh, on_card())
+    })
 }
 
 #[derive(Default)]
@@ -207,6 +232,7 @@ struct StoreMeter {
     held: u64,
     packets: u64,
     segmented: u64,
+    reclaimed: u64,
 }
 
 fn meter() -> Option<&'static Mutex<StoreMeter>> {
@@ -227,13 +253,14 @@ pub(super) fn report() {
     if let Some(meter) = meter() {
         let m = meter.lock().unwrap_or_else(|e| e.into_inner());
         tracing::info!(
-            "send store (VICTORY_SEND_STORE_METER): mapped_live_bytes={} peak_mapped_bytes={} busy_requested_bytes={} busy_held_bytes={} packets={} segmented_packets={}",
+            "send store (VICTORY_SEND_STORE_METER): mapped_live_bytes={} peak_mapped_bytes={} busy_requested_bytes={} busy_held_bytes={} packets={} segmented_packets={} reclaimed_idle_bytes={}",
             m.mapped,
             m.peak,
             m.requested,
             m.held,
             m.packets,
             m.segmented,
+            m.reclaimed,
         );
     }
 }
@@ -304,17 +331,22 @@ fn slab(host: &Host, size: u64, exact: bool) -> Option<Slab> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         let fit = if exact {
-            spare.iter().position(|m| m.size == size)
+            // Reuse a recently retired block first. Otherwise chewing through
+            // the entire startup burst would keep every block warm forever.
+            spare.iter().rposition(|m| m.value.size == size)
         } else {
-            spare
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| m.size >= size)
-                .min_by_key(|(_, m)| m.size)
-                .map(|(i, _)| i)
+            let mut entries = spare.iter().enumerate();
+            if streaming() {
+                entries.rev().filter(|(_, m)| m.value.size >= size)
+                    .min_by_key(|(_, m)| m.value.size).map(|(i, _)| i)
+            } else {
+                entries.find(|(_, m)| m.value.size >= size).map(|(i, _)| i)
+            }
         };
         if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
+            let mut slab = spare.remove(i).value;
+            slab.stream_block |= exact;
+            return Some(slab);
         }
     }
     // A dedicated allocation retains its old minimum and size classes;
@@ -346,20 +378,51 @@ fn slab(host: &Host, size: u64, exact: bool) -> Option<Slab> {
         gpu,
         data: data as usize,
         size,
+        stream_block: exact,
     })
 }
 
 fn recycle(slabs: impl IntoIterator<Item = Slab>) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.extend(slabs);
-    spare.sort_by_key(|m| m.size);
-    let mut total: u64 = spare.iter().map(|m| m.size).sum();
-    while total > kept() {
-        total -= spare.pop().unwrap().size;
+    let now = now_ms();
+    let dropped = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.extend(slabs.into_iter().map(|value| Idle {
+            returned: (value.stream_block && !on_card()).then_some(now),
+            value,
+        }));
+        spare.sort_by_key(|m| m.value.size);
+        let mut total: u64 = spare.iter().map(|m| m.value.size).sum();
+        let mut keep = spare.len();
+        while total > kept() {
+            keep -= 1;
+            total -= spare[keep].value.size;
+        }
+        spare.split_off(keep)
+    };
+    drop(dropped);
+}
+
+/// Reclaim only idle non-local blocks, using the existing host-RAM policy.
+/// Acquiring and unlinking share a lock; the driver release is outside it.
+pub(super) fn let_go_idle() {
+    if !streaming() || on_card() {
+        return;
+    }
+    let now = now_ms();
+    let max_idle = ram_idle_ms(available_physical_ram());
+    let expired = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.extract_if(.., |entry| entry.expired(now, max_idle)).collect::<Vec<_>>()
+    };
+    let bytes: u64 = expired.iter().map(|entry| entry.value.size).sum();
+    drop(expired);
+    if bytes != 0 && let Some(meter) = meter() {
+        meter.lock().unwrap_or_else(|e| e.into_inner()).reclaimed += bytes;
     }
 }
 
-/// The submission has run (or the blocks were never published).
+/// The submission has run. Only this path donates published blocks to the
+/// idle pool; allocation rollback destroys unpublished claims directly.
 pub(super) fn give_back(memory: Memory) {
     drop(memory.busy);
     match memory.backing {
@@ -481,15 +544,25 @@ pub(super) fn take(
         return None;
     }
     let backing = if segmented {
-        // Acquire all blocks before reading staging or publishing commands.
-        // None would make the caller copy out of *mutable* staging instead.
-        let blocks = Blocks::try_new(at, || slab(host, BLOCK, true), |block| recycle([block]))
-            .unwrap_or_else(|| {
-                fail(format_args!(
-                    "could not acquire all blocks for {at}-byte immutable send packet"
-                ))
-            });
-        Backing::Blocks(blocks)
+        // Acquire every block before reading or publishing anything. If the
+        // pool cannot make the whole packet, retry with an equally immutable
+        // contiguous packet; None would make the caller read mutable staging.
+        stream::with_contiguous_fallback(
+            at,
+            || slab(host, BLOCK, true),
+            || {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| tracing::warn!(bytes = at, "segmented relay send switches to a contiguous immutable packet"));
+                slab(host, at, false)
+            },
+            Backing::Blocks,
+            Backing::Single,
+        )
+        .unwrap_or_else(|| {
+            fail(format_args!(
+                "no complete immutable backing for {at}-byte relay send packet"
+            ))
+        })
     } else {
         Backing::Single(slab(host, at, false)?)
     };
@@ -682,6 +755,27 @@ impl Own {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_default_only_applies_to_the_tested_upload_route() {
+        use std::ffi::OsStr;
+        assert!(stream_policy(None, false, false));
+        assert!(!stream_policy(None, true, false));
+        assert!(!stream_policy(None, false, true));
+        assert!(!stream_policy(Some(OsStr::new("0")), false, false));
+        assert!(stream_policy(Some(OsStr::new("1")), true, false));
+        assert!(!stream_policy(Some(OsStr::new("unknown")), false, false));
+    }
+
+    #[test]
+    fn only_old_idle_stream_blocks_can_expire() {
+        let legacy = Idle { value: (), returned: None };
+        let block = Idle { value: (), returned: Some(5000) };
+        assert!(!legacy.expired(u64::MAX, 2000));
+        assert!(!block.expired(4000, 2000));
+        assert!(!block.expired(6999, 2000));
+        assert!(block.expired(7000, 2000));
+    }
 
     #[test]
     fn pair_work_continues_the_guest_offset_across_nonadjacent_spans() {
