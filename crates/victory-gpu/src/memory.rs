@@ -70,7 +70,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -110,6 +110,28 @@ const BACK: u64 = 256 << 10;
 /// pages there are in the first seconds (run light-4).
 const FAULTS: usize = 128;
 const FAULTS_ALL: usize = 2048;
+
+pub(super) fn budget_probe() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BUDGET_PROBE").is_some_and(|v| v == "1"))
+}
+
+/// Sample the CPU directory and the Windows mapping without calling
+/// `texture::committed` or the write watch, which can materialize pages.
+fn fault_bucket(page: u64, mapped_now: bool, registered: bool, fully_committed: bool) -> usize {
+    if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 {
+        0
+    } else if mapped_now {
+        1
+    } else if registered {
+        2
+    } else if fully_committed {
+        3
+    } else {
+        4
+    }
+}
+
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
@@ -206,6 +228,8 @@ struct Stats {
     /// Pages looked at, bytes that changed, packed structures sent.
     looked: u64,
     changed: u64,
+    initial_forced: u64,
+    packed_forced: u64,
     packed: u64,
     packed_bytes: u64,
     gone: u64,
@@ -588,6 +612,7 @@ impl Memory {
                 self.stats.changed += merge(&title, ours, never) as u64 * 4;
             }
             if never {
+                self.stats.initial_forced += PAGE;
                 shadow.resend(base, base + PAGE as usize);
             }
         }
@@ -639,6 +664,9 @@ impl Memory {
         for page in packed_pages(address, len) {
             let from = address.max(page * PAGE) - page * PAGE;
             let to = (address + len).min((page + 1) * PAGE) - page * PAGE;
+            if self.pages.contains_key(&page) {
+                self.stats.packed_forced += to - from;
+            }
             self.take(page, from as usize, to as usize, true);
         }
         self.stats.packed += 1;
@@ -699,6 +727,7 @@ impl Memory {
         };
         self.hold(page, at, copy);
         crate::watch::wrote(self.entry(page) as usize, 8);
+        self.stats.initial_forced += PAGE;
         self.take(page, 0, PAGE as usize, true);
         true
     }
@@ -747,6 +776,11 @@ impl Memory {
             return;
         }
         pages.sort_unstable();
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let said = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if budget_probe() && (said < 40 || said.is_multiple_of(100)) {
+            self.sample_faults(&pages);
+        }
         let mut made = 0;
         for &page in &pages {
             if made < FAULTS && self.faulted < FAULTS_ALL && self.copy_of(page).is_none() && self.map(page) {
@@ -757,8 +791,6 @@ impl Memory {
         }
         self.stats.faults += pages.len() as u64;
         // Each is an access that read 0 or was dropped.
-        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let said = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if said < 40 || said.is_multiple_of(100) {
             let some: Vec<String> = pages
                 .iter()
@@ -774,6 +806,33 @@ impl Memory {
                 "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); those that are the title's are there now"
             );
         }
+    }
+
+    fn sample_faults(&self, pages: &[u64]) {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let mut categories = [0u32; 5];
+        let n = pages.len().min(64);
+        for i in 0..n {
+            let page = pages[(2 * i + 1) * pages.len() / (2 * n)];
+            let at = (page * PAGE) as usize;
+            let range = page >= 0x1_0000 && page < u64::from(MEMORY_PAGES) - 1;
+            let mapped = range && self.copy_of(page).is_some();
+            let registered = range && !mapped && crate::shadow::in_buffer(page * PAGE, PAGE).is_some();
+            let mut committed = false;
+            if range && !mapped && !registered {
+                let mut info = MEMORY_BASIC_INFORMATION::default();
+                // SAFETY: this only queries the address, never reads its contents.
+                let ok = unsafe { VirtualQuery(at as *const _, &mut info, std::mem::size_of_val(&info)) };
+                committed = ok != 0 && info.State == MEM_COMMIT
+                    && (info.BaseAddress as usize).saturating_add(info.RegionSize) >= at + PAGE as usize;
+            }
+            categories[fault_bucket(page, mapped, registered, committed)] += 1;
+        }
+        let [outside, in_directory, in_buffer, committed, not_fully_committed] = categories;
+        let (started, landed) = crate::host::submissions();
+        tracing::info!(frame = self.frame, rows = pages.len(), samples = n, outside, in_directory, in_buffer,
+            committed, not_fully_committed, started, landed, previous_admissions = self.faulted,
+            "BVH fault sample before repair (CPU state; GPU may have seen an older directory)");
     }
 
     /// The structures named in a list's upload memory around `address`
@@ -862,8 +921,27 @@ impl Memory {
             s.came[3],
             self.faulted
         );
+        if budget_probe() {
+            let arena_span = self.arenas.len() as u64 * ARENA;
+            let local_arena_span = self.arenas.iter().filter(|&&(copy, _)| self.copies[copy].by_address_on_card()).count() as u64 * ARENA;
+            tracing::info!(frame = self.frame, frames, arena_span_mib = arena_span >> 20,
+                arena_gpu_local_creation_mib = local_arena_span >> 20, arena_gpu_shared_creation_mib = (arena_span - local_arena_span) >> 20,
+                cpu_source_reservation_mib = arena_span >> 20, cpu_stage_mapping_mib = arena_span >> 20,
+                directory_bytes = u64::from(MEMORY_PAGES) * 8, payload_looked_bytes = s.looked * PAGE,
+                cpu_dword_changed_bytes = s.changed, page_init_forced_bytes = s.initial_forced,
+                packed_forced_bytes = s.packed_forced, "BVH arena budget (nominal spans; decisions at creation, not residency; ranges may overlap)");
+        }
         self.stats.from = Some((now, self.frame));
     }
+}
+
+#[test]
+fn bvh_fault_sample_buckets_do_not_turn_cpu_commit_into_gpu_mapping() {
+    assert_eq!(fault_bucket(1, false, false, false), 0);
+    assert_eq!(fault_bucket(0x1_0000, true, true, true), 1);
+    assert_eq!(fault_bucket(0x1_0000, false, true, true), 2);
+    assert_eq!(fault_bucket(0x1_0000, false, false, true), 3);
+    assert_eq!(fault_bucket(0x1_0000, false, false, false), 4);
 }
 
 /// A list with this key ([`HostList::used`]) asks the builder for sizes.

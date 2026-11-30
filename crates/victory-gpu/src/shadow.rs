@@ -4335,6 +4335,11 @@ impl Shadow {
         self.card.is_some()
     }
 
+    /// Placement decision when a by-address backing was made; not its present residency.
+    pub(crate) fn by_address_on_card(&self) -> bool {
+        self.by_address_on_card
+    }
+
     /// Shaders store in it what is not declared: from here on only the dwords
     /// the title changes go up ([`by_address`]).
     pub(crate) fn keep_stores(&self) {

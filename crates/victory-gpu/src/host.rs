@@ -9603,6 +9603,24 @@ impl Meter {
         crate::descriptor::sync_line(frames);
         late_line(frames);
         send::report();
+        if crate::memory::budget_probe() {
+            let free = crate::residency::memory_status()
+                .map(|m| (m.ullAvailPhys >> 20, m.ullAvailPageFile >> 20));
+            let budgets = made_host().and_then(Host::video_memory_groups)
+                .map(|[local, shared]| [local[1] >> 20, local[0] >> 20, shared[1] >> 20, shared[0] >> 20]);
+            tracing::info!(
+                frame = crate::frame::current(), ?free, ?budgets,
+                mirror_span_mib = crate::shadow::live_span_bytes() >> 20,
+                host_texture_allocation_mib = crate::resource::HOST_TEXTURES[1].load(Ordering::Relaxed) >> 20,
+                live_texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
+                host_lists = ALIVE[0].load(Ordering::Relaxed),
+                lists_never_reset = LISTS[3].load(Ordering::Relaxed),
+                scratch_mib = ALIVE[2].load(Ordering::Relaxed) >> 20,
+                spare_scratch_mib = ALIVE[4].load(Ordering::Relaxed) >> 20,
+                lists_other_uploads_mib = ALIVE[7].load(Ordering::Relaxed) >> 20,
+                "BVH host budget (free=physical/commit; budgets=local use/budget, nonlocal use/budget; overlapping counters)"
+            );
+        }
         if packed_fetch() {
             // Reset at every meter interval, not only at the five-second log.
             let [logical, copies, requested, moved] = std::array::from_fn(|i| PACKET_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
