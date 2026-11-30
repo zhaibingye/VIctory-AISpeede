@@ -1,6 +1,6 @@
 # Series S：与最新版 victory-fork 的 `run` 对照
 
-主要性能基线改回 [`fxceless/victory-fork`](https://github.com/fxceless/victory-fork) 远端默认分支。2026-11-30 实查远端 `HEAD → refs/heads/main`，`main` 与 `raytracing` 都是 `368967f8fea2a982cea134c5a051b2afe7d9fc8f`，与早期记录的 fork 提交相同。这里重新跑当前产品，不沿用旧帧率，也不拿 fork README 所链接的 NVIDIA 二进制代替。
+历史对照：当时选 [`fxceless/victory-fork`](https://github.com/fxceless/victory-fork) 远端默认分支；当前基线已改为 [VIctory-NVIDIA 正式发布](nvidia-release-baseline.md)。2026-11-30 实查远端 `HEAD → refs/heads/main`，`main` 与 `raytracing` 都是 `368967f8fea2a982cea134c5a051b2afe7d9fc8f`，与早期记录的 fork 提交相同。这里重新跑当前产品，不沿用旧帧率，也不拿 fork README 所链接的 NVIDIA 二进制代替。
 
 ## 构建与方法
 
@@ -22,4 +22,4 @@
 
 - 这个采样场景里，B 的帧率冷两轮均高约 17%，暖单组高约 18%；私有提交少 401／404／212 MiB，DXGI Local 的采样范围也低。**回读反而多 6.25～7.70 MB/帧，上传大致不变；这是软件路径计数，未测 PCIe／DRAM 物理流量，不判带宽赢。**
 - **画面不完全等价。** 冷 fork 两轮的同窗前画面均未显示角色正常的长马尾，暖 fork 样本中可见，不仅凭此推断具体缺失 pass。两版的右墙纸张仍有紫色，床位附近、阴影也有可见差异；部分差异随轮次变化。Draw 数接近不等于相同渲染工作，以上是场景匹配的实际体验对照，**不判等画质或全流程领先**。
-- 本轮不覆盖开启 BVH、`play`、双击或 8 GB+。完整输出和截图只在本机隔离目录，未入仓、未发布新包。以后比较固定真实场景和远端默认 SHA，先复核等画质与实际工作量再验收。
+- 本轮不覆盖开启 BVH、`play`、双击或 8 GB+。完整输出和截图只在本机隔离目录，未入仓、未发布新包。后续以新发布基线复核等画质与实际工作量。

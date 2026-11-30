@@ -1,6 +1,6 @@
 # VIctory：Xbox Series S 模式
 
-本项目只做 Xbox Series S（XSS）模式。`beta.0.1.26` 在非 BVH 路线上默认按需分块上传，降低上传缓冲内存占用，并修正支持设备的各向异性点 mip 过滤。已在 Windows、16 GB RAM、RTX 3060 Laptop（6 GB 独显）上用发布包冷缓存 `play` 进入宿舍并验证转镜头和移动。**仍有过场黑屏、局部材质异常和开启 BVH 后内存不足的问题；这是预发布，不代表全流程稳定。**
+本项目是 [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) 的 Series S（XSS）下游分支。新开发线 `arch/xss-nvidia` 直接基于其正式发布；已发布的 `.26` 和原开发历史保留。`beta.0.1.26` 在非 BVH 路线上默认按需分块上传，降低上传缓冲内存占用，并修正支持设备的各向异性点 mip 过滤。已在 Windows、16 GB RAM、RTX 3060 Laptop（6 GB 独显）上用发布包冷缓存 `play` 进入宿舍并验证转镜头和移动。**仍有过场黑屏、局部材质异常和开启 BVH 后内存不足的问题；这是预发布，不代表全流程稳定。**
 
 ## 快速开始
 
@@ -17,15 +17,15 @@
 
 ## 开发目标
 
-**最低准入配置是 Windows PC、16 GB RAM + 6 GB 独立显存。目标是在同等正确画面、同一可操作场景下，相对最新版 [`fxceless/victory-fork`](https://github.com/fxceless/victory-fork) 的 Series S 路径明显提高实际渲染帧率，并降低内存、显存与带宽开销。** 每轮固定并记录上游默认分支和本分支的完整提交；分叉点不是性能基准。优化的是通用路径，不为本机单做低配版，也不能让更高配置更慢或更卡。优先消除通用的内存、显存和搬运浪费，不靠降画质、删渲染工作或给所有机器套固定资源上限达标。
+**最低准入配置是 Windows PC、16 GB RAM + 6 GB 独立显存。目标是在同等正确画面、同一可操作场景下，相对 [VIctory-NVIDIA 的最新正式发布](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/latest) 明显提高实际渲染帧率，并降低内存、显存与带宽开销。** 每轮固定发布标签、完整源码提交和官方 EXE 校验值；默认以 Series S、双方关闭 BVH 对照，不用上游分支 HEAD 代替发布包。保留 BVH 的验收另做。优化的是通用路径，不为本机单做低配版，也不能让更高配置更慢或更卡。优先消除通用的内存、显存和搬运浪费，不靠降画质、删渲染工作或给所有机器套固定资源上限达标。
 
 ## 当前优先：修复 Series S 画面
 
-从已发布的 `.25` 出发，先定位过场黑屏，再查可复现的错误材质和丢绘。每处最多三次独立修复尝试，未通过就归档并转下一处；不开关遮掩、不降低画质。保留 BVH 的高压路线单独验收。见[画面验收与止损规则](docs/xss-render-correctness.md)。
+先定位新基座在相同 Series S 条件下未显示宿舍的原因，再查可复现的错误材质和丢绘；`.25`／`.26` 的证据保留作参考。每处最多三次独立修复尝试，未通过就归档并转下一处；不开关遮掩、不降低画质。保留 BVH 的高压路线单独验收。见[画面验收与止损规则](docs/xss-render-correctness.md)。
 
 ## 长期路线：重构 CPU/GPU 缓冲同步
 
-本阶段不以调开关、改阈值或减少某个内部计数为目标。**交付物是一类高成本缓冲的完整同步路径：在保持数据正确可见的前提下，删除不必要的快照、回读或等待。** 现有架构分支 `arch/xss-buffer-sync` 从 `fxceless/victory-fork` 建立，继续在本项目上开发。性能以 [victory-fork 默认分支的最新提交](docs/victory-fork-run.md)作主要对照；[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) 保留作修复与移植参考，不用外部分支整树替换本项目。重构不设模块或规模上限；选哪条路径，由真实帧的关键等待、资源成本和可验证的正确性决定。实测和取舍记在[缓冲同步阶段记录](docs/buffer-sync.md)。
+本阶段不以调开关、改阈值或减少某个内部计数为目标。**交付物是一类高成本缓冲的完整同步路径：在保持数据正确可见的前提下，删除不必要的快照、回读或等待。** 后续在 `arch/xss-nvidia` 上开发；先让它能重复到达可操作场景，再按证据迁移原 `arch/xss-buffer-sync` 的适用改动，不默认带入整批实验。重构不设模块或规模上限；选哪条路径，由真实帧的关键等待、资源成本和可验证的正确性决定。实测和取舍记在[缓冲同步阶段记录](docs/buffer-sync.md)。
 
 先取一个真实可操作帧，追踪 GPU 写过的大缓冲：谁写了哪些字节，下一位消费者是谁，最迟何时需要看到新值？若后续只由 GPU 使用，应让数据留在 GPU；若 CPU 或别名要读，必须在读取前同步。先量出可安全省掉的成本，再决定是否替换；收益上限不足就改查 GPU 执行或提交架构。详见[架构路线与交付条件](docs/development.md#架构路线与交付条件)。
 
@@ -37,9 +37,9 @@
 
 **已验证首次可控：** 本机在 `3845c25` 的 `run --execute --console series-s` 路径进入监狱宿舍，同一场景内已独立验证左右转镜头、走动改变角色位置并推进教学。启动、菜单、过场或仅渲染出 3D 画面均不算通过。这条历史基线在宿舍约 4–5 FPS。随后 `beta.0.1.21` 的 `play` 和实际 `Play-VIctory.cmd` 在默认关闭 BVH、隔离关闭 DLSS 和帧生成时也进入同一宿舍，并验证镜头、走动和修复后的面部。首次可控不是全流程稳定或已超越上游的结论。
 
-[冷暖 `run` 宿舍对照](docs/victory-fork-run.md)中本项目更快、占用更少，但画面不完全一致，且未证明搬运净降，不能宣称等画质全面领先。新架构须通过两道实机验收：一是在宿舍同场景验证画面与操控，并实测性能和资源改善；二是保留 BVH 构建，在高压力路线验证正确性和稳定性，最终从 `play` 或双击正常启动到可操作。上游和候选均使用同等设置；不能用关闭渲染工作的 `run` 成绩替代第二道验收。自然存档用于固定对照场景，不替代正常启动。
+[与 NVIDIA 官方发布的冷启动对照](docs/nvidia-release-baseline.md)中，`.26` 显示并可操作宿舍，NVIDIA 版在同配置下未显示该场景，不能比较同场景帧率或内存。[原 victory-fork 冷暖 `run` 数据](docs/victory-fork-run.md)保留作历史参考。新架构须通过两道实机验收：一是在宿舍同场景验证画面与操控，并实测性能和资源改善；二是保留 BVH 构建，在高压力路线验证正确性和稳定性，最终从 `play` 或双击正常启动到可操作。上游和候选均使用同等设置；不能用关闭渲染工作的 `run` 成绩替代第二道验收。自然存档用于固定对照场景，不替代正常启动。
 
-源码从 [fxceless/victory-fork](https://github.com/fxceless/victory-fork) 的提交 [`6b3ce6ce54288df514585caa6880f91468c8bc54`](https://github.com/fxceless/victory-fork/commit/6b3ce6ce54288df514585caa6880f91468c8bc54) 起步，感谢 [VIctory](https://github.com/Marvisak/VIctory)、[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) 和各分支的贡献者。[Xenia](https://github.com/xenia-project/xenia) 只作思路参考，不合用就不用，也不是项目依赖。
+早期源码从 [fxceless/victory-fork](https://github.com/fxceless/victory-fork) 的提交 [`6b3ce6ce54288df514585caa6880f91468c8bc54`](https://github.com/fxceless/victory-fork/commit/6b3ce6ce54288df514585caa6880f91468c8bc54) 起步，感谢 [VIctory](https://github.com/Marvisak/VIctory)、[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) 和各分支的贡献者。[Xenia](https://github.com/xenia-project/xenia) 只作思路参考，不合用就不用，也不是项目依赖。
 
 - [运行架构：Xbox 代码怎样在 Windows 执行](docs/xss-runtime-architecture.md)
 - [开发原则](docs/development.md) · [项目记忆与接续顺序](MEMORY.md)
