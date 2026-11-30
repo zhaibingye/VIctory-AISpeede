@@ -2,10 +2,9 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::Unimplemented;
+use crate::{ConsoleModel, Unimplemented};
 
-// Keep the standalone Series X patch and its tests; only the upscaler is used at launch.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(any(test, windows)), allow(dead_code))]
 #[path = "native_1440p.rs"]
 mod native_1440p;
 
@@ -41,7 +40,7 @@ fn check_cpu_features() -> Result<()> {
 }
 
 #[cfg(windows)]
-pub fn run(exe: &Path, unimplemented: Unimplemented, strict: bool, execute: bool) -> Result<()> {
+pub fn run(exe: &Path, unimplemented: Unimplemented, strict: bool, execute: bool, console: ConsoleModel) -> Result<()> {
     use std::sync::Arc;
     use victory_hle::{HleResolver, HostPolicy};
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
@@ -49,9 +48,9 @@ pub fn run(exe: &Path, unimplemented: Unimplemented, strict: bool, execute: bool
     if execute {
         check_cpu_features()?;
     }
-    for key in ["VICTORY_NATIVE_1440P", "VICTORY_RENDER_1080P"] {
-        anyhow::ensure!(std::env::var(key).as_deref() != Ok("1"), "{key} requires the unsupported Series X profile");
-    }
+    let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
+    let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
+    anyhow::ensure!(!native_1440p || console == ConsoleModel::SeriesX, "1440p output needs the Series X profile");
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
@@ -84,7 +83,38 @@ pub fn run(exe: &Path, unimplemented: Unimplemented, strict: bool, execute: bool
         None => println!("build          unknown ({hash})"),
     }
 
-    let images = if let Some(mode) = upscaler {
+    // Only the opt-in Series X output patch changes the stock display mode.
+    let images = if native_1440p {
+        if render_1080p && upscaler.is_some() {
+            println!("display        VICTORY_RENDER_1080P is left out: VICTORY_DLSS_MODE sets the scene's size");
+        }
+        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())?;
+        let (out_w, out_h) = (native_1440p::WIDTH, native_1440p::HEIGHT);
+        // SAFETY: the display mode and draw path read these only once the title starts.
+        unsafe {
+            std::env::set_var("VICTORY_DISPLAY_MODE", format!("{out_w}x{out_h}"));
+            std::env::set_var("VICTORY_NATIVE_1440P", "1");
+        }
+        let dir = if let Some(mode) = upscaler {
+            let detail = native_1440p::prepare_upscaler(&mut prepared, mode);
+            match detail {
+                Ok(()) => {
+                    let [rw, rh] = mode.render_size([out_w, out_h]);
+                    println!("display        {out_w}x{out_h} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})", mode.name());
+                    format!("images/native-1440p-upscaler-{}-sdr", mode.name())
+                }
+                Err(e) => {
+                    println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
+                    println!("display        {out_w}x{out_h} SDR, scene {w}x{h}");
+                    "images/native-1440p-sdr".to_owned()
+                }
+            }
+        } else {
+            println!("display        {out_w}x{out_h} SDR, scene {w}x{h}");
+            if render_1080p { "images/1080p-to-1440p-sdr" } else { "images/native-1440p-sdr" }.to_owned()
+        };
+        cfg.cache_subdir(&dir)?
+    } else if let Some(mode) = upscaler {
         match native_1440p::prepare_upscaler(&mut prepared, mode) {
             Ok(()) => {
                 println!("display        the title's output, scene at {} of it through its FidelityFX path ({})", mode.scale(), mode.name());
@@ -137,7 +167,7 @@ pub fn run(exe: &Path, unimplemented: Unimplemented, strict: bool, execute: bool
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     victory_hle::modules::files::mount_at('T', &temp);
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
-    victory_hle::console::set(victory_hle::console::Console::SeriesS);
+    victory_hle::console::set(console.into());
     println!("console        {}", victory_hle::console::current().name());
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
@@ -636,6 +666,6 @@ mod cpu_check_tests {
 }
 
 #[cfg(not(windows))]
-pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool) -> Result<()> {
+pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: ConsoleModel) -> Result<()> {
     anyhow::bail!("running titles requires Windows")
 }

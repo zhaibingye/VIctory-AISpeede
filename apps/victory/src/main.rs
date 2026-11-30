@@ -24,7 +24,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[command(
     name = "victory",
     version,
-    about = "Run an Xbox Series title natively on Windows in Series S mode"
+    about = "Run an Xbox Series title natively on Windows (Series X by default)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -158,9 +158,8 @@ enum Command {
         #[cfg(windows)]
         #[command(flatten)]
         graphics: play::LaunchOptions,
-        /// Compatibility option; only the Series S profile is supported.
-        #[arg(long = "console", value_name = "MODEL", value_parser = ["series-s"])]
-        _console: Option<String>,
+        #[command(flatten)]
+        console: ConsoleChoice,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -192,6 +191,47 @@ enum Command {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum ConsoleModel {
+    #[default]
+    SeriesX,
+    SeriesS,
+}
+
+impl ConsoleModel {
+    fn arg(self) -> &'static str {
+        match self {
+            Self::SeriesX => "series-x",
+            Self::SeriesS => "series-s",
+        }
+    }
+}
+
+impl From<ConsoleModel> for victory_hle::console::Console {
+    fn from(model: ConsoleModel) -> Self {
+        match model {
+            ConsoleModel::SeriesX => Self::SeriesX,
+            ConsoleModel::SeriesS => Self::SeriesS,
+        }
+    }
+}
+
+#[derive(clap::Args, Clone, Debug)]
+struct ConsoleChoice {
+    /// Console profile (default: series-x, unless a normal launch has a saved F1 choice).
+    #[arg(long, value_enum, value_name = "MODEL")]
+    console: Option<ConsoleModel>,
+    /// Use Series S (same as --console series-s).
+    #[arg(long, conflicts_with = "console")]
+    series_s: bool,
+}
+
+impl ConsoleChoice {
+    fn selected(&self) -> Option<ConsoleModel> {
+        if self.series_s { Some(ConsoleModel::SeriesS) } else { self.console }
+    }
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum Unimplemented {
     Trap,
@@ -214,10 +254,11 @@ fn main() -> Result<()> {
     // logging starts. Bind-only and the explicit diagnostic bypass do not.
     #[cfg(windows)]
     if let Command::Play(options) = &cli.command {
-        let done = play::prepare(options.exe.as_deref(), &options.graphics, true).and_then(|exe| {
-            victory_core::logging::init("info");
-            run::run(&exe, Unimplemented::Trap, false, true)
-        });
+        let done = play::prepare(options.exe.as_deref(), &options.graphics, options.console.selected(), true)
+            .and_then(|(exe, console)| {
+                victory_core::logging::init("info");
+                run::run(&exe, Unimplemented::Trap, false, true, console)
+            });
         if let Err(e) = &done
             && bare
         {
@@ -228,10 +269,10 @@ fn main() -> Result<()> {
     }
     #[cfg(windows)]
     let prepared = match &cli.command {
-        Command::Run { exe, execute, engine_defaults, graphics, unimplemented, strict, title_args, .. } => {
+        Command::Run { exe, execute, engine_defaults, graphics, unimplemented, strict, title_args, console } => {
             if *execute && !engine_defaults {
                 let restart = !strict && matches!(unimplemented, Unimplemented::Trap) && title_args.is_empty();
-                Some(play::prepare(Some(exe), graphics, restart)?)
+                Some(play::prepare(Some(exe), graphics, console.selected(), restart)?)
             } else {
                 anyhow::ensure!(*graphics == play::LaunchOptions::default(),
                     "graphics options require run --execute without --engine-defaults");
@@ -292,12 +333,14 @@ fn main() -> Result<()> {
             strict,
             execute,
             title_args,
+            console,
             ..
         } => {
             victory_hle::runtime::set_title_args(title_args);
+            let requested = console.selected().unwrap_or_default();
             #[cfg(windows)]
-            let exe = prepared.unwrap_or(exe);
-            run::run(&exe, unimplemented, strict, execute)
+            let (exe, requested) = prepared.unwrap_or((exe, requested));
+            run::run(&exe, unimplemented, strict, execute, requested)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
