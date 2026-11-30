@@ -5257,7 +5257,17 @@ fn make_twinned(
             Some(None)
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words);
+            static POINT_MIP_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let point = *POINT_MIP_ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_POINT_MIP").is_none_or(|v| v != "0"))
+                && crate::sampler::supports_point_mip(device);
+            let desc = crate::sampler::console_with_mips(words, point);
+            #[cfg(feature = "diagnostics")]
+            if desc.Filter.0 & 0x7f == 0x54 && words[3] == 1 {
+                static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !NOTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::info!("heap sampler preserved an anisotropic point mip");
+                }
+            }
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)
