@@ -5580,6 +5580,16 @@ fn by_address_card_reserves_only_with_room_and_rolls_back_failed_allocations() {
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<ByAddressBacking> {
+    by_address_with_source(Some(start), len)
+}
+
+/// The only CPU image is the mapping of `Card::staging`. The by-address
+/// owner writes it under its own guard and never refreshes it as guest memory.
+pub(crate) fn by_address_joined(len: u64) -> Option<ByAddressBacking> {
+    by_address_with_source(None, len)
+}
+
+fn by_address_with_source(source: Option<u64>, len: u64) -> Option<ByAddressBacking> {
     let host = host()?;
     if !cards() || !host.card_ready() {
         return None;
@@ -5594,6 +5604,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<ByAddressBacking> {
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(len)?;
+    let start = source.unwrap_or(data as u64);
     let on_card = if room {
         try_by_address_card(&BY_ADDRESS_CARD_BYTES, len, most, || host.uav_buffer(len))
     } else {

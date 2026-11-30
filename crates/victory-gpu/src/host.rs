@@ -835,6 +835,10 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
+pub(crate) fn can_join_bvh_arena() -> bool {
+    send::own() && !upcheck::on()
+}
+
 /// The host GPU if it is made already.
 pub(crate) fn made_host() -> Option<&'static Host> {
     HOST.get()?.as_ref()
@@ -2413,6 +2417,8 @@ struct CardPlan {
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
+    /// The packet contains the joined BVH source/directory cut, even if contiguous.
+    joined_arena: bool,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -2463,6 +2469,7 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    memory_slots: Vec<std::sync::Arc<crate::descriptor::host::MemorySlots>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -4613,13 +4620,20 @@ impl Host {
             None => 0,
         };
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
+        let mut cut = crate::memory::send_cut();
+        let joined_arena = cut.as_mut().is_some_and(|cut| cut.stage());
         let mut dirty = crate::shadow::card_dirty(sent_as);
         gathering.end();
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
+            assert!(!joined_arena, "a dirty BVH cut was not collected by the uploader");
+            if let Some(cut) = cut { cut.acknowledge(); }
             return None;
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-        let work = work.as_mut()?;
+        let Some(work) = work.as_mut() else {
+            if joined_arena { fail(format_args!("no uploader for a joined BVH cut")); }
+            return None;
+        };
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
@@ -4640,6 +4654,12 @@ impl Host {
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty, flown && relay()) } else { None };
+        if joined_arena && own.is_none() {
+            fail(format_args!("cannot freeze joined BVH arena/directory; mutable upload is not safe"));
+        }
+        if let Some(cut) = cut {
+            cut.acknowledge();
+        }
         taking.end();
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
@@ -4762,6 +4782,7 @@ impl Host {
             sent_as,
             looks,
             sends: own.map(send::Own::memory),
+            joined_arena,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -4888,13 +4909,12 @@ impl Host {
     /// when nothing of ours is on the card, so the compare's results start
     /// from the beginning again.
     fn card_done(&self, plan: CardPlan, flight_fence: Option<u64>) {
-        if plan.sends.as_ref().is_some_and(send::Memory::segmented) {
-            // The prelude reads all its packet blocks on this same Direct queue.
-            // Do not recycle any block on a missing fence, an error sentinel,
-            // or progress on a different queue (including the relay fetch fence).
+        if plan.joined_arena || plan.sends.as_ref().is_some_and(send::Memory::segmented) {
+            // The prelude reads the packet on this same Direct queue. No
+            // missing fence, removal sentinel, or relay fetch fence suffices.
             let completed = unsafe { self.fence.GetCompletedValue() };
             if !flight_fence.is_some_and(|sent| sent != 0 && sent <= completed && completed != u64::MAX) {
-                fail(format_args!("Direct Queue did not confirm segmented immutable upload retirement"));
+                fail(format_args!("Direct Queue did not confirm immutable upload retirement"));
             }
         }
         if let Some(looks) = plan.looks {
@@ -6295,6 +6315,7 @@ impl Host {
         // submission, however many dispatches declared it (the world's
         // passes declare the same big ranges dozens of times).
         let copying = std::time::Instant::now();
+        let direct_value = *submitted;
         // For copies in the card's memory the compare has run there: the
         // pieces that differ are fetched and merged.
         if let Some(card) = &card {
@@ -6303,7 +6324,7 @@ impl Host {
         let back = crate::picked::with(declared, &picked.written);
         hand_back(&back);
         if let Some(card) = card {
-            self.card_done(card, None);
+            self.card_done(card, Some(direct_value));
         }
         #[cfg(feature = "diagnostics")]
         if !back.is_empty() {
@@ -7838,6 +7859,10 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    pub(crate) fn hold_memory_slots(&self, slots: std::sync::Arc<crate::descriptor::host::MemorySlots>) {
+        self.deferred().memory_slots.push(slots);
     }
 
     /// Whether this is the first time since the reset that the list asks

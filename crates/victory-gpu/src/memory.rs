@@ -68,14 +68,18 @@
 //! shortcut: pages a list does not name are looked at again in turn, over
 //! [`SWEEP`] frames.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+
+mod arena_source;
+use arena_source::PageJournal;
 
 use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
 use windows::Win32::Graphics::Direct3D12::*;
 
-use crate::descriptor::host::HostHeap;
+use crate::descriptor::host::{HostHeap, MemorySlots};
 use crate::host::{HostList, host};
 use crate::shadow::Shadow;
 use crate::upload::Reservation;
@@ -149,6 +153,7 @@ struct Held {
     /// Where in the arena's memory, and the arena's place in `copies`.
     at: usize,
     copy: usize,
+    generation: u64,
     /// The write-watch asking after which it was last taken (0: never).
     taken: u64,
     /// The frame it was last looked at in, and the one it came in.
@@ -199,6 +204,7 @@ struct Memory {
     replaced: VecDeque<(u64, Vec<u64>)>,
     /// Places of pages that are free: the copy, the address in the arena.
     free: Vec<(usize, usize)>,
+    joined: Option<Joined>,
     /// Copies of title buffers the builder may store in.
     open: std::collections::HashSet<usize>,
     /// Pages taken from faults.
@@ -245,6 +251,96 @@ unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
+/// Transient changes to the sole CPU copies, under MEMORY. The journal holds
+/// pre-cut CPU values only where needed. It never stores GPU-authored values.
+#[derive(Default)]
+struct Joined {
+    next_generation: u64,
+    pages: BTreeMap<(usize, usize), (u64, PageJournal)>,
+    directory: BTreeSet<u64>,
+    new_directory: bool,
+    heaps: HashMap<usize, Weak<MemorySlots>>,
+}
+
+impl Joined {
+    fn observe(&mut self, held: &Held, from: usize, title: &[u32], force: bool) -> usize {
+        let (_, journal) = self.pages.entry((held.copy, held.at)).or_insert_with(|| {
+            (held.generation, PageJournal::clean(held.generation, PAGE as usize / 4))
+        });
+        // SAFETY: the live arena slot is mapped and aligned. Only MEMORY's
+        // owner writes it. The GPU sees only the other buffer and owned sends.
+        let image = unsafe { std::slice::from_raw_parts_mut(held.at as *mut u32, PAGE as usize / 4) };
+        let from = from / 4;
+        let changed = image[from..from + title.len()].iter().zip(title).filter(|(a, b)| a != b).count();
+        assert!(journal.observe(held.generation, image, from, title, force));
+        changed
+    }
+}
+
+fn join_backing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_JOINED_ARENA").is_some_and(|v| v == "1")
+        && crate::host::can_join_bvh_arena())
+}
+
+/// Locked only while forming one immutable copy packet. This also covers the
+/// exact CPU directory values and the descriptor runs that will see them.
+pub(super) struct SendCut<'a>(MutexGuard<'a, Option<Memory>>);
+
+pub(super) fn send_cut() -> Option<SendCut<'static>> {
+    if !join_backing() {
+        return None;
+    }
+    let memory = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    memory.as_ref()?.joined.as_ref()?;
+    Some(SendCut(memory))
+}
+
+impl SendCut<'_> {
+    /// Advertise ranges for the normal uploader while all images stay still.
+    pub(super) fn stage(&mut self) -> bool {
+        let m = self.0.as_mut().expect("live joined memory");
+        let j = m.joined.as_mut().expect("joined memory");
+        j.heaps.retain(|_, weak| {
+            let Some(run) = weak.upgrade() else { return false };
+            let start = run.installed.load(Ordering::Relaxed);
+            for (i, shadow) in m.copies.iter().enumerate().skip(start) {
+                run.install(i, &shadow.buffer, shadow.span().1);
+            }
+            run.installed.store(m.copies.len(), Ordering::Relaxed);
+            true
+        });
+        let mut dirty = j.new_directory || !j.directory.is_empty();
+        if j.new_directory {
+            m.directory.1.resend(0, u64::from(MEMORY_PAGES) as usize * 8);
+        } else {
+            for &page in &j.directory {
+                m.directory.1.resend(page as usize * 8, page as usize * 8 + 8);
+            }
+        }
+        for (&(copy, at), (generation, journal)) in &j.pages {
+            let shadow = &m.copies[copy];
+            let base = at - shadow.span().0 as usize;
+            // SAFETY: a live slot held immutable by the cut guard until the
+            // packet has copied its ranges (including worker joins).
+            let image = unsafe { std::slice::from_raw_parts(at as *const u32, PAGE as usize / 4) };
+            for range in journal.ranges(*generation, image).expect("live slot journal") {
+                shadow.resend(base + range.start * 4, base + range.end * 4);
+                dirty = true;
+            }
+        }
+        dirty
+    }
+
+    /// After the complete immutable packet has been copied, or if it was empty.
+    pub(super) fn acknowledge(mut self) {
+        let j = self.0.as_mut().unwrap().joined.as_mut().unwrap();
+        j.pages.clear();
+        j.directory.clear();
+        j.new_directory = false;
+    }
+}
+
 /// What a draw binds.
 pub(crate) struct Ready {
     pub(crate) directory: u64,
@@ -269,11 +365,24 @@ fn numbered_arena<B>(
 
 impl Memory {
     fn new() -> Option<Memory> {
+        Self::new_backing(join_backing())
+    }
+
+    fn new_backing(joined: bool) -> Option<Memory> {
         let host = host()?;
         let bytes = u64::from(MEMORY_PAGES) * 8;
-        // Zeroed, and watched for writes as the title's memory is.
-        let entries = Reservation::new(bytes as usize)?;
-        let directory = crate::shadow::by_address(entries.address() as u64, bytes)?;
+        let joined = joined.then(|| Joined { new_directory: true, ..Default::default() });
+        let entries = if joined.is_some() { None } else { Some(Reservation::new(bytes as usize)?) };
+        let directory = match &entries {
+            Some(entries) => crate::shadow::by_address(entries.address() as u64, bytes)?,
+            None => crate::shadow::by_address_joined(bytes)?,
+        };
+        let cpu_dir = directory.shadow().span().0 as usize;
+        if joined.is_some() {
+            // SAFETY: fresh staging for the directory, all entries initially empty.
+            unsafe { std::ptr::write_bytes(cpu_dir as *mut u8, 0, bytes as usize) };
+            tracing::info!("BVH joined arena: only upload staging holds the CPU directory and arena images");
+        }
         crate::host::name(&directory.shadow().buffer, || "title memory by address: directory".into());
         let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
@@ -282,8 +391,12 @@ impl Memory {
         // SAFETY: a live buffer.
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
         tracing::info!("title memory by address: a shader reads or writes through raw addresses");
+        if let Some(entries) = entries {
+            entries.keep();
+        }
         Some(Memory {
-            directory: (entries.keep() as *mut u32, directory.publish()),
+            directory: (cpu_dir as *mut u32, directory.publish()),
+            joined,
             faults: (faults, data.cast::<u32>(), gpu),
             copies: Vec::new(),
             numbers: HashMap::new(),
@@ -315,6 +428,22 @@ impl Memory {
         debug_assert!(page < u64::from(MEMORY_PAGES));
         // SAFETY: inside the directory.
         unsafe { self.directory.0.add(page as usize * 2) }
+    }
+
+    fn set_entry(&mut self, page: u64, entry: Option<(usize, u64)>) {
+        let ptr = self.entry(page);
+        // SAFETY: two dwords in the live CPU directory, serialized by MEMORY.
+        unsafe {
+            let before = (ptr.read(), ptr.add(1).read());
+            let after = entry.map_or((0, before.1), |(n, off)| (n as u32 + 1, off as u32));
+            if before != after {
+                ptr.add(1).write_volatile(after.1);
+                ptr.write_volatile(after.0);
+                if let Some(j) = &mut self.joined {
+                    j.directory.insert(page);
+                }
+            }
+        }
     }
 
     /// The place in `copies` of the copy that holds `page`, if one does.
@@ -395,14 +524,14 @@ impl Memory {
                     let entry = self.entry(at / PAGE);
                     // SAFETY: an entry of the directory.
                     if unsafe { entry.read() } == 0 {
-                        close(entry, n, at - first);
+                        self.set_entry(at / PAGE, Some((n | MEMORY_READ_ONLY as usize, at - first)));
                     }
                     at += PAGE;
                 }
             }
             // SAFETY: as above.
             if unsafe { self.entry(page).read() } == 0 {
-                close(self.entry(page), n, start - shadow.span().0);
+                self.set_entry(page, Some((n | MEMORY_READ_ONLY as usize, start - shadow.span().0)));
             }
             return true;
         }
@@ -414,7 +543,7 @@ impl Memory {
             {
                 drop(backing.publish());
                 self.windows += 1;
-                fill(self.entry(page), n, 0);
+                self.set_entry(page, Some((n, 0)));
                 return true;
             }
             return false;
@@ -440,15 +569,18 @@ impl Memory {
 
     /// Another arena's pages.
     fn another(&mut self) -> bool {
-        let Some(pages) = Reservation::new(ARENA as usize) else {
-            return false;
-        };
-        let Some(backing) = crate::shadow::by_address(pages.address() as u64, ARENA) else {
-            return false;
-        };
-        let arena = numbered_arena(pages, backing, |b| self.number(b.shadow().clone()), |b| drop(b.publish()));
-        let Some((n, at)) = arena else {
-            return false;
+        let (n, at) = if self.joined.is_some() {
+            let Some(backing) = crate::shadow::by_address_joined(ARENA) else { return false };
+            let Some(n) = self.number(backing.shadow().clone()) else { return false };
+            let at = backing.shadow().span().0 as usize;
+            drop(backing.publish());
+            (n, at)
+        } else {
+            let Some(pages) = Reservation::new(ARENA as usize) else { return false };
+            let Some(backing) = crate::shadow::by_address(pages.address() as u64, ARENA) else { return false };
+            let Some(arena) = numbered_arena(pages, backing, |b| self.number(b.shadow().clone()), |b| drop(b.publish()))
+            else { return false };
+            arena
         };
         self.arenas.push((n, at));
         // The lowest first.
@@ -458,9 +590,17 @@ impl Memory {
 
     /// `page` is held at `at` in the arena that is `copy`.
     fn hold(&mut self, page: u64, at: usize, copy: usize) {
-        self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
+        let generation = self.joined.as_mut().map_or(0, |j| {
+            j.next_generation += 1;
+            let generation = j.next_generation;
+            // A new owner initializes its whole slot, before the directory can see it.
+            crate::host::copy_mapped(at as *mut u8, (page * PAGE) as *const u8, PAGE as usize, false);
+            j.pages.insert((copy, at), (generation, PageJournal::whole(generation, PAGE as usize / 4)));
+            generation
+        });
+        self.pages.insert(page, Held { at, copy, generation, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
         self.order.push(page);
-        fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+        self.set_entry(page, Some((copy, at as u64 - self.copies[copy].span().0)));
     }
 
     /// Drops one packed claim. The last claim on a packed-only page gives
@@ -470,9 +610,11 @@ impl Memory {
         held.owners -= 1;
         if held.owners == 0 && held.theirs {
             self.free.push((held.copy, held.at));
+            if let Some(j) = &mut self.joined {
+                j.pages.remove(&(held.copy, held.at));
+            }
             self.pages.remove(&page);
-            // SAFETY: an entry of the directory, under the mutex.
-            unsafe { self.entry(page).write_volatile(0) };
+            self.set_entry(page, None);
         }
     }
 
@@ -555,7 +697,7 @@ impl Memory {
         );
         for page in first.div_ceil(PAGE)..(first + len) / PAGE {
             if self.copy_of(page) == Some(n) {
-                fill(self.entry(page), n, page * PAGE - first);
+                self.set_entry(page, Some((n, page * PAGE - first)));
             }
         }
     }
@@ -600,6 +742,18 @@ impl Memory {
                 continue;
             }
             let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
+            if let Some(j) = &mut self.joined {
+                let mut title = [0u32; PIECE / 4];
+                for piece in (0..PAGE as usize).step_by(PIECE) {
+                    crate::host::copy_mapped(title.as_mut_ptr().cast(), ((page * PAGE) as usize + piece) as *const u8, PIECE, false);
+                    let changed = j.observe(held, piece, &title, never);
+                    self.stats.changed += if never { PIECE as u64 } else { changed as u64 * 4 };
+                }
+                if never {
+                    self.stats.initial_forced += PAGE;
+                }
+                continue;
+            }
             let shadow = &self.copies[held.copy];
             let base = held.at - shadow.span().0 as usize;
             let mut title = [0u8; PIECE];
@@ -726,7 +880,9 @@ impl Memory {
             return false;
         };
         self.hold(page, at, copy);
-        crate::watch::wrote(self.entry(page) as usize, 8);
+        if self.joined.is_none() {
+            crate::watch::wrote(self.entry(page) as usize, 8);
+        }
         self.stats.initial_forced += PAGE;
         self.take(page, 0, PAGE as usize, true);
         true
@@ -737,6 +893,18 @@ impl Memory {
     /// or not.
     fn take(&mut self, page: u64, from: usize, to: usize, whole: bool) {
         let Some(held) = self.pages.get(&page) else { return };
+        if let Some(j) = &mut self.joined {
+            assert!(from.is_multiple_of(4) && to.is_multiple_of(4), "unaligned arena input");
+            let mut title = [0u32; PIECE / 4];
+            let mut at = from;
+            while at < to {
+                let n = (PIECE - at % PIECE).min(to - at);
+                crate::host::copy_mapped(title.as_mut_ptr().cast(), ((page * PAGE) as usize + at) as *const u8, n, false);
+                j.observe(held, at, &title[..n / 4], whole);
+                at += n;
+            }
+            return;
+        }
         let shadow = &self.copies[held.copy];
         let base = held.at - shadow.span().0 as usize;
         let mut title = [0u8; PIECE];
@@ -876,9 +1044,14 @@ impl Memory {
     /// Every copy is brought up to date when `list` is submitted, after what
     /// it deferred so far (once until a copy of the title's intervenes).
     fn bring_up(&self, list: &HostList) {
-        let (start, len) = self.directory.1.span();
-        self.directory.1.refresh(list, start, len);
-        for shadow in &self.copies {
+        if self.joined.is_none() {
+            let (start, len) = self.directory.1.span();
+            self.directory.1.refresh(list, start, len);
+        }
+        for (i, shadow) in self.copies.iter().enumerate() {
+            if self.joined.is_some() && self.arenas.iter().any(|&(arena, _)| arena == i) {
+                continue; // CPU image belongs to the by-address owner, not the guest refresh code.
+            }
             let (start, len) = shadow.span();
             shadow.refresh(list, start, len);
         }
@@ -926,13 +1099,69 @@ impl Memory {
             let local_arena_span = self.arenas.iter().filter(|&&(copy, _)| self.copies[copy].by_address_on_card()).count() as u64 * ARENA;
             tracing::info!(frame = self.frame, frames, arena_span_mib = arena_span >> 20,
                 arena_gpu_local_creation_mib = local_arena_span >> 20, arena_gpu_shared_creation_mib = (arena_span - local_arena_span) >> 20,
-                cpu_source_reservation_mib = arena_span >> 20, cpu_stage_mapping_mib = arena_span >> 20,
+                cpu_source_reservation_mib = if self.joined.is_some() { 0 } else { arena_span >> 20 },
+                cpu_stage_mapping_mib = arena_span >> 20, joined = self.joined.is_some(),
                 directory_bytes = u64::from(MEMORY_PAGES) * 8, payload_looked_bytes = s.looked * PAGE,
                 cpu_dword_changed_bytes = s.changed, page_init_forced_bytes = s.initial_forced,
                 packed_forced_bytes = s.packed_forced, "BVH arena budget (nominal spans; decisions at creation, not residency; ranges may overlap)");
         }
         self.stats.from = Some((now, self.frame));
     }
+}
+
+#[test]
+fn joined_arena_cut_stages_a_new_generation_and_omits_reverted_dwords() {
+    let mut m = Memory::new_backing(true).expect("joined D3D12 memory");
+    assert!(m.another());
+    let title = Reservation::new(2 * PAGE as usize).expect("two synthetic guest pages");
+    let guest = title.address() as u64 / PAGE;
+    let (copy, at) = m.free.pop().unwrap();
+    let shadow = m.copies[copy].clone();
+    let base = at - shadow.span().0 as usize;
+    let directory = m.directory.1.clone();
+    m.hold(guest, at, copy);
+    let local = Mutex::new(Some(m));
+
+    let mut cut = SendCut(local.lock().unwrap());
+    assert!(cut.stage());
+    assert_eq!(shadow.card_dirty_now(), [(base, base + PAGE as usize)]);
+    assert_eq!(directory.card_dirty_now(), [(0, u64::from(MEMORY_PAGES) as usize * 8)]);
+    let packet = crate::shadow::card_dirty(0);
+    assert!(packet.iter().any(|(s, _)| Arc::ptr_eq(s, &shadow)));
+    cut.acknowledge();
+
+    let mut state = local.lock().unwrap();
+    let m = state.as_mut().unwrap();
+    let held = m.pages.get_mut(&guest).unwrap();
+    let old_generation = held.generation;
+    let joined = m.joined.as_mut().unwrap();
+    joined.observe(held, 4, &[7, 9], false);
+    joined.observe(held, 4, &[0], false);
+    drop(state);
+    let mut cut = SendCut(local.lock().unwrap());
+    assert!(cut.stage());
+    assert_eq!(shadow.card_dirty_now(), [(base + 8, base + 12)]);
+    assert!(directory.card_dirty_now().is_empty());
+    drop(crate::shadow::card_dirty(0));
+    cut.acknowledge();
+
+    let mut state = local.lock().unwrap();
+    let m = state.as_mut().unwrap();
+    let held = m.pages.get_mut(&guest).unwrap();
+    held.owners = 1;
+    held.theirs = true;
+    m.release_packed(guest);
+    assert_eq!(m.free.pop(), Some((copy, at)));
+    m.hold(guest + 1, at, copy);
+    assert!(m.pages[&(guest + 1)].generation > old_generation);
+    assert!(m.copy_of(guest).is_none());
+    drop(state);
+    let mut cut = SendCut(local.lock().unwrap());
+    assert!(cut.stage());
+    assert_eq!(shadow.card_dirty_now(), [(base, base + PAGE as usize)]);
+    assert_eq!(directory.card_dirty_now(), [(guest as usize * 8, (guest as usize + 2) * 8)]);
+    drop(crate::shadow::card_dirty(0));
+    cut.acknowledge();
 }
 
 #[test]
@@ -991,20 +1220,6 @@ pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool
         }
     }
     asked
-}
-
-/// [`fill`] of a page stores by address do not reach.
-fn close(entry: *mut u32, n: usize, offset: u64) {
-    fill(entry, n | MEMORY_READ_ONLY as usize, offset);
-}
-
-/// The offset first: a shader that sees the number sees it too.
-fn fill(entry: *mut u32, n: usize, offset: u64) {
-    // SAFETY: an entry of the directory, under the mutex.
-    unsafe {
-        entry.add(1).write_volatile(offset as u32);
-        entry.write_volatile(n as u32 + 1);
-    }
 }
 
 /// The directory pages intersecting a nonempty packed range.
@@ -1182,24 +1397,35 @@ pub(crate) fn ready(
     for (sum, n) in m.stats.came.iter_mut().zip(came) {
         *sum += n;
     }
-    let key = std::ptr::from_ref(heap) as usize;
-    let (base, made) = match m.heaps.get(&key) {
-        Some(&run) => run,
-        None => {
-            // Held for the heap's life: not given back with a list's slots.
-            let base = heap.dynamic(COPIES + 1)?;
-            // Every slot of the run: a number shows no view of another kind.
-            for n in 0..=COPIES {
-                heap.null_raw_uav_at(base + n);
-            }
-            (base, 0)
+    let base = if let Some(joined) = &mut m.joined {
+        let run = heap.memory_slots(COPIES)?;
+        let key = Arc::as_ptr(run) as usize;
+        if list.first_use(key) {
+            joined.heaps.insert(key, Arc::downgrade(run));
+            list.hold_memory_slots(run.clone());
         }
+        run.base
+    } else {
+        let key = std::ptr::from_ref(heap) as usize;
+        let (base, made) = match m.heaps.get(&key) {
+            Some(&run) => run,
+            None => {
+                // Held for the heap's life: not given back with a list's slots.
+                let base = heap.dynamic(COPIES + 1)?;
+                // Every slot of the run: a number shows no view of another kind.
+                for n in 0..=COPIES {
+                    heap.null_raw_uav_at(base + n);
+                }
+                (base, 0)
+            }
+        };
+        for (n, shadow) in m.copies.iter().enumerate().skip(made as usize) {
+            let (_, len) = shadow.span();
+            heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
+        }
+        m.heaps.insert(key, (base, m.copies.len() as u32));
+        base
     };
-    for (n, shadow) in m.copies.iter().enumerate().skip(made as usize) {
-        let (_, len) = shadow.span();
-        heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
-    }
-    m.heaps.insert(key, (base, m.copies.len() as u32));
     // Every copy by every list that has come to by-address memory, whoever
     // numbered it: an arena another list made while this one was being
     // recorded was brought up to date by that list's submission alone, which
