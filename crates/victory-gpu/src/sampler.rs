@@ -27,7 +27,7 @@ struct Fields {
 }
 
 impl Fields {
-    fn host(&self) -> D3D12_SAMPLER_DESC {
+    fn host(&self, point_mip_supported: bool) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
         let aniso = self.mag >= 2 || self.min >= 2;
         // The console compares when the instruction says so, with the
@@ -43,7 +43,9 @@ impl Fields {
             _ => u32::from(compares),
         };
         let filter = if aniso {
-            0x55
+            // Do not turn the title's point mip into a blend of adjacent
+            // levels on adapters that support the requested filter.
+            0x54 | u32::from(self.mip == 2 || !point_mip_supported)
         } else {
             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
         };
@@ -99,11 +101,23 @@ fn finite_lod(value: f32, fallback: f32) -> f32 {
     }
 }
 
+/// The feature belongs to the program's one global host Direct3D device.
+/// On older runtimes a failed query must preserve the supported fallback.
+pub(crate) fn supports_point_mip(device: &ID3D12Device) -> bool {
+    static POINT_MIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *POINT_MIP.get_or_init(|| {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+        // SAFETY: the feature query only writes the given structure.
+        (unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, (&raw mut options).cast(), size_of_val(&options) as u32) }).is_ok()
+            && options.AnisoFilterWithPointMipSupported.as_bool()
+    })
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
 /// and threshold, comparison, border color, then tuning words.
-pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+pub(crate) fn console_with_mips(words: &[u32; 27], point_mip_supported: bool) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
     Fields {
         mag: words[1],
@@ -118,12 +132,57 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
-    .host()
+    .host(point_mip_supported)
 }
+
+#[cfg(all(test, feature = "diagnostics"))]
+#[path = "sampler_native.rs"]
+mod native;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC { console_with_mips(words, false) }
+
+    #[test]
+    fn anisotropy_keeps_the_requested_mip_on_capable_devices() {
+        let mut w = [0u32; 27];
+        (w[1], w[2], w[13]) = (3, 3, 8);
+        w[10] = 8.0f32.to_bits();
+        for (mip, support, expected) in [(1, true, 0x54), (1, false, 0x55), (2, true, 0x55), (0, true, 0x54)] {
+            w[3] = mip;
+            assert_eq!(console_with_mips(&w, support).Filter.0, expected);
+        }
+        w[3] = 1;
+        w[16] = 4; // comparison keeps the reduction bits.
+        assert_eq!(console_with_mips(&w, true).Filter.0, 0xd4);
+        w[5] = 2; // maximum reduction remains maximum.
+        assert_eq!(console_with_mips(&w, true).Filter.0, 0x1d4);
+    }
+
+    #[test]
+    fn native_heap_sampler_uses_the_filter_its_device_supports() -> windows::core::Result<()> {
+        let host = crate::host::host().expect("D3D12 test device");
+        let device = &host.device;
+        let supported = supports_point_mip(device);
+        let mut w = [0u32; 27];
+        (w[1], w[2], w[3], w[13]) = (3, 3, 1, 8);
+        w[10] = 8.0f32.to_bits();
+        let desc = console_with_mips(&w, supported);
+        assert_eq!(desc.Filter.0, if supported { 0x54 } else { 0x55 });
+        // SAFETY: plain creation; our own sampler slot.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, NumDescriptors: 1, ..Default::default()
+            })?;
+            device.CreateSampler(&desc, heap.GetCPUDescriptorHandleForHeapStart());
+            device.GetDeviceRemovedReason()?;
+        }
+        if let Some(text) = host.log_messages() { panic!("native sampler validation: {text}"); }
+        println!("Options19 supports anisotropic point mip: {supported}");
+        Ok(())
+    }
 
     #[test]
     fn console_descriptions_decode() {
