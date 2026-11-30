@@ -1,6 +1,6 @@
 # Series S 新基线：VIctory-NVIDIA 正式发布
 
-本项目以后从 [`trustno1-coder/VIctory-NVIDIA`](https://github.com/trustno1-coder/VIctory-NVIDIA) 的正式发布取开发基座和性能对照。首次测试锁定期间上游由 `.02` 更新到 `.03`，随后用 `.03` 官方 EXE 重测。2026-11-30 UTC 公布的 [`v2026.11.30.03`](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/tag/v2026.11.30.03) 是本轮复核锁定的最新正式发布。今后每轮重新核对正式发布，不用当时的 `main` 代替发布包。
+[`trustno1-coder/VIctory-NVIDIA`](https://github.com/trustno1-coder/VIctory-NVIDIA) 是主要源码参考，其正式发布是性能对照，不是新的开发基座。继续在现有项目上择优吸收上游改动。首次测试锁定期间上游由 `.02` 更新到 `.03`，随后用 `.03` 官方 EXE 重测。2026-11-30 UTC 公布的 [`v2026.11.30.03`](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/tag/v2026.11.30.03) 是本轮复核锁定的最新正式发布。今后每轮重新核对正式发布，不用当时的 `main` 代替发布包。
 
 | 对象 | 源码 SHA | 官方 EXE SHA-256 |
 |---|---|---|
@@ -18,9 +18,8 @@ Windows、16 GB RAM、RTX 3060 Laptop 6 GB。两边均为 Series S、`VICTORY_BV
 
 A 的两条路线分别自约 +66.9／+53.8 s 起有宿主 PSO 因 **memory guard** 推迟并丢绘；未观察到 `E_OUTOFMEMORY` 或设备移除。它是已见到的阻塞信号，不是黑屏的已证实根因，也不等于进程不再推进。**上游未进入同一场景，不能报同场景 FPS 倍数、内存差或带宽收益。** `.02` 的先行 `run`／`play` 也未确认宿舍，保留作历史，不与 `.03` 合并计算。原日志、截图和存档只留本机。
 
-## 新开发分支和保留项
+## 本项目如何吸收上游改动
 
-- `upstream-nvidia` 指向上游仓库，锁定引用 `refs/remotes/upstream-nvidia/releases/v2026.11.30.03`。新树 `依赖/xss-nvidia-series-s` 的 `arch/xss-nvidia` 直接基于该 Release 源码，分支改动 `7e9a7749`。本项目原 `main`、`arch/xss-buffer-sync`、旧版标签和发布包不替换，未推送或改动 GitHub 的 fork 关系。
-- `play`、源启动脚本和兼容 CMD 明写 `VICTORY_BVH_BUILDER=0` 为默认；`run` 保留上游仅在显式值为 `1` 时启动 builder 的语义。F1 或显式设置仍可开启，用于独立的高压验收；平常对照显式设 `0`，不受保存偏好影响。新分支的入口设置 33 项通过。
-- 上游此提交继承了一个游戏实际交付的测试样本；分支工作树已换成纯合成的同格式用例，两项定向测试和工作树资产检查通过。不发布含该样本的上游祖先历史；发布前还须检查传播方式。这个清理只影响测试，官方 A 不作任何修改。
-- 下一步先在新基座区分资源压力导致的管线推迟与真正的错误送显，跑通隔离的可操作宿舍；再重新验证有价值的旧改动。暖缓存、完全等画质、开启 BVH 与 8 GB+ 都是独立验收，不以关闭 BVH 宣称修好光追。
+- `upstream-nvidia` 用于查阅源码；锁定引用为 `refs/remotes/upstream-nvidia/releases/v2026.11.30.03`。产品开发继续用现有 `main` 和 `arch/xss-buffer-sync`，`.26` 的改动、旧版标签和包保留。对照显式设 `VICTORY_BVH_BUILDER=0`，避免旧 F1 覆盖；保留显式开启的高压验收。
+- 先定位本项目的具体症状或开销，再选 NVIDIA 对应的最小改动。记录上游提交，检查依赖和副作用，在现有代码上验证正确性及改前／改后实测。不整树合并、不照搬默认预设；NVIDIA 未到宿舍并不妨碍对单项改动的验证，也不构成等画质的性能结论。
+- 曾直接基于 NVIDIA 构建的 `依赖/xss-nvidia-series-s`（`archive/nvidia-release-v2026.11.30.03@7e9a7749`）仅为本机归档，不用于产品或发布。该树默认关 BVH 的入口测试 33 项通过，并以合成用例替换了上游测试中的游戏样本；未推送或改变 GitHub 仓库关系。这些验证不计作产品分支合入或实测。
