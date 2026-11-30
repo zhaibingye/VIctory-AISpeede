@@ -4,6 +4,7 @@
 
 ## 当前状态与接续顺序
 
+- **先读清发布运行链。** [`.26` 运行架构](docs/xss-runtime-architecture.md)按实际源码串联原生 x86-64 PE 加载、HLE 接口、D3D12.X 命令重建、GFX10→DXIL、GPU 内存同步与 DXGI 送显。下一步先追真实帧的一份缓冲和一处材质，不根据旧 VNME 或夹具假定生产路径。
 - **下载与工作树要分清。** 当前公开版是 [`v0.1.26-beta`](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.26-beta)，源码 `arch/xss-buffer-sync@021f32b3`，已核对公开 ZIP 和同一测试 EXE；`.25`、`.24` 保留。`.21` 的 Release/下载已应用户要求下架，源码标签和本地包保留；`.23` 未发布，历史 `43321ee` 预览未动。公开 `main` 的中文教程不等于构建源码，本地开发 `main` 也不含完整架构线。实作树在 `依赖/xss-buffer-sync`；最新版 fork 的未改对照在 `依赖/xss-victory-fork-368967f`。NVIDIA `829188e` 的旧对照和 `refactor/unified-memory-engine` 仍保留，不是当前基准或前置条件。
 - **正常入口已对齐，不默认跑开发测试。** `.24` 的 `play`、双击、普通 `run --execute` 共用旧 `run` 的引擎渲染默认及 F1，不再强加 `.23` 的快速预设。`run --execute --engine-defaults` 才绕开 F1、继承环境；`run` 不带 `--execute` 仅检查加载。空 F1 的 BVH、DLSS、帧生成默认关闭，水面走引擎默认。旧 F1 仍可能改变设置；不要为升级删除缓存、偏好或存档。覆盖与诊断规则见[入口设置与排查](docs/development.md#入口设置与排查)。
 - **当前优先修画面，每处最多三次。** [验收与重启条件](docs/xss-render-correctness.md#实机结果与重启条件)：实际 GPU 平面探针确认抽样黑色在送显前已存在，三种 PSO 排队候选皆未通过，归档。宿舍窗右墙纸张紫色已在同镜头复现，原生捕捉的疑似基础色层同位置仍正常；下一步是按真实提交缩小光照／反射首次错写。heap sampler 保留点 mip 是另一个可证明的缺陷，已在两本地分支修复，不能算消除紫色。几何 quad mask 夹具通过且实机命中，未锁定独立坏对象，不合入。BVH 轮确认 53 个 builder，分别在前导创建 OOM 或 relay Fence 设备失败；延后初始空列表仍未进宿舍，未合入。冷暖普通 `play` 与隔离的无参数入口已确认宿舍操控，仅作兼容路线。此轮画面实验以 `.25` 为基座；`.26` 仅发布已验证的点 mip 修正和合格的上传优化，不表示剩余画面问题已修。

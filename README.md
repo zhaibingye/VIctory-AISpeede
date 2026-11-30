@@ -41,6 +41,7 @@
 
 源码从 [fxceless/victory-fork](https://github.com/fxceless/victory-fork) 的提交 [`6b3ce6ce54288df514585caa6880f91468c8bc54`](https://github.com/fxceless/victory-fork/commit/6b3ce6ce54288df514585caa6880f91468c8bc54) 起步，感谢 [VIctory](https://github.com/Marvisak/VIctory)、[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) 和各分支的贡献者。[Xenia](https://github.com/xenia-project/xenia) 只作思路参考，不合用就不用，也不是项目依赖。
 
+- [运行架构：Xbox 代码怎样在 Windows 执行](docs/xss-runtime-architecture.md)
 - [开发原则](docs/development.md) · [项目记忆与接续顺序](MEMORY.md)
 - [发布记录与校验值](docs/releases.md) · [构建包版本命名](docs/development.md#构建包版本)
 - [游戏资料管理规则](docs/asset-policy.md)
