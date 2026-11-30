@@ -31,7 +31,7 @@
 
 **正常入口：** `play`、普通 `run <游戏入口> --execute` 和双击都使用旧 `run` 的渲染默认，再应用已保存的 F1 设置和显式参数；不会自动跑开发测试或启用诊断采集。游戏不在 EXE 旁或当前目录时，可设 `VICTORY_GAME_DIR` 或给 `play` 传入游戏路径。排查时可用 `run --execute --engine-defaults` 绕过 F1、直接继承环境；不带 `--execute` 的 `run` 只检查加载。详见[入口设置与排查](docs/development.md#入口设置与排查)。
 
-**默认缓冲设置：** 常规显存准入门槛为 1 MiB；从 `.25` 起，允许着色器写入的较小缓冲也可竞争原有预算。二者均不提高显存总预算；`--set VICTORY_PLACE_WRITABLE=0` 可回到只按大小准入。
+**默认缓冲设置：** 常规显存准入门槛为 1 MiB；从 `.25` 起，允许着色器写入的较小缓冲也可竞争原有预算。二者均不提高显存总预算；`--set VICTORY_PLACE_WRITABLE=0` 可回到只按大小准入。发布版之后的本地开发树另在非 BVH 兼容路线默认[按需分块不可变上传](docs/stream-upload-study.md)，减少取整和空闲块滞留；`--set VICTORY_STREAM_SEND=0` 回到连续包。
 
 ## 当前证据与验收
 
