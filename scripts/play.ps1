@@ -1,6 +1,6 @@
 # Starts the title with the settings this fork is played with (README.md, "How to run it").
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
-# -SeriesS      use Series S instead of the default Series X
+# -SeriesS      explicitly select Series S, overriding the saved F1 profile
 # -Safe         turn off thin lists, ahead uploads and two timing optimizations
 # -RayTracing   explicitly enable the title's BVH ray tracing for this launch
 # -Build        target\diag (the default) or target\release

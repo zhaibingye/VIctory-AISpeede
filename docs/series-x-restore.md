@@ -1,6 +1,8 @@
 # 恢复 Xbox Series X：单轮冷启动对照
 
-现有 `arch/xss-buffer-sync` 在 `.26` 上恢复 Series X（XSX）作为干净配置下的默认模式；`main` 同步入口改动，不更换基座。`play`、裸 EXE、CMD、普通 `run --execute` 共用此默认，F1 可保存其他模式。`--console series-s`（或 `--series-s`）选择 Series S；指定 `--console series-x` 可覆盖旧 F1。`run --engine-defaults` 不读 F1。Series X 默认走游戏原生输出，不强制 1440p 或 DLSS；既有 1440p 补丁可显式选择。BVH、DLSS、帧生成的默认开关不变。已发布的 `.26` 仍是当时的 Series S 包，不回填。
+本文记录当时曾将 XSX 设为默认的单轮测试。当前默认已改回 Series S，仍可通过 `--console series-x` 或 F1 使用 Series X；这次恢复默认未重测。
+
+当时，现有 `arch/xss-buffer-sync` 在 `.26` 上恢复 Series X（XSX）作为干净配置下的默认模式；`main` 同步入口改动，不更换基座。`play`、裸 EXE、CMD、普通 `run --execute` 共用此默认，F1 可保存其他模式。`--console series-s`（或 `--series-s`）选择 Series S；指定 `--console series-x` 可覆盖旧 F1。`run --engine-defaults` 不读 F1。Series X 默认走游戏原生输出，不强制 1440p 或 DLSS；既有 1440p 补丁可显式选择。BVH、DLSS、帧生成的默认开关不变。已发布的 `.26` 仍是当时的 Series S 包，不回填。
 
 | 对象 | 源码 SHA | EXE SHA-256 |
 |---|---|---|

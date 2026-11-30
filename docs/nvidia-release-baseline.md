@@ -1,6 +1,6 @@
 # Series S 对照：VIctory-NVIDIA 正式发布
 
-Series X 默认恢复后的单轮实测另见 [Series X 对照](series-x-restore.md)，两种运行档位的结果不混算。
+恢复 Series X 支持时的单轮实测另见 [Series X 对照](series-x-restore.md)，两种运行档位的结果不混算。
 
 [`trustno1-coder/VIctory-NVIDIA`](https://github.com/trustno1-coder/VIctory-NVIDIA) 是主要源码参考，其正式发布是性能对照，不是新的开发基座。继续在现有项目上择优吸收上游改动。首次测试锁定期间上游由 `.02` 更新到 `.03`，随后用 `.03` 官方 EXE 重测。2026-11-30 UTC 公布的 [`v2026.11.30.03`](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/tag/v2026.11.30.03) 是本轮复核锁定的最新正式发布。今后每轮重新核对正式发布，不用当时的 `main` 代替发布包。
 
