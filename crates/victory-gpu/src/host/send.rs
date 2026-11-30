@@ -17,11 +17,12 @@
 //! the submission's own when they are taken from the dirty lists, and the
 //! card copies them from there. Runs of a few words, which a refresh that
 //! sends only what changed makes many of, go as pairs of offset and value,
-//! normally stored by one dispatch per copy. In the verified compatibility
-//! path large relay packets own fixed-size blocks until their flight fence.
-//! A run or a scatter crossing a block boundary is issued in physical pieces.
-//! `VICTORY_STREAM_SEND=0` keeps contiguous packets. BVH and explicit BAR
-//! upload keep the contiguous default unless requested with `=1`.
+//! normally stored by one dispatch per copy. Large relay packets can own
+//! fixed-size blocks until their flight fence. Split by default only when
+//! that reduces padding; a run or scatter crossing a block boundary is
+//! issued in physical pieces. `VICTORY_STREAM_SEND=0` keeps contiguous
+//! packets. BVH and explicit BAR upload keep their old default; `=1` forces
+//! the experimental all-large-packets policy.
 
 mod stream;
 #[cfg(test)]
@@ -211,13 +212,40 @@ impl<T> Idle<T> {
     }
 }
 
-fn stream_policy(request: Option<&std::ffi::OsStr>, bvh: bool, bar: bool) -> bool {
-    request.map_or(!bvh && !bar, |v| v == "1")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamPolicy {
+    Off,
+    SaveCapacity,
+    All,
 }
 
-fn streaming() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+impl StreamPolicy {
+    fn uses_blocks(self, bytes: u64) -> bool {
+        if bytes <= BLOCK {
+            return false;
+        }
+        match self {
+            Self::Off => false,
+            Self::SaveCapacity => bytes
+                .checked_next_multiple_of(BLOCK)
+                .is_some_and(|rounded| bytes.checked_next_power_of_two().is_none_or(|whole| rounded < whole)),
+            Self::All => true,
+        }
+    }
+}
+
+fn stream_policy(request: Option<&std::ffi::OsStr>, bvh: bool, bar: bool) -> StreamPolicy {
+    match request {
+        Some(v) if v == "1" => StreamPolicy::All,
+        Some(_) => StreamPolicy::Off,
+        None if bvh || bar => StreamPolicy::Off,
+        None => StreamPolicy::SaveCapacity,
+    }
+}
+
+fn streaming() -> StreamPolicy {
+    static POLICY: OnceLock<StreamPolicy> = OnceLock::new();
+    *POLICY.get_or_init(|| {
         let request = std::env::var_os("VICTORY_STREAM_SEND");
         let bvh = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
         stream_policy(request.as_deref(), bvh, on_card())
@@ -336,7 +364,7 @@ fn slab(host: &Host, size: u64, exact: bool) -> Option<Slab> {
             spare.iter().rposition(|m| m.value.size == size)
         } else {
             let mut entries = spare.iter().enumerate();
-            if streaming() {
+            if streaming() != StreamPolicy::Off {
                 entries.rev().filter(|(_, m)| m.value.size >= size)
                     .min_by_key(|(_, m)| m.value.size).map(|(i, _)| i)
             } else {
@@ -405,7 +433,7 @@ fn recycle(slabs: impl IntoIterator<Item = Slab>) {
 /// Reclaim only idle non-local blocks, using the existing host-RAM policy.
 /// Acquiring and unlinking share a lock; the driver release is outside it.
 pub(super) fn let_go_idle() {
-    if !streaming() || on_card() {
+    if streaming() == StreamPolicy::Off || on_card() {
         return;
     }
     let now = now_ms();
@@ -534,7 +562,7 @@ pub(super) fn take(
     if at == 0 {
         return None;
     }
-    let segmented = eligible && at > BLOCK && streaming();
+    let segmented = eligible && streaming().uses_blocks(at);
     if pass(host).is_none() {
         if segmented {
             fail(format_args!(
@@ -759,12 +787,20 @@ mod tests {
     #[test]
     fn stream_default_only_applies_to_the_tested_upload_route() {
         use std::ffi::OsStr;
-        assert!(stream_policy(None, false, false));
-        assert!(!stream_policy(None, true, false));
-        assert!(!stream_policy(None, false, true));
-        assert!(!stream_policy(Some(OsStr::new("0")), false, false));
-        assert!(stream_policy(Some(OsStr::new("1")), true, false));
-        assert!(!stream_policy(Some(OsStr::new("unknown")), false, false));
+        use StreamPolicy::*;
+        assert_eq!(stream_policy(None, false, false), SaveCapacity);
+        assert_eq!(stream_policy(None, true, false), Off);
+        assert_eq!(stream_policy(None, false, true), Off);
+        assert_eq!(stream_policy(Some(OsStr::new("0")), false, false), Off);
+        assert_eq!(stream_policy(Some(OsStr::new("1")), true, false), All);
+        assert_eq!(stream_policy(Some(OsStr::new("unknown")), false, false), Off);
+        assert!(!SaveCapacity.uses_blocks(BLOCK + 1));
+        assert!(!SaveCapacity.uses_blocks(2 * BLOCK));
+        assert!(SaveCapacity.uses_blocks(2 * BLOCK + 1));
+        assert!(SaveCapacity.uses_blocks(3 * BLOCK));
+        assert!(!SaveCapacity.uses_blocks(3 * BLOCK + 1));
+        assert!(!SaveCapacity.uses_blocks(u64::MAX));
+        assert!(All.uses_blocks(BLOCK + 1));
     }
 
     #[test]
