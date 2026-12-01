@@ -16,6 +16,10 @@
 //!   upscaling submitted before it, with constants made from it, and sends
 //!   the latency markers Frame Generation needs (Reflex on). Needs the line
 //!   of submissions (`VICTORY_THIN=1` or `VICTORY_ASYNC_SUBMIT=1`).
+//! - `VICTORY_FSR_FRAMEGEN=1`: permit AMD FSR 3.x 2x on ordered presents, using
+//!   the signed SDK 2.4.0 in `VICTORY_FIDELITYFX_DIR` or `<exe>/fidelityfx`.
+//!   This does not enable an upscaler or change the guest render size. If both
+//!   FG backends were requested, a working DLSS-G swap chain takes precedence.
 //! - `VICTORY_STREAMLINE_DIR`: the folder of `sl.interposer.dll`, its plugins
 //!   and NGX's DLLs (default: `%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64`).
 //!
@@ -60,6 +64,15 @@ pub fn configured_plugin_dir(named: Option<&Path>) -> Option<PathBuf> {
     plugin_dir(named.or(inherited.as_deref()), local.as_deref())
 }
 
+/// Shared with the PC super-resolution path. Resolve one directory, never scan
+/// the game directory or PATH. Resolution alone does not load or probe a DLL.
+pub fn fidelityfx_dir() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("VICTORY_FIDELITYFX_DIR").filter(|p| !p.is_empty()) {
+        return std::path::absolute(path).ok();
+    }
+    Some(std::env::current_exe().ok()?.parent()?.join("fidelityfx"))
+}
+
 const INTERPOSER: &str = "sl.interposer.dll";
 /// The project id NGX is given (engine "custom", no NVIDIA application id).
 const PROJECT_ID: &CStr = c"6f0d7b2e-3a41-4c1e-9b57-2d8e4f1a9c30";
@@ -73,6 +86,8 @@ const VIEWPORT_FG: u32 = 0;
 pub struct Asked {
     pub dlss: bool,
     pub framegen: bool,
+    /// Permit FSR 3 interpolation, independently of SR and DLSS-G.
+    pub fsr_framegen: bool,
     pub mode: Mode,
     pub preset: u32,
     pub dir: Option<PathBuf>,
@@ -123,6 +138,7 @@ impl Asked {
         Ok(Asked {
             dlss,
             framegen,
+            fsr_framegen: on("VICTORY_FSR_FRAMEGEN"),
             mode,
             preset,
             dir: if requested { configured_plugin_dir(None) } else { None },
@@ -136,7 +152,7 @@ impl Asked {
     }
 
     pub fn any(&self) -> bool {
-        self.dlss || self.framegen
+        self.dlss || self.framegen || self.fsr_framegen
     }
 }
 
@@ -146,6 +162,9 @@ impl Asked {
 pub struct Available {
     pub dlss: bool,
     pub framegen: bool,
+    /// FSR3 runtime verified and loaded. Not a claim that an interpolation
+    /// ran, and never a reason to force the guest onto an incompatible SR path.
+    pub fsr_framegen: bool,
 }
 
 /// One upscaling the title asked for: a FidelityFX `ffxDispatch` of an
@@ -193,6 +212,8 @@ macro_rules! once {
         ONCE.call_once(|| tracing::$level!($($arg)*));
     }};
 }
+
+pub(crate) mod fsr;
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
 
@@ -322,19 +343,44 @@ static CHECKING: AtomicBool = AtomicBool::new(false);
 /// title's imports are bound. Fails soft: what is not there is logged and
 /// left off.
 pub fn init(asked: &Asked) -> Available {
-    if !asked.any() {
-        return Available::default();
-    }
-    match load_and_init(asked, true) {
-        Ok(available) => available,
-        Err(why) => {
-            tracing::warn!(
-                folder = ?asked.dir,
-                "Streamline：{why}。DLSS 和帧生成保持关闭，沿用游戏自身的升频和呈现路径"
-            );
+    let mut available = if asked.dlss || asked.framegen {
+        load_and_init(asked, true).unwrap_or_else(|why| {
+            tracing::warn!(folder = ?asked.dir, "Streamline：{why}，不会使用 DLSS");
             Available::default()
+        })
+    } else {
+        Available::default()
+    };
+    if asked.fsr_framegen && framegen_wanted() != 0 {
+        if !line_asked() {
+            tracing::warn!("FSR 3 插帧需要有序提交（VICTORY_THIN=1 或 VICTORY_ASYNC_SUBMIT=1），沿用普通呈现");
+        } else if let Some(dir) = fidelityfx_dir() {
+            if available.framegen {
+                // Only try loading AMD if the actual DLSS-G device/proxy setup fails.
+                let _ = FSR_FALLBACK.set(dir);
+            } else {
+                available.fsr_framegen = fsr::init(&dir);
+            }
+        } else {
+            tracing::warn!("无法确定 FidelityFX 目录，FSR 3 插帧关闭");
         }
     }
+    available
+}
+
+static FSR_FALLBACK: OnceLock<PathBuf> = OnceLock::new();
+
+/// Called only after the NVIDIA proxy attempt has declined. Never allocate a
+/// second interpolation swap chain or reserve an AMD generator alongside DLSS-G.
+pub(crate) fn start_fsr_proxy() -> bool {
+    if (!fsr::loaded() && FSR_FALLBACK.get().is_none()) || SWAP_CHAIN_PROXIED.load(Acquire) || framegen_wanted() == 0 {
+        return false;
+    }
+    if !CHECKING.load(Acquire) && !crate::queue::line_on() {
+        once!(warn, "插帧所需的有序提交线程未启动，使用普通交换链");
+        return false;
+    }
+    fsr::loaded() || FSR_FALLBACK.get().is_some_and(|dir| fsr::init(dir))
 }
 
 fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String> {
@@ -423,7 +469,7 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
         "Streamline 已加载（手动接入，无在线下载）"
     );
     let _ = PLAN.set(Plan { asked: asked.clone(), dlss, framegen });
-    Ok(Available { dlss, framegen })
+    Ok(Available { dlss, framegen, fsr_framegen: false })
 }
 
 /// Logs whether a feature is supported, with its requirements; whether it is.
@@ -475,6 +521,8 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     // SAFETY: a NUL-terminated message for the call.
     let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
     let text = text.trim_end();
+    #[cfg(test)]
+    if text.contains("presentCommon() was not observed") { FSR_TEST_MISSED_PRESENT.store(true, Relaxed); }
     // (Every plugin in the folder that was not asked for says so.)
     let noise = text.contains("since it is was not requested by the host");
     match kind {
@@ -483,6 +531,9 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
         _ => tracing::debug!(target: "streamline", "{text}"),
     }
 }
+
+#[cfg(test)]
+static FSR_TEST_MISSED_PRESENT: AtomicBool = AtomicBool::new(false);
 
 fn wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
@@ -583,7 +634,7 @@ fn load(path: &Path) -> Result<Sl, String> {
 /// Whether the title's FidelityFX calls are to be served (DLSS or frame
 /// generation is on): `victory_hle` then puts its own in front of them.
 pub fn serving() -> bool {
-    PLAN.get().is_some_and(|p| p.dlss || p.framegen)
+    PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::loaded()
 }
 
 /// Whether DLSS is to take the title's upscale dispatches (`VICTORY_DLSS=1`
@@ -660,9 +711,13 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
                 };
                 // SAFETY: filled options.
                 let code = unsafe { reflex(&options) };
-                tracing::info!(code, result = abi::result_name(code), "Streamline：已开启帧生成所需的 Reflex 低延迟模式");
+                if code == 0 {
+                    tracing::info!("Streamline：已开启帧生成所需的 Reflex 低延迟模式");
+                    queue = proxied_queue(sl, device);
+                } else {
+                    tracing::warn!(code, result = abi::result_name(code), "Streamline 拒绝了 DLSS-G 所需的 Reflex 低延迟模式");
+                }
             }
-            queue = proxied_queue(sl, device);
         }
         FG_READY.store(have && queue.is_some(), Release);
         if !(have && queue.is_some()) {
@@ -792,6 +847,22 @@ pub(crate) fn present_hooked(swap_chain: IDXGISwapChain3) -> IDXGISwapChain3 {
     unsafe { IDXGISwapChain3::from_raw(raw) }
 }
 
+/// Let the SDK create its *display* chain through Streamline's factory for
+/// SR bookkeeping. The application's only interpolation chain remains AMD's;
+/// do not wrap it in a second Present hook or give it the DLSS-G queue.
+pub(crate) fn fsr_display_factory(factory: &IDXGIFactory2) -> Option<IDXGIFactory2> {
+    if !DLSS_READY.load(Acquire) || SWAP_CHAIN_PROXIED.load(Acquire) { return None }
+    let sl = SL.get()?;
+    let mut raw = factory.as_raw();
+    // SAFETY: slUpgradeInterface returns one owned reference to a compatible factory.
+    let code = unsafe { (sl.upgrade_interface)(&mut raw) };
+    if code != 0 || raw.is_null() || raw == factory.as_raw() {
+        tracing::warn!(code, "无法为 DLSS SR 跟踪 FSR 显示呈现");
+        return None;
+    }
+    Some(unsafe { IDXGIFactory2::from_raw(raw) })
+}
+
 fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
     let mut token = std::ptr::null_mut();
     // SAFETY: an out pointer and an index.
@@ -804,11 +875,18 @@ fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
 /// its inputs are noted there for the present); the title's own runs
 /// otherwise.
 pub fn upscale(up: &Upscale) -> Taken {
-    let Some(plan) = PLAN.get() else {
-        return Taken::No("Streamline 未加载");
-    };
-    let dlss = plan.dlss && DLSS_READY.load(Acquire);
-    let framegen = plan.framegen && FG_READY.load(Acquire);
+    upscale_with_units(up, 1.0)
+}
+
+/// As `upscale`, carrying the guest's view-space-to-meters factor when available.
+pub fn upscale_with_units(up: &Upscale, meters: f32) -> Taken {
+    let dlss = DLSS_READY.load(Acquire);
+    // A placeholder guest context made for DLSS must never run on oversized
+    // guest inputs merely because an interpolation backend is available.
+    if !dlss && upscaling() {
+        return Taken::No("DLSS 设备尚未就绪");
+    }
+    let framegen = collecting_inputs();
     if !dlss && !framegen {
         return Taken::No("Streamline 设备尚未就绪，或所需功能未启动");
     }
@@ -818,7 +896,10 @@ pub fn upscale(up: &Upscale) -> Taken {
     if up.camera.render.contains(&0) || up.camera.output.contains(&0) {
         return Taken::No("渲染或输出尺寸为零");
     }
-    if dlss && let Err(why) = validate(up) {
+    if !dlss {
+        return if note_fsr_inputs_with_units(up, meters) { Taken::Noted } else { Taken::No("没有可提交的插帧输入") };
+    }
+    if let Err(why) = validate(up) {
         return Taken::No(why);
     }
     let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
@@ -826,16 +907,17 @@ pub fn upscale(up: &Upscale) -> Taken {
     let asked = crate::list::external(
         up.list,
         Box::new(move |host| {
-            if framegen {
-                note(host, &up, id);
+            let recorded = evaluate(host, &up, id);
+            if recorded && framegen && let Some(n) = noted(&up, id, meters) {
+                record_note(host, n);
             }
-            dlss && evaluate(host, &up, id)
+            recorded
         }),
     );
     if !asked {
         return Taken::No("无法记录游戏命令（无宿主命令列表）");
     }
-    if dlss { Taken::Dlss } else { Taken::Noted }
+    Taken::Dlss
 }
 
 /// The title's own upscaling ran for this reason.
@@ -871,25 +953,83 @@ fn validate(up: &Upscale) -> Result<(), &'static str> {
 
 /// Frame generation: what the present after this list's submission tags,
 /// noted on the host list ([`submitted`] then makes it the latest).
-fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
-    let (Some(depth), Some(motion)) =
-        (crate::resource::host_copy(up.resources[DEPTH].0), crate::resource::host_copy(up.resources[MOTION].0))
-    else {
-        return;
+fn collecting_inputs() -> bool {
+    (FG_READY.load(Acquire) || fsr::live_swap_chain()) && framegen_wanted() != 0
+}
+
+fn noted(up: &Upscale, id: u64, meters: f32) -> Option<Noted> {
+    // Pin the actual host textures, not raw guest pointers that could expire
+    // before a thin list reaches the translator. Don't manufacture empty inputs.
+    let source = |i: usize| {
+        let ptr = up.resources[i].0;
+        (!ptr.is_null() && crate::resource::is_resource(ptr)).then(|| crate::resource::made_copy(ptr)).flatten().map(Source::Host)
     };
-    let mut pending = pending();
-    pending.retain(|n| id.saturating_sub(n.id) < 16);
-    pending.push(Noted { id, depth: Source::Host(depth), motion: Source::Host(motion), camera: up.camera });
-    drop(pending);
-    host.mark_upscale(id);
+    Some(Noted { id, depth: source(DEPTH)?, motion: source(MOTION)?, camera: up.camera, frame_ms: up.frame_ms, meters })
+}
+
+/// Call from the guest dispatch site, immediately *after* a PC SR dispatch
+/// has been accepted on `up.list` (or after a successful native guest call),
+/// before list close/reset/submission. Does not call any upscaler. True means
+/// the note was queued on the same list, NOT that it was submitted or shown.
+/// Valid for either FG owner; DLSS SR already does this in its recording closure.
+pub fn note_fsr_inputs(up: &Upscale) -> bool {
+    note_fsr_inputs_with_units(up, 1.0)
+}
+
+/// Prefer this version if the dispatch supplied a view-space-to-meters factor.
+pub fn note_fsr_inputs_with_units(up: &Upscale, meters: f32) -> bool {
+    if !collecting_inputs() || up.list.is_null() || up.camera.render.contains(&0) || up.camera.output.contains(&0)
+        || [COLOUR, DEPTH, MOTION, OUTPUT].iter().any(|&i| up.resources[i].0.is_null()) {
+        return false;
+    }
+    let Some(n) = noted(up, NEXT_ID.fetch_add(1, Relaxed) + 1, meters) else { return false };
+    crate::list::external(up.list, Box::new(move |host| {
+        record_note(host, n);
+        false // metadata only: nothing disturbed the guest descriptor heaps
+    }))
+}
+
+fn record_note(host: &crate::host::HostList, n: Noted) {
+    host.mark_upscale(n);
 }
 
 /// The inputs of an upscaling for frame generation.
-struct Noted {
+pub(crate) struct Noted {
     id: u64,
     depth: Source,
     motion: Source,
     camera: plan::Camera,
+    frame_ms: f32,
+    meters: f32,
+}
+
+struct Inputs {
+    depth: (ID3D12Resource, u32),
+    motion: (ID3D12Resource, u32),
+    camera: plan::Camera,
+    frame_ms: f32,
+    meters: f32,
+    // Includes the tiled allocation owner, not just the reserved D3D12 resource.
+    owners: [Source; 2],
+}
+
+/// AMD consumes one submission at most once. Pin references through the
+/// prepare/generation fence (fsr::Live), and sample host states at Present.
+fn fresh_inputs() -> Option<Inputs> {
+    let n = lock(&SUBMITTED).take()?;
+    let current = |s: &Source| match s {
+        Source::Host(t) => (t.texture.clone(), t.state.load(Relaxed)),
+        Source::Fixed(t, state) => (t.clone(), *state),
+    };
+    Some(Inputs {
+        depth: current(&n.depth), motion: current(&n.motion), owners: [n.depth, n.motion],
+        camera: n.camera, frame_ms: n.frame_ms, meters: n.meters,
+    })
+}
+
+pub(crate) fn discard_fg_inputs() {
+    *lock(&SUBMITTED) = None;
+    lock(&HUD_SUBMITTED).clear();
 }
 
 /// A texture frame generation reads at the present, and the state it is in
@@ -913,29 +1053,15 @@ impl Source {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Source {}
 
-static PENDING: Mutex<Vec<Noted>> = Mutex::new(Vec::new());
 /// The latest upscaling submitted, and the one the last present tagged.
 static SUBMITTED: Mutex<Option<Noted>> = Mutex::new(None);
 static PRESENTED_ID: AtomicU64 = AtomicU64::new(0);
 
-fn pending() -> std::sync::MutexGuard<'static, Vec<Noted>> {
-    PENDING.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// A host list that recorded upscaling `id` is submitted (in submission
-/// order, before the present that follows it).
-pub(crate) fn submitted(id: u64) {
-    let noted = {
-        let mut pending = pending();
-        let at = pending.iter().position(|n| n.id == id);
-        at.map(|i| pending.swap_remove(i))
-    };
-    if let Some(noted) = noted {
-        let mut latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
-        if latest.as_ref().is_none_or(|l| l.id < noted.id) {
-            *latest = Some(noted);
-        }
-    }
+/// Only published at actual queue submission (not record/close). Resetting or
+/// abandoning an unsubmitted list drops its note with the deferred metadata.
+pub(crate) fn submitted(noted: Option<Noted>) {
+    // GPU execution follows submission order, not cross-list recording IDs.
+    *lock(&SUBMITTED) = noted;
 }
 
 /// DLSS in place of the title's upscaling, recorded into `host` (where the
@@ -1145,7 +1271,7 @@ const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 /// generation runs on our swap chain and `VICTORY_FRAMEGEN_HUDLESS` is not 0.
 #[inline]
 pub(crate) fn hudless_wanted() -> bool {
-    HUDLESS_WANTED.load(Relaxed)
+    HUDLESS_WANTED.load(Relaxed) && framegen_wanted() != 0
 }
 
 static HUDLESS_WANTED: AtomicBool = AtomicBool::new(false);
@@ -1324,6 +1450,9 @@ pub(crate) fn hudless_submitted(id: u64) {
     };
     if let Some(copied) = copied {
         let mut submitted = lock(&HUD_SUBMITTED);
+        // A later submitted CopyResource to this same ring slot supersedes
+        // its old pixels, even when it was recorded for a different target.
+        submitted.retain(|c| c.texture != copied.texture);
         if submitted.len() >= 8 {
             submitted.remove(0);
         }
@@ -1341,7 +1470,7 @@ fn hudless_for(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     }
     let mut submitted = lock(&HUD_SUBMITTED);
     let first = submitted.iter().position(|c| c.target == shown).map(|i| submitted.remove(i));
-    submitted.retain(|c| c.target != shown);
+    if fsr::live_swap_chain() { submitted.clear(); } else { submitted.retain(|c| c.target != shown); }
     first.map(|c| c.texture)
 }
 
@@ -1400,7 +1529,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
         latest
             .as_ref()
-            .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
+            .filter(|n| n.id != PRESENTED_ID.load(Relaxed))
             .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -1627,19 +1756,19 @@ fn framegen_wanted() -> u32 {
 /// Whether frame generation can be switched and changed while the title runs: it was planned
 /// at the start, so our swap chain is Streamline's proxy (the F1 menu asks).
 pub(crate) fn framegen_live() -> bool {
-    FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire)
+    (FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire)) || fsr::live_swap_chain()
 }
 
 /// Asks frame generation off (0) or for `times` frames shown for each one rendered (2..6),
 /// from the next present on.
 pub(crate) fn set_framegen(times: u32) {
     FG_WANTED.store(if times == 0 { 0 } else { times.clamp(2, 6) }, Relaxed);
-    tracing::info!(times, "DLSS 帧生成：收到设置菜单的切换请求");
+    tracing::info!(times, "帧生成：收到设置菜单的切换请求（FSR 3 最多 2×）");
 }
 
 /// For the frame-rate texts: frames shown for each one rendered (1 without frame generation).
 pub(crate) fn shown_per_frame() -> u32 {
-    FG_PER.load(Relaxed).max(1)
+    if fsr::live_swap_chain() { fsr::shown_per_frame().unwrap_or(1) } else { FG_PER.load(Relaxed).max(1) }
 }
 
 /// After our swap chain's Present: the frame's last marker, the next
@@ -1732,7 +1861,9 @@ fn shut_down() -> Option<String> {
     }
     let (sl, host) = (SL.get()?, crate::host::host()?);
     resizing();
-    host.drop_presenter();
+    if !host.drop_presenter() {
+        return Some("呈现队列未能安全排空，保留 SDK 上下文".into());
+    }
     for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &HUDLESS_WANTED] {
         ready.store(false, Release);
     }
@@ -1891,6 +2022,8 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                 depth: Source::Fixed(depth.clone(), SHADER_READ),
                 motion: Source::Fixed(motion.clone(), SHADER_READ),
                 camera,
+                frame_ms: 16.7,
+                meters: 1.,
             });
             if let Some(copy) = &copy {
                 lock(&HUD_SUBMITTED).push(Copied { id: frame, target: base.as_raw() as usize, texture: copy.clone() });
@@ -1952,6 +2085,11 @@ fn texture(
 
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
+    if fsr::live_swap_chain() {
+        let (prepares, confirmed) = fsr::take_counts();
+        tracing::info!(fsr_prepares = prepares, fsr_generated_presents = confirmed,
+            "FSR 3：本统计周期实际成功的预处理，以及生成回调与代理 Present 均成功的帧");
+    }
     let Some(plan) = PLAN.get() else { return };
     let [done, failed, forwarded, on, off, shown] =
         [&EVALUATED, &FAILED, &FORWARDED, &FG_ON, &FG_OFF, &FG_SHOWN].map(|c| c.swap(0, Relaxed));
