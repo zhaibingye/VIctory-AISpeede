@@ -13,9 +13,11 @@
 
 3. 出现账户提示后按画面提示确认。也可以把 `victory.exe` 和 `Play-VIctory.cmd` 放在游戏入口旁，双击 `Play-VIctory.cmd` 启动。
 
-**旧 `.26` 发布包仍是 Series S。** 当前开发版 `play`、普通 `run --execute` 和双击默认 Series S；可用 `--console series-x` 或 F1 的主机档位选择 Series X。已有 F1 选择保留，显式参数优先。没有旧设置时，DLSS、帧生成和 BVH 光追仍默认关闭。开启 BVH 后加载仍可能内存不足。包中不含游戏或存档；更新前建议备份 `%LOCALAPPDATA%\victory`，不必删除旧缓存或存档。
+**旧 `.26` 发布包仍是 Series S。** 当前开发版 `play`、普通 `run --execute` 和双击默认 Series S；可用 `--console series-x` 或 F1 的主机档位选择 Series X。已有 F1 选择保留，显式参数优先。新的开发版在没有旧设置时，超分默认为自动（质量档），帧生成和 BVH 光追仍关闭。已发布的 `.26` 不变。开启 BVH 后加载仍可能内存不足。包中不含游戏或存档；更新前建议备份 `%LOCALAPPDATA%\victory`，不必删除旧缓存或存档。
 
-开发版的正常启动不会为了未启用的 DLSS 或帧生成检查 DLL、连接网络或弹出下载提示。启用后才检查；也可主动运行 `victory.exe get-dlss`。安装和运行默认使用同一目录：`%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64`，自定义 DLL 目录可用 `VICTORY_STREAMLINE_DIR` 指定。
+**开发版超分和帧生成独立选择。** 超分替代游戏把内部渲染分辨率重建到输出分辨率的那一次调用，不再放大最终画面。`--upscaler auto|dlss|fsr|off` 可指定超分后端；要插帧，使用 `--framegen 2 --fg-type auto|dlss|fsr`（示例只选一个后端）。自动优先用实际渲染卡支持的 DLSS 功能，不支持就分别尝试 FSR；例如 RTX 3060 Laptop 可用 DLSS 超分搭配 FSR 2× 帧生成。生成帧不是游戏多渲染了一帧，二者的帧率分别统计。
+
+支持的 NVIDIA 功能缺组件时才询问，只有同意才下载。先从官方 GitHub 获取；失败后经 `https://gh-proxy.com/` 重试一次，仍须通过相同的校验。拒绝、无交互或失败时尝试对应的 FSR 功能。手选 FSR 不为该功能下载 NVIDIA 组件。NVIDIA 默认 DLL 目录是 `%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64`；[已核验的 AMD 运行库及许可证](docs/fidelityfx-runtime.md)放在 EXE 旁的 `fidelityfx\`，移动程序时请一起复制。
 
 **F1 设置菜单默认简体中文。** 在首行“语言 / Language”用左右键即时切换到 English；选择“保存设置供下次启动使用”即可记住选择。这只影响 F1 界面，不改变游戏语言或输入法。
 
