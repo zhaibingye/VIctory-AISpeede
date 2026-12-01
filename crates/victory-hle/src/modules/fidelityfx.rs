@@ -1,17 +1,7 @@
-//! `amd_fidelityfx_loader_xbox.dll`: the title's FidelityFX API, five
-//! functions over chains of descriptions, each starting with a type id and
-//! the next one's address. With DLSS or frame generation on
-//! (`victory_gpu::streamline`, `VICTORY_DLSS=1`, `VICTORY_FRAMEGEN=1`), the
-//! title's imports of it are bound to the functions here ([`Interpose`]),
-//! which call the title's own DLL for everything except an upscale dispatch
-//! DLSS takes: DLSS then records the upscaling at that place of the title's
-//! command list instead, from the same textures into the same output. With
-//! frame generation alone the title's own upscaling runs and its depth and
-//! motion vectors are noted for the present. Without either switch, or
-//! without Streamline, the imports are bound as before.
-//!
-//! The title's upscaler context stays the title's own (its FidelityFX makes
-//! it), so the title's upscaling runs again on any frame DLSS does not take.
+//! Interpose the guest FidelityFX loader, keeping its own context for queries,
+//! configuration and safe fallback. A native PC SDK context, when requested and
+//! preflighted on the render device, dispatches on the translated command list;
+//! neither a guest device nor a guest handle is ever passed to the native DLL.
 //!
 //! The description layouts are the FidelityFX SDK's API (MIT) as DexNom's fork
 //! reads them (DexNom/VIctory, `crates/victory-hle/src/modules/fidelityfx.rs`,
@@ -130,6 +120,9 @@ macro_rules! once {
     }};
 }
 
+mod pc;
+pub use pc::init_pc;
+
 /// Binds the title's imports of [`LOADER_DLL`] to the functions here when
 /// DLSS or frame generation is on, keeping what `inner` binds them to (the
 /// title's own DLL) for them to call; otherwise binds as `inner` does.
@@ -140,7 +133,7 @@ pub struct Interpose<'a> {
 impl ImportResolver for Interpose<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         let found = self.inner.resolve(dll, symbol);
-        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !streamline::serving() {
+        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !(streamline::serving() || pc::active()) {
             return found;
         }
         match (&found, symbol) {
@@ -191,61 +184,66 @@ const SHIPPING_MAX_RENDER: [u32; 2] = [1280, 720];
 /// The sizes the title's shipping FSR4 accepts for a context, if `render` and
 /// `output` are not those: (render, output).
 fn shipping_sizes(render: [u32; 2], output: [u32; 2]) -> Option<([u32; 2], [u32; 2])> {
-    ((render, output) != (SHIPPING_MAX_RENDER, SHIPPING_MAX_OUTPUT)).then_some((SHIPPING_MAX_RENDER, SHIPPING_MAX_OUTPUT))
+    (!(output == SHIPPING_MAX_OUTPUT && matches!(render, SHIPPING_MAX_RENDER | SHIPPING_MAX_OUTPUT)))
+        .then_some((SHIPPING_MAX_RENDER, SHIPPING_MAX_OUTPUT))
+}
+
+/// API descriptors may be preceded by the Xbox backend descriptor. Never copy
+/// a pNext chain into a host SDK call. Limit traversal on malformed cycles.
+fn find(mut desc: *mut Header, kind: u64) -> Option<*mut Header> {
+    for _ in 0..16 {
+        // SAFETY: caller supplies a valid chain of at least its common headers.
+        let header = unsafe { desc.as_ref() }?;
+        if header.kind == kind { return Some(desc); }
+        desc = header.next;
+    }
+    None
 }
 
 extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, memory: *const c_void) -> u32 {
     let Some(create) = original(0) else { return PARAMETER };
     // SAFETY: the title's own function, with its arguments.
     let call = |desc: *mut Header| unsafe { std::mem::transmute::<*const (), Create>(create)(context, desc, memory) };
-    // SAFETY: the title passes a chain of descriptions.
-    let upscaler = !desc.is_null() && unsafe { (*desc).kind } == CREATE_UPSCALE;
-    if !upscaler {
-        return call(desc);
-    }
-    // SAFETY: an upscaler description, by its type.
-    let asked = unsafe { desc.cast::<CreateUpscale>().read() };
-    // With DLSS taking the upscalings, the title's own context only has to
-    // exist (for its queries and our bookkeeping): it is made at a size its
-    // shipping tables accept, and DLSS gets the sizes the title asked for.
-    let shipping = streamline::upscaling().then(|| shipping_sizes(asked.max_render, asked.max_output)).flatten();
+    let Some(upscale) = find(desc, CREATE_UPSCALE) else { return call(desc) };
+    // SAFETY: a descriptor of the checked type in the caller's chain.
+    let asked = unsafe { upscale.cast::<CreateUpscale>().read() };
+    // The guest handle remains real and usable for its own queries even when only
+    // the native backend can dispatch at the requested output dimensions.
+    let shipping = (streamline::upscaling() || pc::active()).then(|| shipping_sizes(asked.max_render, asked.max_output)).flatten();
     let clamped = shipping.is_some();
     let code = if let Some((render, output)) = shipping {
         let mut fitted = asked;
         fitted.max_render = render;
         fitted.max_output = output;
-        // SAFETY: the title's description, rewritten for the call and put back.
-        unsafe { desc.cast::<CreateUpscale>().write(fitted) };
-        let code = call(desc);
-        // SAFETY: as above.
-        unsafe { desc.cast::<CreateUpscale>().write(asked) };
+        let code = if upscale == desc {
+            call(&mut fitted.header)
+        } else {
+            // Preserve the Xbox backend prefix and any extension chain. This is the
+            // guest's writable create description, borrowed for this synchronous call.
+            unsafe { upscale.cast::<CreateUpscale>().write(fitted) };
+            let code = call(desc);
+            unsafe { upscale.cast::<CreateUpscale>().write(asked) };
+            code
+        };
         tracing::info!(
             asked_render = ?asked.max_render,
             asked_output = ?asked.max_output,
             made_render = ?fitted.max_render,
             made_output = ?fitted.max_output,
             code,
-            "FidelityFX: the title's upscaler made at a size its shipping FSR4 accepts; DLSS upscales to the size asked"
+            "FidelityFX: 仅为游戏查询创建兼容尺寸的上下文；实际请求尺寸由宿主升频处理"
         );
         code
     } else {
         call(desc)
     };
     if code != OK || context.is_null() {
-        // Frame generation without DLSS leaves the upscaling to the title's
-        // own FidelityFX, which is made for the Series S sizes only.
-        if code != OK && !streamline::upscaling() {
-            tracing::error!(
-                code,
-                max_render = ?asked.max_render,
-                max_output = ?asked.max_output,
-                "FidelityFX: the title's own upscaler was not made at these sizes (its shipping FSR4 takes 1280x720 or 1920x1080 in, 1920x1080 out): with frame generation at another output size, set VICTORY_DLSS=1 as well; the title fails at its first upscaling without an upscaler"
-            );
-        }
+        tracing::error!(code, max_render = ?asked.max_render, max_output = ?asked.max_output, "游戏自身的 FidelityFX 上下文未能创建");
         return code;
     }
     // SAFETY: the context was made.
     let handle = unsafe { *context } as usize;
+    if handle == 0 { return PARAMETER; }
     let created = Created { flags: asked.flags, max_render: asked.max_render, max_output: asked.max_output, clamped };
     tracing::info!(
         context = format_args!("{handle:#x}"),
@@ -254,6 +252,9 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
         max_output = ?created.max_output,
         "FidelityFX: the title made its upscaler"
     );
+    if pc::active() && let Err(why) = pc::create(handle, &asked) {
+        tracing::warn!("PC FidelityFX：{why}。仅在游戏支持的实际尺寸下回退");
+    }
     contexts(|c| c.insert(handle, created));
     code
 }
@@ -264,6 +265,7 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
         // SAFETY: the title passes its context.
         let handle = unsafe { *context } as usize;
         if contexts(|c| c.remove(&handle)).is_some() {
+            pc::remove(handle); // recorded lists still own their native context
             streamline::upscaler_destroyed(handle);
         }
     }
@@ -300,36 +302,78 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     if context.is_null() || desc.is_null() {
         return own();
     }
-    // SAFETY: the title passes a description and its context.
-    let (kind, handle) = unsafe { ((*desc).kind, *context as usize) };
-    if kind != DISPATCH_UPSCALE {
-        return own();
-    }
-    let Some(created) = contexts(|c| c.get(&handle).copied()) else {
-        once!(warn, "FidelityFX: an upscale dispatch on a context we did not see made; the title's own runs");
-        return own();
+    // SAFETY: the caller supplies a live guest context slot.
+    let handle = unsafe { *context as usize };
+    let Some(created) = contexts(|c| c.get(&handle).copied()) else { return own() };
+    let Some(asked) = find(desc, DISPATCH_UPSCALE) else {
+        // Other effects run on their own guest contexts. Do not dispatch any
+        // size-dependent ancillary work on a placeholder with smaller tables.
+        return if created.clamped { PARAMETER } else { own() };
     };
     // SAFETY: an upscaling, by its type.
-    let d = unsafe { desc.cast::<DispatchUpscale>().read() };
+    let d = unsafe { asked.cast::<DispatchUpscale>().read() };
     first_dispatch(&d, &created);
     let up = upscale(&d, &created, handle);
-    match streamline::upscale(&up) {
-        Taken::Dlss => OK,
-        Taken::Noted => own(),
-        Taken::No(why) if created.clamped => {
-            // The title's FidelityFX on a context made for 1080p at the
-            // output size asked would read past its tables: no upscaling
-            // this frame (the output keeps the last one) rather than that.
-            refused(why);
-            once!(warn, "FidelityFX: DLSS did not take an upscaling on a context made smaller than asked; none ran");
-            OK
+    let pc = pc::active();
+    let why = if pc {
+        let within = |size: [u32; 2], max: [u32; 2]| (0..2).all(|i| size[i] != 0 && size[i] <= max[i]);
+        let result = if desc != asked { Err("未识别的升频描述前缀") }
+            else if !within(up.camera.render, created.max_render) || !within(up.camera.output, created.max_output) { Err("升频尺寸超出创建范围") }
+            else { pc::dispatch(handle, d, &up) };
+        match result {
+            Ok(()) => {
+                // Queue the FG note on the *same guest command list*, never at
+                // context creation or by treating a recorded list as submitted.
+                streamline::note_pc_inputs(&up);
+                return OK;
+            }
+            Err(why) => why,
         }
-        Taken::No(why) => {
-            streamline::forwarded();
-            refused(why);
-            own()
+    } else {
+        match streamline::upscale(&up) {
+            Taken::Dlss => return OK,
+            Taken::Noted => "仅记录了插帧输入",
+            Taken::No(why) => why,
         }
+    };
+    let series_s = crate::console::current() == crate::console::Console::SeriesS;
+    if !guest_dispatch_fits(series_s, &created, &up, &d) {
+        once!(warn, ?why, render = ?up.camera.render, output = ?up.camera.output,
+            "宿主未接管，实际尺寸不支持游戏自带 FidelityFX；拒绝越界调度。请关闭宿主升频并重新启动，以使用游戏原始渲染路径");
+        return PARAMETER;
     }
+    streamline::forwarded();
+    refused(why);
+    let code = if pc && pc::remove(handle) {
+        // Sticky fallback for this context. Histories are backend-private: the guest
+        // must not sample the history from its last frame before the host took over.
+        // Preserve the caller's whole chain while changing only its temporal reset.
+        let reset = unsafe { &raw mut (*asked.cast::<DispatchUpscale>()).reset };
+        unsafe { reset.write(1) };
+        let code = own();
+        unsafe { reset.write(d.reset) };
+        code
+    } else { own() };
+    if pc && code == OK { streamline::note_pc_inputs(&up); }
+    code
+}
+
+/// Shipping shader tables cover 720p → 1080p; a legacy 1080p *allocation*
+/// alone does not establish that the dispatch is safe. Check the actual inputs.
+fn guest_dispatch_fits(series_s: bool, created: &Created, up: &Upscale, desc: &DispatchUpscale) -> bool {
+    let covers = |i: usize, required: [u32; 2]| {
+        let r = desc.resources[i];
+        let actual = [r.description[2], r.description[3]];
+        // The legacy allocation may cover 1080p even for the fixed 720p dispatch;
+        // do not assume that arbitrary larger allocations have compatible shader tables.
+        !r.resource.is_null() && (actual == required || actual == SHIPPING_MAX_OUTPUT)
+    };
+    series_s && !created.clamped && created.max_output == SHIPPING_MAX_OUTPUT
+        && matches!(created.max_render, SHIPPING_MAX_RENDER | SHIPPING_MAX_OUTPUT)
+        && up.camera.render == SHIPPING_MAX_RENDER && up.camera.output == SHIPPING_MAX_OUTPUT
+        && covers(streamline::COLOUR, SHIPPING_MAX_RENDER) && covers(streamline::DEPTH, SHIPPING_MAX_RENDER)
+        && covers(streamline::MOTION, up.camera.motion_size()) && covers(streamline::OUTPUT, SHIPPING_MAX_OUTPUT)
+        && [streamline::REACTIVE, 5].into_iter().all(|i| desc.resources[i].resource.is_null() || covers(i, SHIPPING_MAX_RENDER))
 }
 
 /// Each reason the title's own upscaling ran instead, once.
@@ -338,7 +382,7 @@ fn refused(why: &'static str) {
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&why) {
         seen.push(why);
-        tracing::warn!("FidelityFX: the title's own upscaling runs: {why}");
+        tracing::warn!("FidelityFX：{why}；使用已验证尺寸的游戏自带升频");
     }
 }
 
@@ -417,7 +461,7 @@ mod tests {
         Resource { resource: at as *mut c_void, description: [1, 10, 2560, 1440, 1, 1, 0, 0], state }
     }
 
-    fn dispatch(output: [u32; 2]) -> DispatchUpscale {
+    pub(super) fn dispatch(output: [u32; 2]) -> DispatchUpscale {
         DispatchUpscale {
             header: Header { kind: DISPATCH_UPSCALE, next: null_mut() },
             list: 0x1000 as *mut c_void,
@@ -476,6 +520,27 @@ mod tests {
         assert_eq!(shipping_sizes([2560, 1440], [2560, 1440]), shipping);
         assert_eq!(shipping_sizes([1280, 720], [2560, 1440]), shipping);
         assert_eq!(shipping_sizes([1280, 720], [1920, 1080]), None);
+    }
+
+    #[test]
+    fn fallback_needs_real_series_s_render_output_and_inputs() {
+        let c = Created { max_render: SHIPPING_MAX_OUTPUT, max_output: SHIPPING_MAX_OUTPUT, flags: 0, clamped: false };
+        let fits = |d: &DispatchUpscale, series_s: bool, c: &Created| guest_dispatch_fits(series_s, c, &upscale(d, c, 1), d);
+        let mut d = dispatch([0, 0]); // the context's maximum output
+        d.render_size = SHIPPING_MAX_RENDER;
+        for r in &mut d.resources { r.description[2..4].copy_from_slice(&SHIPPING_MAX_RENDER); }
+        d.resources[streamline::OUTPUT].description[2..4].copy_from_slice(&SHIPPING_MAX_OUTPUT);
+        assert!(fits(&d, true, &c));
+        assert!(!fits(&d, false, &c));
+        assert!(!fits(&d, true, &Created { clamped: true, ..c }));
+        d.resources[streamline::DEPTH].description[3] = 1;
+        assert!(!fits(&d, true, &c));
+        d.resources[streamline::DEPTH].description[3] = 720;
+        d.render_size = [960, 540];
+        assert!(!fits(&d, true, &c));
+        d.render_size = SHIPPING_MAX_RENDER;
+        d.upscale_size = [3840, 2160];
+        assert!(!fits(&d, true, &c));
     }
 
     struct Fixed;

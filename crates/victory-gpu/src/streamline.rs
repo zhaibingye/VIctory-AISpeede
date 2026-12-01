@@ -36,6 +36,8 @@
 
 pub(crate) mod abi;
 pub mod plan;
+mod pc_host;
+pub use pc_host::{PcTexture, host_upscale_device, note_pc_inputs, record_host_upscale, verify_amd_signature};
 
 pub use plan::Mode;
 
