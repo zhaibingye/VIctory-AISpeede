@@ -1,8 +1,8 @@
 # DLSS and DLSS Frame Generation (NVIDIA Streamline)
 
-This upstream technical note includes historical Series X observations. The current launcher supports Series S only; the Series X launch recipes below no longer apply.
+This upstream technical note includes historical Series X observations. The development launcher defaults to Series S; choose Series X with `--console series-x`. The published `.26` remains Series S only. Treat the hardware results and launch examples below as historical. The published `.26` defaults both features off. In the current development launcher a clean profile selects the in-engine upscaler automatically (quality); frame generation remains off unless requested. Each backend can be selected independently. Saved choices are still read. See the [launcher overview](../README.md) for the defaults on this branch.
 
-Two switches, both off by default for direct `victory run`:
+Two engine switches, both off when unset:
 
 - `VICTORY_DLSS=1`: DLSS Super Resolution does the title's FidelityFX upscaling
   (its `ffxDispatch`), from the same colour, depth, motion vectors, exposure and
@@ -12,9 +12,7 @@ Two switches, both off by default for direct `victory run`:
   and motion vectors of the last upscaling submitted before the present.
 
 Nothing NVIDIA ships is in this repository. The library is loaded at run time
-from a folder you name; if anything is missing (the folder, a signature, a
-feature on this GPU, the device hand-over), the log says what, and the title's
-own upscaling and our plain present run as before.
+from the configured folder. In automatic mode, unavailable NVIDIA features fall back independently to the corresponding AMD provider where available. If neither can run, retain the native game path and ordinary presents rather than reporting a generated frame.
 
 ## Setup
 
@@ -34,7 +32,7 @@ own upscaling and our plain present run as before.
    `%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64`. For a manual SDK
    or a custom installation set `VICTORY_STREAMLINE_DIR` to the actual DLL
    directory (not its parent). On a normal launch only a requested feature
-   can prompt for missing components; declining continues without them.
+   can prompt for missing components; declining continues without them. The current installer tries the pinned official archive, then gh-proxy.com once on failure, with the same integrity checks. See [AMD runtime staging](fidelityfx-runtime.md).
 3. Check the PC without the title (a few seconds):
    - `victory upscaler-check`: Streamline loads, and what this GPU supports.
    - `victory upscaler-check --device`: the host device is made and handed over

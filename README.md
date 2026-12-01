@@ -1,8 +1,12 @@
 # VIctory-AISpeed · 架构开发树
 
-当前开发版 `play`、双击和 `run --execute` 默认 Series S；用 `--console series-x` 显式切换到 Series X。正常入口也读取 F1 保存的主机档位，显式参数优先。没有旧设置时 BVH、DLSS 和帧生成仍默认关闭。本树延续 VIctory-AISpeed 的原有开发，不以 NVIDIA Release 整树替换。
+当前开发版 `play`、双击和 `run --execute` 默认 Series S；用 `--console series-x` 显式切换到 Series X。正常入口也读取 F1 保存的主机档位，显式参数优先。没有旧设置时，超分默认自动（质量档），帧生成和 BVH 光追默认关闭。本树延续 VIctory-AISpeed 的原有开发，不以 NVIDIA Release 整树替换。
 
-DLSS 和帧生成都关闭时不会检查或下载 NVIDIA 组件。启用后才检查，也可手动运行 `victory get-dlss`；默认安装与读取目录均为 `%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64`，可用 `VICTORY_STREAMLINE_DIR` 指定其他 DLL 目录。F1 菜单默认简体中文，首行“语言 / Language”可即时切换，保存后供下次启动使用。
+超分替代游戏从内部渲染尺寸重建到输出尺寸的那一次调用，不在 Present 时再放大画面。`--upscaler auto|dlss|fsr|off` 选择超分后端；帧生成独立选择，例如 `--framegen 2 --fg-type fsr`。自动模式按实际渲染卡分别选择：支持的功能优先用 NVIDIA，不可用时尝试对应的 FSR。生成帧不计入游戏实际渲染帧数。
+
+只有请求的 NVIDIA 功能受支持且缺组件时才询问下载；同意后先试官方 GitHub，失败时经 `https://gh-proxy.com/` 重试一次，校验不变。手选 FSR 不会为该功能下载 NVIDIA 组件。NVIDIA DLL 默认安装和读取目录是 `%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64`，也可用 `VICTORY_STREAMLINE_DIR` 指定。移动 EXE 时请一并复制其旁边的 [`fidelityfx/` 运行库与许可](docs/fidelityfx-runtime.md)。
+
+F1 菜单默认简体中文，首行“语言 / Language”可即时切换，保存后供下次启动使用。
 
 ## 旧 fork 的历史说明（不代表本树的默认设置）
 
