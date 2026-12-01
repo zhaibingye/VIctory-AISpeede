@@ -2,7 +2,13 @@
 
 普通发布包和诊断包分开。公开附件与构建目录不是同一回事：发布只用指定版本的普通构建，不从包含存档、缓存和日志的运行目录打包。未经用户授权不发布、替换或下架。
 
-## 当前下载：beta.0.1.26
+## 当前下载：beta.0.1.27
+
+- [GitHub 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.27-beta) · [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.27-beta/Victory-AISpeed-XSS-beta.0.1.27-windows-x64.zip) · [ZIP 校验文件](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.27-beta/SHA256SUMS.txt)。
+- 构建来源为合并后的主线，按 `v0.1.27-beta` 与包内 `build-info.txt` 追溯精确提交。普通 Windows x64 release；不覆盖旧版或设为 Latest。见[本版改动与限制](release-0.1.27.md)。
+- ZIP 只含启动器、文档、校验清单和 EXE 旁已核验的 AMD DX12 运行库及许可证，不含游戏、NVIDIA DLL、存档或本机测试文件。
+
+## 上一预发布：beta.0.1.26
 
 - [GitHub 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.26-beta) · [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.26-beta/Victory-AISpeed-XSS-beta.0.1.26-windows-x64.zip) · [ZIP 校验文件](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.26-beta/SHA256SUMS.txt)。未设为 Latest；旧发布保留。
 - **源码标签** `v0.1.26-beta` → `021f32b32c875a2dc126fd9fcd5faaef4168c81e`（`arch/xss-buffer-sync`）。普通 Release：`cargo build --locked --offline --target x86_64-pc-windows-msvc --release -p victory --features blake3/pure`。公开 `main@dee46e34` 只更新下载教程，本地开发主线未推送。

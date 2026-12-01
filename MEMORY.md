@@ -4,6 +4,8 @@
 
 ## 当前状态与接续顺序
 
+- **.27 以合并后的 main 为源码线**：保留公开 main 的历史，整合 BVH 实验分支、游戏内超分与独立帧生成。下文针对 .26 及更早版本的开关和发布分支均是历史记录。当前包见[发布记录](docs/releases.md)；BVH 组合仍需显式选择。
+
 - **默认改回 Series S，保留 Series X。** `--console series-x` 或 F1 可切换，显式参数优先；默认关 BVH 不变。按要求未重测。此前架构线 `f1233529` 恢复 XSX 时，双方各一次冷 `run`：本项目看到宿舍和教学提示，稳态镜头 2.4 FPS、未验操控；NVIDIA `.03` 在约 +226.5 s 因主机命令列表关闭 `E_OUTOFMEMORY` 自行退出，未对齐场景。[实测与限制](docs/series-x-restore.md)。不回填 `.26` 发布包。
 - **保留现有代码，只改变参考与对照。** 继续在 `main`／`arch/xss-buffer-sync` 上开发，从 VIctory-NVIDIA 择取修复和优化，不换基座。曾直接从 NVIDIA 建立的 `依赖/xss-nvidia-series-s` 已归档，不是产品线。正式发布仍作对照，双方默认关 BVH；`v2026.11.30.03@e1251c31` 官方 EXE 冷 `run` 与 `play` 都未显示宿舍，日志报 PSO 被内存保护机制推迟；`.26` `run` 实控、`play` 见同宿舍，不能做同场景性能或资源排名。见[发布对照](docs/nvidia-release-baseline.md)。
 - **先读清发布运行链。** [`.26` 运行架构](docs/xss-runtime-architecture.md)按实际源码串联原生 x86-64 PE 加载、HLE 接口、D3D12.X 命令重建、GFX10→DXIL、GPU 内存同步与 DXGI 送显。下一步先追真实帧的一份缓冲和一处材质，不根据旧 VNME 或夹具假定生产路径。

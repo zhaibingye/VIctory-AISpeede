@@ -1,17 +1,17 @@
 # VIctory：Xbox Series X / Series S
 
-当前开发版默认 Xbox Series S（XSS），保留 Series X（XSX）供选择。开发延续现有 `main` 和 `arch/xss-buffer-sync`。以 [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) 为主要源码参考，择取经过验证的改动合入本项目，不更换代码基座或项目历史。`beta.0.1.26` 在非 BVH 路线上默认按需分块上传，降低上传缓冲内存占用，并修正支持设备的各向异性点 mip 过滤。已在 Windows、16 GB RAM、RTX 3060 Laptop（6 GB 独显）上用发布包冷缓存 `play` 进入宿舍并验证转镜头和移动。**仍有过场黑屏、局部材质异常和开启 BVH 后内存不足的问题；这是预发布，不代表全流程稳定。**
+当前开发版默认 Xbox Series S（XSS），保留 Series X（XSX）供选择。开发延续现有 `main` 和 `arch/xss-buffer-sync`。以 [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) 为主要源码参考，择取经过验证的改动合入本项目，不更换代码基座或项目历史。`beta.0.1.27` 将通过宿舍操控验证的 BVH 实验路线、游戏内 DLSS／FSR 超分、独立帧生成和中英文 F1 菜单整合到主线。**这是预发布：过场可能黑屏，局部材质可能异常，BVH 高压场景仍可能卡顿或退出。**
 
 ## 快速开始
 
-1. 打开 [beta.0.1.26 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.26-beta)，下载 Windows x64 的 ZIP 并解压。不要下载页面自动生成的 `Source code` 来当启动器。
+1. 打开 [beta.0.1.27 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.27-beta)，下载 Windows x64 的 ZIP 并解压。不要下载页面自动生成的 `Source code` 来当启动器。
 2. 准备自己合法持有的 Xbox Series 版游戏（本次测试的是 `v1.0.2.1`）。在解压目录打开 PowerShell，替换下面的游戏入口路径后运行：
 
    ```powershell
-   .\victory.exe play "D:\你的游戏目录\game_scarlett_master.exe" --dlss off --no-framegen-ready --set VICTORY_BVH_BUILDER=0
+   .\victory.exe play "D:\你的游戏目录\game_scarlett_master.exe"
    ```
 
-3. 出现账户提示后按画面提示确认。也可以把 `victory.exe` 和 `Play-VIctory.cmd` 放在游戏入口旁，双击 `Play-VIctory.cmd` 启动。
+3. 出现账户提示后按画面提示确认。也可以把解压后的 `victory.exe`、`Play-VIctory.cmd` 和整个 `fidelityfx` 目录放在游戏入口旁，双击 `Play-VIctory.cmd`。自选 BVH 完整组合见[本版使用说明](docs/release-0.1.27.md#bvh-实验与默认路线分开)。
 
 **旧 `.26` 发布包仍是 Series S。** 当前开发版 `play`、普通 `run --execute` 和双击默认 Series S；可用 `--console series-x` 或 F1 的主机档位选择 Series X。已有 F1 选择保留，显式参数优先。新的开发版在没有旧设置时，超分默认为自动（质量档），帧生成和 BVH 光追仍关闭。已发布的 `.26` 不变。开启 BVH 后加载仍可能内存不足。包中不含游戏或存档；更新前建议备份 `%LOCALAPPDATA%\victory`，不必删除旧缓存或存档。
 
