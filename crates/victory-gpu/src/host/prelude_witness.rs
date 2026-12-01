@@ -51,6 +51,7 @@ pub(super) struct Context {
     pub(super) submission: u64,
     pub(super) list_index: usize,
     pub(super) native_list: usize,
+    pub(super) parent_member: Option<(usize, usize)>,
     pub(super) direct_target: u64,
     pub(super) direct_completed: u64,
     pub(super) uploads: usize,
@@ -114,7 +115,16 @@ fn inspect(index: usize, value: &D3D12_RESOURCE_BARRIER) -> Row {
     row
 }
 
+pub(super) fn single() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PRELUDE_SINGLE"))
+}
+
 impl Context {
+    pub(super) fn member(self, index: usize, total: usize) -> Self {
+        Self { parent_member: Some((index, total)), ..self }
+    }
+
     pub(super) fn at<R>(self, phase: Phase, batch: &[D3D12_RESOURCE_BARRIER], owner: impl Fn(usize) -> Option<Owner>, call: impl FnOnce() -> R) -> R {
         let mut active = Active {
             phase, context: self, rows: [Row::default(); ROWS], total: batch.len(), stored: 0,
@@ -155,6 +165,9 @@ pub fn append(out: &mut String) {
     let _ = writeln!(out, "  state prelude: active={:?} frame={} submission={} list_index={} native_list={:#x} last_direct_signal={} direct_completed={} states={} twins={} uploads={} batch={} stored={} suspect_state={} discontinuities={} owner_unknown={}",
         active.phase, c.frame, c.submission, c.list_index, c.native_list, c.direct_target, c.direct_completed,
         c.states, c.twins, c.uploads, active.total, active.stored, active.invalid, active.discontinuous, active.no_owner);
+    if let Some((index, total)) = c.parent_member {
+        let _ = writeln!(out, "    isolated barrier member {index} of {total} (zero based)");
+    }
     for row in &active.rows[..active.stored] {
         let _ = writeln!(out, "    barrier #{} kind={} flags={:#x} native={:#x} alias_before={:#x} sub={} states={:#x}->{:#x}",
             row.index, row.kind, row.flags, row.resource, row.alias_before, row.subresource, row.before, row.after);
@@ -171,7 +184,7 @@ mod tests {
 
     #[test]
     fn active_prelude_note_only_reports_the_call_on_this_thread() {
-        let c = Context { frame: 10, submission: 30, list_index: 1, native_list: 42,
+        let c = Context { frame: 10, submission: 30, list_index: 1, native_list: 42, parent_member: None,
             direct_target: 29, direct_completed: 28, uploads: 0, twins: 0, states: 1 };
         let value = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
             Anonymous: D3D12_RESOURCE_BARRIER_0 { Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {

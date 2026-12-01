@@ -1370,6 +1370,34 @@ pub(crate) struct HostList {
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
+/// Buffers implicitly promoted to COPY_DEST inside an ExecuteCommandLists
+/// batch do not decay until that batch ends. The compare uses them as root
+/// SRVs, and its UAV ordering barrier alone cannot change this state.
+fn compare_own_execute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_COMPARE_OWN_EXECUTE"))
+}
+
+fn compare_groups<T>(group: &[T], base: usize, at: Option<usize>) -> impl Iterator<Item = &[T]> {
+    let n = at.and_then(|at| at.checked_sub(base))
+        .filter(|&n| n > 0 && n < group.len()).unwrap_or(group.len());
+    let (a, b) = group.split_at(n);
+    [a, b].into_iter().filter(|s| !s.is_empty())
+}
+
+#[test]
+fn compare_groups_keep_existing_cuts_and_all_lists_in_order() {
+    fn parts(offset: usize, c: Option<usize>) -> Vec<Vec<u32>> {
+        compare_groups(&[2, 3, 4], offset, c).map(|part| part.to_vec()).collect()
+    }
+    assert_eq!(parts(2, Some(4)), [vec![2, 3], vec![4]]);
+    assert_eq!(parts(2, Some(3)), [vec![2], vec![3, 4]]);
+    for at in [Some(1), Some(2), Some(5), Some(7), None] {
+        assert_eq!(parts(2, at), [vec![2, 3, 4]]);
+    }
+    assert_eq!(compare_groups::<u32>(&[], 0, Some(0)).count(), 0);
+}
+
 /// Whether the new host list each of the title's lists gets when it is
 /// submitted is left open for the title's next reset ([`HostList::leave_open`];
 /// `VICTORY_FRESH_OPEN=0`: closed at once and reset again, as before). What
@@ -6148,7 +6176,12 @@ impl Host {
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
         }
-        if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
+        let check = card.as_ref().and_then(|c| c.check.clone());
+        let compare_first = check.as_ref().filter(|_| compare_own_execute()).map(|_| lists.len());
+        // Existing optional timing lists are prepended later. The distance
+        // from the final title list to the compare stays the same.
+        let title_end_from_first = compare_first.map(|at| at - firsts.last().copied().unwrap_or(0));
+        if let Some(check) = check {
             lists.push(Some(check));
         }
         split.part(4);
@@ -6183,12 +6216,16 @@ impl Host {
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
-            let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
-            // SAFETY: closed lists; the fence is ours.
+            let cuts = parts.iter().filter_map(|&n| firsts.get(n).copied());
+            let compare_at = title_end_from_first.map(|n| firsts.last().copied().unwrap_or(0) + n);
+            // SAFETY: closed lists on one Direct queue. The same signal covers
+            // both the game and its subsequent compare, with no added CPU wait.
             let signalled = unsafe {
                 let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
+                for to in cuts.chain([lists.len()]) {
+                    for group in compare_groups(&lists[from..to], from, compare_at) {
+                        self.queue.ExecuteCommandLists(group);
+                    }
                     from = to;
                 }
                 self.queue.Signal(&self.fence, *submitted)
@@ -6238,12 +6275,19 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         submitting(2, runs.len());
+        let compare_at = title_end_from_first.map(|n| firsts.last().copied().unwrap_or(0) + n);
+        // With per-list timing, groups start at firsts[0], after optional
+        // instrumentation. Otherwise this is just one group starting at zero.
+        let mut group_base = lists.len() - groups.iter().map(|g| g.len()).sum::<usize>();
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                self.queue.ExecuteCommandLists(group);
+                for part in compare_groups(group, group_base, compare_at) {
+                    self.queue.ExecuteCommandLists(part);
+                }
+                group_base += group.len();
                 self.card_sent();
                 let waited = self
                     .queue
@@ -7350,6 +7394,7 @@ impl HostList {
             submission,
             list_index,
             native_list: list.as_raw() as usize,
+            parent_member: None,
             direct_target,
             // SAFETY: a plain query on the same Direct fence as submit().
             direct_completed: unsafe { device_host.fence.GetCompletedValue() },
@@ -7387,7 +7432,16 @@ impl HostList {
             // still retain each resource in this call. Witnessing adds no ref.
             let call = || unsafe { list.ResourceBarrier(batch) };
             if let Some(witness) = witness {
-                witness.at(phase, batch, owner, call);
+                if prelude_witness::single() {
+                    // Diagnostic only: isolate one of the original batch members.
+                    // Keep their ordering and all transitions; record the parent index.
+                    for (i, barrier) in batch.iter().enumerate() {
+                        let one = std::slice::from_ref(barrier);
+                        witness.member(i, batch.len()).at(phase, one, owner, || unsafe { list.ResourceBarrier(one) });
+                    }
+                } else {
+                    witness.at(phase, batch, owner, call);
+                }
             } else {
                 call();
             }
