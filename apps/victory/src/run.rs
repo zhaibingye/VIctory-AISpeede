@@ -22,8 +22,8 @@ fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()>
         return Ok(());
     }
     anyhow::bail!(
-        "this CPU does not support AVX2, which Xbox Series titles require; \
-         set {SKIP_CPU_CHECK_ENV}=1 to bypass this check (for example under CPU emulation such as Intel SDE)"
+        "当前 CPU 不支持 Xbox Series 游戏所需的 AVX2 指令集。\
+         若正使用 Intel SDE 等 CPU 模拟器，可设置 {SKIP_CPU_CHECK_ENV}=1 跳过检查。"
     );
 }
 
@@ -50,15 +50,28 @@ pub fn run(exe: &Path, unimplemented: Unimplemented, strict: bool, execute: bool
     }
     let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
-    anyhow::ensure!(!native_1440p || console == ConsoleModel::SeriesX, "1440p output needs the Series X profile");
+    anyhow::ensure!(
+        !native_1440p || console == ConsoleModel::SeriesX,
+        "1440p 输出需要 Series X 档位。请使用 --console series-x，或关闭 VICTORY_NATIVE_1440P 和 VICTORY_RENDER_1080P。"
+    );
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
-    let cfg = victory_core::Config::load()?;
+    let cfg = victory_core::Config::load().context("无法读取启动配置；请检查 victory.toml 和 VICTORY_CONFIG 等路径设置")?;
+    let cache_dir = |sub: &str| {
+        cfg.cache_subdir(sub)
+            .with_context(|| format!("无法准备缓存目录：{}", cfg.cache_dir.join(sub).display()))
+    };
+    let data_dir = |sub: &str| {
+        cfg.data_subdir(sub)
+            .with_context(|| format!("无法准备游戏数据目录：{}", cfg.data_dir.join(sub).display()))
+    };
     // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`): Streamline
     // is loaded before anything of the title or the host GPU, and fails soft;
     // only if it offers one of them does the title render through its
     // FidelityFX path, which DLSS takes over (`native_1440p::prepare_upscaler`).
-    let asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
+    let asked = victory_hle::streamline::Asked::from_env()
+        .map_err(anyhow::Error::msg)
+        .context("DLSS 或帧生成的启动设置无效")?;
     let available = victory_hle::streamline::init(&asked);
     // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline), for DLSS comparisons.
@@ -70,13 +83,14 @@ pub fn run(exe: &Path, unimplemented: Unimplemented, strict: bool, execute: bool
     if asked.any() {
         println!(
             "upscaling      DLSS {}, frame generation {}{}",
-            if available.dlss { "on" } else if asked.dlss { "asked, not available" } else { "off" },
-            if available.framegen { "on" } else if asked.framegen { "asked, not available" } else { "off" },
+            if available.dlss { "on" } else if asked.dlss { "已请求但不可用" } else { "off" },
+            if available.framegen { "on" } else if asked.framegen { "已请求但不可用" } else { "off" },
             upscaler.map(|m| format!(", scene at the {} scale ({})", m.name(), m.scale())).unwrap_or_default()
         );
     }
-    let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let mut prepared = victory_loader::prepare(&original)?;
+    let original = std::fs::read(exe).with_context(|| format!("无法读取游戏入口文件：{}", exe.display()))?;
+    let mut prepared = victory_loader::prepare(&original)
+        .with_context(|| format!("无法解析或准备游戏映像，请确认这是 Xbox Series 版游戏入口：{}", exe.display()))?;
     let hash = prepared.original_hash.to_hex();
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
@@ -88,7 +102,8 @@ pub fn run(exe: &Path, unimplemented: Unimplemented, strict: bool, execute: bool
         if render_1080p && upscaler.is_some() {
             println!("display        VICTORY_RENDER_1080P is left out: VICTORY_DLSS_MODE sets the scene's size");
         }
-        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())?;
+        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())
+            .with_context(|| format!("无法为此游戏映像启用 1440p 输出：{}", exe.display()))?;
         let (out_w, out_h) = (native_1440p::WIDTH, native_1440p::HEIGHT);
         // SAFETY: the display mode and draw path read these only once the title starts.
         unsafe {
@@ -104,7 +119,7 @@ pub fn run(exe: &Path, unimplemented: Unimplemented, strict: bool, execute: bool
                     format!("images/native-1440p-upscaler-{}-sdr", mode.name())
                 }
                 Err(e) => {
-                    println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
+                    println!("upscaling      未能启用游戏的 FidelityFX 路径，将继续加载：{e:#}");
                     println!("display        {out_w}x{out_h} SDR, scene {w}x{h}");
                     "images/native-1440p-sdr".to_owned()
                 }
@@ -113,23 +128,24 @@ pub fn run(exe: &Path, unimplemented: Unimplemented, strict: bool, execute: bool
             println!("display        {out_w}x{out_h} SDR, scene {w}x{h}");
             if render_1080p { "images/1080p-to-1440p-sdr" } else { "images/native-1440p-sdr" }.to_owned()
         };
-        cfg.cache_subdir(&dir)?
+        cache_dir(&dir)?
     } else if let Some(mode) = upscaler {
         match native_1440p::prepare_upscaler(&mut prepared, mode) {
             Ok(()) => {
                 println!("display        the title's output, scene at {} of it through its FidelityFX path ({})", mode.scale(), mode.name());
-                cfg.cache_subdir(&format!("images/upscaler-{}", mode.name()))?
+                cache_dir(&format!("images/upscaler-{}", mode.name()))?
             }
             Err(e) => {
-                println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
-                cfg.cache_subdir("images")?
+                println!("upscaling      未能启用游戏的 FidelityFX 路径，将继续加载：{e:#}");
+                cache_dir("images")?
             }
         }
     } else {
-        cfg.cache_subdir("images")?
+        cache_dir("images")?
     };
-    victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    let image = victory_loader::load(&prepared, &images)?;
+    victory_hle::modules::d3d12x::use_shader_cache(cache_dir("shaders")?);
+    let image = victory_loader::load(&prepared, &images)
+        .with_context(|| format!("无法加载游戏映像：{}（映像缓存目录：{}）", exe.display(), images.display()))?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -155,7 +171,7 @@ pub fn run(exe: &Path, unimplemented: Unimplemented, strict: bool, execute: bool
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = victory_hle::runtime::Title::from_manifest(&manifest);
-    let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
+    let storage = data_dir(&format!("{:08X}/storage", title.id))?;
     println!(
         "title          {:08X}, storage {} ({} MB)",
         title.id,
@@ -164,12 +180,13 @@ pub fn run(exe: &Path, unimplemented: Unimplemented, strict: bool, execute: bool
     );
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     victory_hle::modules::files::mount_at('G', title_dir);
-    let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
+    let temp = data_dir(&format!("{:08X}/temp", title.id))?;
     victory_hle::modules::files::mount_at('T', &temp);
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
     victory_hle::console::set(console.into());
     println!("console        {}", victory_hle::console::current().name());
-    let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
+    let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)
+        .with_context(|| format!("无法加载游戏目录中的依赖 DLL：{}", title_dir.display()))?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
         victory_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
@@ -184,21 +201,17 @@ pub fn run(exe: &Path, unimplemented: Unimplemented, strict: bool, execute: bool
     let absent = absent_title_dlls(&imported, &mapped, &wanted);
     if !absent.is_empty() {
         let message = format!(
-            "{} not in {}, and neither the host nor VIctory provides {}: the package is \
-             incomplete; copy every file of the package next to the executable",
-            absent.join(", "),
+            "目录“{}”中缺少游戏所需的 DLL：{}。系统和 VIctory 均不提供这些文件，请从自己的完整游戏包中补齐。",
             title_dir.display(),
-            if absent.len() == 1 { "it" } else { "them" },
+            absent.join(", "),
         );
-        println!("missing dlls   {message}");
         // None of their imports can be bound, so the title stops at its first
         // call into one (the title 1.0.2.1 at +0x2237178 during
         // System Init, #930) with nothing saying why. Stubs only if asked for.
         if execute && matches!(unimplemented, Unimplemented::Trap) {
-            anyhow::bail!(
-                "the title's own DLLs are missing: {message} (`--unimplemented zero` runs it anyway)"
-            );
+            anyhow::bail!("{message}（仅用于诊断：run --unimplemented zero 可尝试继续，但不能补全缺失的功能。）");
         }
+        println!("missing dlls   {message}");
     }
 
     let policy = match unimplemented {
@@ -226,13 +239,17 @@ pub fn run(exe: &Path, unimplemented: Unimplemented, strict: bool, execute: bool
         }
     };
     for (name, dll) in &dlls {
-        show(name, dll.bind_imports(&with_dlls, policy)?);
+        let report = dll.bind_imports(&with_dlls, policy)
+            .with_context(|| format!("无法为游戏 DLL 绑定导入函数：{}", title_dir.join(name).display()))?;
+        show(name, report);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     // The title's FidelityFX calls go through ours when DLSS or frame
     // generation is on (bound as before otherwise).
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
-    show(&exe_name, image.bind_imports(&interposed, policy)?);
+    let report = image.bind_imports(&interposed, policy)
+        .with_context(|| format!("无法为游戏入口绑定导入函数：{}", exe.display()))?;
+    show(&exe_name, report);
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
@@ -262,7 +279,7 @@ pub fn run(exe: &Path, unimplemented: Unimplemented, strict: bool, execute: bool
         }
     }
     if !execute {
-        println!("not executing (pass --execute to start the title)");
+        println!("加载检查完成，未执行游戏。若要启动，请添加 --execute。");
         return Ok(());
     }
     victory_loader::report_crashes();
@@ -282,11 +299,13 @@ pub fn run(exe: &Path, unimplemented: Unimplemented, strict: bool, execute: bool
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
     // SAFETY: imports are bound; from here on we run title code.
-    let main = unsafe { Arc::new(image).spawn_main(dlls)? };
+    let main = unsafe { Arc::new(image).spawn_main(dlls) }
+        .with_context(|| format!("无法启动游戏主线程：{}", exe.display()))?;
     let code = main
         .join()
-        .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
-    println!("title exited with {code}");
+        .map_err(|_| anyhow::anyhow!("游戏主线程异常终止：{}", exe.display()))?
+        .with_context(|| format!("初始化或执行游戏失败：{}", exe.display()))?;
+    println!("游戏已退出，退出码：{code}（0x{code:08X}）");
     Ok(())
 }
 
@@ -479,7 +498,8 @@ impl LateDlls {
                     &self.title_dir,
                     &self.cache_dir,
                     &wanted,
-                )?;
+                )
+                .with_context(|| format!("无法动态加载游戏 DLL：{}", self.title_dir.join(file).display()))?;
                 let hle = victory_hle::HleResolver::new(self.host.clone());
                 let old = victory_loader::WithTitleDlls {
                     inner: &hle,
@@ -497,7 +517,9 @@ impl LateDlls {
                         "title dll      {name} at {:#x} (loaded by the title)",
                         dll.base()
                     );
-                    show(name, dll.bind_imports(&resolver, self.policy)?);
+                    let report = dll.bind_imports(&resolver, self.policy)
+                        .with_context(|| format!("无法为动态加载的 DLL 绑定导入函数：{name}"))?;
+                    show(name, report);
                     set_image_path(dll.base(), &self.title_dir.join(name));
                 }
                 // Visible before their `DllMain`s run, which may load more.
@@ -509,7 +531,7 @@ impl LateDlls {
                 let attached = unsafe { dll.attach() };
                 attached
                     .err()
-                    .map(|e| (i, e.context(format!("attaching {name}"))))
+                    .map(|e| (i, e.context(format!("初始化 DLL 失败：{name}"))))
             });
             let Some((i, error)) = failed else {
                 return Ok(new.last().map(|(_, dll)| dll.base()));
@@ -667,5 +689,5 @@ mod cpu_check_tests {
 
 #[cfg(not(windows))]
 pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: ConsoleModel) -> Result<()> {
-    anyhow::bail!("running titles requires Windows")
+    anyhow::bail!("加载和执行 Xbox Series 游戏需要 Windows。")
 }

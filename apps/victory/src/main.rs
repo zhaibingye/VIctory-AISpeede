@@ -11,11 +11,13 @@ mod play;
 mod replay;
 mod run;
 mod shader;
+mod startup;
 mod translate;
 #[cfg(windows)]
 mod warm;
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -238,34 +240,53 @@ enum Unimplemented {
     Zero,
 }
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if std::env::var_os("VICTORY_AUDIO_CAPTURE").is_some() {
         victory_core::logging::init("info");
         if victory_hle::modules::audio::capture::child() {
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
     }
     // Started with nothing after its name (a double click): play.
-    let bare = std::env::args_os().len() == 1;
-    let cli = if bare && cfg!(windows) { Cli::parse_from(["victory", "play"]) } else { Cli::parse() };
+    let mut args: Vec<_> = std::env::args_os().collect();
+    let bare = args.len() == 1;
+    if bare && cfg!(windows) {
+        args.push("play".into());
+    }
+    let cli = Cli::try_parse_from(&args).unwrap_or_else(|err| {
+        startup::exit_cli(err, args.get(1).and_then(|s| s.to_str()))
+    });
+    let failure = match &cli.command {
+        #[cfg(windows)]
+        Command::Play(_) => Some("游戏启动失败"),
+        Command::Run { execute: true, .. } => Some("游戏启动失败"),
+        Command::Run { execute: false, .. } => Some("游戏加载检查失败"),
+        _ => None,
+    };
+    match (dispatch(cli), failure) {
+        (Err(err), Some(label)) => {
+            // Preserve the entire cause chain (paths, OS errors and HRESULTs).
+            eprintln!("{label}：{err:#}");
+            #[cfg(windows)]
+            if bare {
+                play::hold_window();
+            }
+            Ok(ExitCode::FAILURE)
+        }
+        (result, _) => result.map(|()| ExitCode::SUCCESS),
+    }
+}
+
+fn dispatch(cli: Cli) -> Result<()> {
     // Normal launches apply the same settings and name their log before
     // logging starts. Bind-only and the explicit diagnostic bypass do not.
     #[cfg(windows)]
     if let Command::Play(options) = &cli.command {
-        let done = play::prepare(options.exe.as_deref(), &options.graphics, options.console.selected(), true)
-            .and_then(|(exe, console)| {
-                victory_core::logging::init("info");
-                run::run(&exe, Unimplemented::Trap, false, true, console)
-            });
-        if let Err(e) = &done
-            && bare
-        {
-            eprintln!("Error: {e:#}");
-            play::hold_window();
-        }
-        return done;
+        let (exe, console) = play::prepare(options.exe.as_deref(), &options.graphics, options.console.selected(), true)?;
+        victory_core::logging::init("info");
+        return run::run(&exe, Unimplemented::Trap, false, true, console);
     }
     #[cfg(windows)]
     let prepared = match &cli.command {
@@ -274,8 +295,10 @@ fn main() -> Result<()> {
                 let restart = !strict && matches!(unimplemented, Unimplemented::Trap) && title_args.is_empty();
                 Some(play::prepare(Some(exe), graphics, console.selected(), restart)?)
             } else {
-                anyhow::ensure!(*graphics == play::LaunchOptions::default(),
-                    "graphics options require run --execute without --engine-defaults");
+                anyhow::ensure!(
+                    *graphics == play::LaunchOptions::default(),
+                    "--set 和图形选项只能用于 play 或 run --execute，不能与 --engine-defaults 同时使用。"
+                );
                 None
             }
         }
