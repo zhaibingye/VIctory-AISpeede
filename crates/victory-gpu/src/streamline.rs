@@ -104,7 +104,10 @@ impl Asked {
         let on = |name: &str| var(name).is_some_and(|v| v.trim() == "1");
         let dlss = on("VICTORY_DLSS");
         let framegen = on("VICTORY_FRAMEGEN");
-        let mode = match var("VICTORY_DLSS_MODE") {
+        let requested = dlss || framegen || for_check;
+        // Off means no SDK setup, even with obsolete saved SDK modifiers.
+        // FidelityFX without Streamline still consumes the render-scale mode.
+        let mode = match (requested || on("VICTORY_FSR_PATH")).then(|| var("VICTORY_DLSS_MODE")).flatten() {
             Some(name) => Mode::from_name(&name).ok_or_else(|| {
                 format!("VICTORY_DLSS_MODE={name}: 可选值为 dlaa、quality、balanced、performance、ultraperformance")
             })?,
@@ -112,7 +115,7 @@ impl Asked {
             None if framegen && !dlss => Mode::Dlaa,
             None => Mode::Quality,
         };
-        let preset = match var("VICTORY_DLSS_PRESET") {
+        let preset = match requested.then(|| var("VICTORY_DLSS_PRESET")).flatten() {
             Some(name) => plan::preset(&name)
                 .ok_or_else(|| format!("VICTORY_DLSS_PRESET={name}: 可选值为 default、e、f、j、k、l、m"))?,
             None => 0,
@@ -122,7 +125,7 @@ impl Asked {
             framegen,
             mode,
             preset,
-            dir: if dlss || framegen || for_check { configured_plugin_dir(None) } else { None },
+            dir: if requested { configured_plugin_dir(None) } else { None },
             jitter: plan::pair(var("VICTORY_DLSS_JITTER").as_deref()),
             mvec: plan::pair(var("VICTORY_DLSS_MV").as_deref()),
             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),

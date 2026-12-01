@@ -142,7 +142,9 @@ fn failing_launches_preserve_paths_causes_and_play_log() {
     let out = launch()
         .arg("play")
         .arg(&invalid)
-        .args(["--dlss", "off", "--set", "VICTORY_SKIP_CPU_CHECK=1"])
+        // Inactive SDK options from an older profile must not block ordinary play.
+        .args(["--dlss", "off", "--set", "VICTORY_DLSS_PRESET=obsolete",
+               "--set", "VICTORY_DLSS_MODE=obsolete", "--set", "VICTORY_SKIP_CPU_CHECK=1"])
         .output()
         .unwrap();
     assert_error(
