@@ -747,6 +747,44 @@ mod tests {
         unsafe { std::slice::from_raw_parts(data, LEN) }.to_vec()
     }
 
+    /// Compare a buffer that the title just used as a copy destination,
+    /// with no transition at the end of its list. The following compare
+    /// starts in another ExecuteCommandLists batch, before the same fence.
+    #[test]
+    #[ignore = "a fresh process with the relay and VICTORY_COMPARE_OWN_EXECUTE=1"]
+    fn native_separate_compare_lands_exact_copy_and_leaves_neighbors_alone() {
+        let host = host().expect("native D3D12 device");
+        assert!(super::super::compare_own_execute());
+        let (title, start, shadow) = title(0x5c031, false);
+        title[..4096].fill(0x31);
+        let a = host.new_list().unwrap();
+        shadow.refresh(&a, start as u64, 4096);
+        a.close();
+        host.execute_own(&a);
+        settle_now(WHY_SYNC);
+        let wanted = [0xac; 16];
+        let b = host.new_list().unwrap();
+        shadow.gpu_writes(&b, (start + 256) as u64, 16);
+        let (upload, data) = host.upload_buffer(16).unwrap();
+        // SAFETY: a fresh upload, a live device-local destination and
+        // a closed-before-execution list that owns both resources.
+        unsafe {
+            std::ptr::copy_nonoverlapping(wanted.as_ptr(), data, wanted.len());
+            b.list.CopyBufferRegion(&shadow.buffer, 256, &upload, 0, 16);
+        }
+        b.keep(&upload);
+        b.close();
+        let number = host.execute_own(&b);
+        settle_now(WHY_SYNC);
+        assert!(number > 0 && FINISHED.load(Ordering::Acquire) >= number);
+        assert_eq!(&title[256..272], &wanted);
+        assert_eq!(title[255], 0x31);
+        assert_eq!(title[272], 0x31);
+        let on_card = card(host, &shadow);
+        assert_eq!(&on_card[255..273], &title[255..273]);
+        drop((a, b));
+    }
+
     /// (e) of the list in `Host::relay_card_back`'s fetch: a flight's result
     /// is fetched while the next flight is at the same bytes, which ends with
     /// what it found. Without `VICTORY_FETCH_CHECK` title memory keeps what
