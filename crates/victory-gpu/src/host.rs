@@ -1346,8 +1346,8 @@ pub(crate) struct HostList {
     /// Whether an execution is held back.
     holding: std::sync::atomic::AtomicBool,
     /// The upscaling (`crate::streamline`) recorded in the list, noted for
-    /// the present after its submission; 0 for none.
-    upscale: std::sync::atomic::AtomicU64,
+    /// the present after its submission. Avoid locking Deferred on ordinary lists.
+    upscale: std::sync::atomic::AtomicBool,
     /// The copy of the colour without the interface (`crate::streamline`)
     /// recorded in the list, noted likewise; 0 for none.
     hudless: std::sync::atomic::AtomicU64,
@@ -2490,6 +2490,8 @@ enum Step {
 /// the upload buffers its GPU commands read, kept until the list is reset.
 #[derive(Default)]
 struct Deferred {
+    /// Real SR inputs recorded on this list, dropped on reset if it never ran.
+    upscale_note: Option<Box<crate::streamline::Noted>>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -4501,7 +4503,7 @@ impl Host {
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
-                upscale: std::sync::atomic::AtomicU64::new(0),
+                upscale: std::sync::atomic::AtomicBool::new(false),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
                 _alive: Counted::new(),
@@ -5953,16 +5955,17 @@ impl Host {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation).
-        for run in runs {
-            let id = run.take_upscale();
-            if id != 0 {
-                crate::streamline::submitted(id);
+        let publish_inputs = |sent: bool| {
+            for run in runs {
+                if let Some(note) = run.take_upscale() {
+                    crate::streamline::submitted(sent.then_some(note));
+                }
+                let id = run.take_hudless();
+                if sent && id != 0 {
+                    crate::streamline::hudless_submitted(id);
+                }
             }
-            let id = run.take_hudless();
-            if id != 0 {
-                crate::streamline::hudless_submitted(id);
-            }
-        }
+        };
         let was_working = working(true);
         submitting(1, runs.len());
         // The round of the heaps' records asked for when the title submitted
@@ -6241,6 +6244,7 @@ impl Host {
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
+            publish_inputs(true);
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
@@ -6282,6 +6286,7 @@ impl Host {
         // With per-list timing, groups start at firsts[0], after optional
         // instrumentation. Otherwise this is just one group starting at zero.
         let mut group_base = lists.len() - groups.iter().map(|g| g.len()).sum::<usize>();
+        let mut signalled_all = true;
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
@@ -6292,10 +6297,9 @@ impl Host {
                 }
                 group_base += group.len();
                 self.card_sent();
-                let waited = self
-                    .queue
-                    .Signal(&self.fence, *submitted)
-                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                let signalled = self.queue.Signal(&self.fence, *submitted);
+                signalled_all &= signalled.is_ok();
+                let waited = signalled.and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
                 match waited {
@@ -6336,6 +6340,7 @@ impl Host {
             }
             let _ = (i, started);
         }
+        publish_inputs(signalled_all);
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
@@ -6901,7 +6906,7 @@ impl HostList {
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
-        self.upscale.store(0, Ordering::Relaxed);
+        self.upscale.store(false, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
@@ -8004,14 +8009,13 @@ impl HostList {
         self.deferred().textures.contains(&key)
     }
 
-    /// The list recorded upscaling `id` (`crate::streamline`).
-    pub(crate) fn mark_upscale(&self, id: u64) {
-        self.upscale.store(id, Ordering::Relaxed);
+    pub(crate) fn mark_upscale(&self, note: crate::streamline::Noted) {
+        self.deferred().upscale_note = Some(Box::new(note));
+        self.upscale.store(true, Ordering::Release);
     }
 
-    /// The upscaling the list recorded, taken (0 for none).
-    pub(crate) fn take_upscale(&self) -> u64 {
-        self.upscale.swap(0, Ordering::Relaxed)
+    fn take_upscale(&self) -> Option<crate::streamline::Noted> {
+        self.upscale.swap(false, Ordering::Acquire).then(|| self.deferred().upscale_note.take()).flatten().map(|n| *n)
     }
 
     /// The list recorded copy `id` of the colour without the interface
@@ -9627,8 +9631,23 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
+fn swap_desc(width: u32, height: u32, format: DXGI_FORMAT) -> DXGI_SWAP_CHAIN_DESC1 {
+    DXGI_SWAP_CHAIN_DESC1 {
+        Width: width,
+        Height: height,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: BUFFERS,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        ..Default::default()
+    }
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    /// FidelityFX owns interpolation and Present; never wrap this chain in Streamline.
+    fsr: bool,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -10209,6 +10228,24 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        let shown = self.try_present_planes(&mut presenter, texture, state, overlay, frame);
+        if shown.is_none() && crate::streamline::fsr::live_swap_chain() {
+            // This title frame ended without a prepare. Its submitted inputs must
+            // not be mistaken for a fresh upscaling at the next (e.g. menu) frame.
+            crate::streamline::discard_fg_inputs();
+        }
+        shown
+    }
+
+    fn try_present_planes(
+        &self,
+        presenter: &mut Option<Presenter>,
+        texture: &ID3D12Resource,
+        state: u32,
+        overlay: Option<(&ID3D12Resource, u32)>,
+        frame: u64,
+    ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {
@@ -10231,7 +10268,6 @@ impl Host {
             format
         };
         let (width, height) = (desc.Width as u32, desc.Height);
-        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -10242,54 +10278,72 @@ impl Host {
             };
         }
         let state_u32 = state;
-        let p = presenter.as_mut()?;
+        let mut p = presenter.as_mut()?;
         if planes.is_some() && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
-                    drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    return self.try_present_planes(presenter, texture, state_u32, None, frame);
                 }
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
-            crate::streamline::resizing();
+            if p.fsr {
+                if !crate::streamline::fsr::resizing() {
+                    return None;
+                }
+            } else {
+                crate::streamline::resizing();
+            }
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
                     .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
             };
-            match resized {
-                Ok(()) => {
-                    if p.format != format {
-                        p.composer = None;
-                    }
-                    (p.width, p.height, p.format) = (width, height, format);
-                    tracing::info!(
-                        width,
-                        height,
-                        format = format.0,
-                        frame,
-                        "the swap chain's buffers were made again for another size or format"
-                    );
-                    self.log_video_memory("right after the swap chain's buffers were made again");
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, width, height, "swap chain not resized");
+            if let Err(e) = resized {
+                tracing::warn!(error = %e, width, height, "swap chain not resized");
+                if !p.fsr {
                     return None;
                 }
+                // A flip-model window can have only one chain. Retire the FFX
+                // callbacks and release the old COM reference before asking DXGI
+                // for a native chain. Keep the menu, meter and window.
+                // SAFETY: native factory creation, independent of the old chain.
+                let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory2>(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok()?;
+                if !crate::streamline::fsr::drop_swap_chain() {
+                    return None;
+                }
+                let mut old = presenter.take()?;
+                drop(old.swap_chain);
+                old.swap_chain = self
+                    .plain_swap_chain(&factory, old.hwnd, &swap_desc(width, height, format))
+                    .inspect_err(|e| tracing::warn!(error = %e, "native swap chain fallback failed"))
+                    .ok()?;
+                old.fsr = false;
+                p = presenter.insert(old);
             }
+            if p.format != format {
+                p.composer = None;
+            }
+            (p.width, p.height, p.format) = (width, height, format);
+            tracing::info!(
+                width,
+                height,
+                format = format.0,
+                frame,
+                "the swap chain's buffers were made again for another size or format"
+            );
+            self.log_video_memory("right after the swap chain's buffers were made again");
         }
         if planes.is_some() && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
-                    drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    return self.try_present_planes(presenter, texture, state_u32, None, frame);
                 }
             }
         }
@@ -10357,9 +10411,8 @@ impl Host {
                     ) {
                         copy.close();
                         drop(back);
-                        drop(presenter);
                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
-                        return self.present_planes(texture, state_u32, None, frame);
+                        return self.try_present_planes(presenter, texture, state_u32, None, frame);
                     }
                     static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !ONCE.swap(true, Ordering::Relaxed) {
@@ -10450,8 +10503,6 @@ impl Host {
             };
             p.panel.draw(self, copy, &back, (width, height), format);
             p.menu.draw(self, copy, &back, (width, height), format);
-            #[cfg(not(feature = "diagnostics"))]
-            let _ = frame;
             if composed {
                 list.ResourceBarrier(&[transition(
                     &back,
@@ -10469,6 +10520,20 @@ impl Host {
                     D3D12_RESOURCE_STATE_PRESENT,
                 ));
                 list.ResourceBarrier(&post);
+            }
+            if p.fsr {
+                // Last dispatch: the inputs are back in their title states and
+                // nothing after prepare needs the descriptor heaps it replaces.
+                crate::streamline::fsr::before_present(
+                    &self.device,
+                    &p.swap_chain,
+                    list,
+                    [width, height],
+                    format,
+                    (texture, state_u32),
+                    composed && overlay.is_some(),
+                    frame,
+                );
             }
             copy.close();
             let flown = match slot {
@@ -10505,9 +10570,17 @@ impl Host {
                 },
             );
             let called = crate::streamline::present_called(&presenting);
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let result = p.swap_chain.Present(0, DXGI_PRESENT(0));
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
+            // An occluded window is also a nonnegative DXGI status, but no
+            // picture was presented.
+            if p.fsr {
+                if result != windows::Win32::Foundation::S_OK {
+                    return None;
+                }
+                crate::streamline::fsr::presented(&p.swap_chain, frame);
+            }
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
             p.menu.frame();
@@ -10522,10 +10595,29 @@ impl Host {
 
     /// Lets the swap chain and what presents with it go, once everything
     /// sent has run (`victory upscaler-check`: before Streamline is shut
-    /// down; nothing presents afterwards).
-    pub(crate) fn drop_presenter(&self) {
+    /// down; nothing presents afterwards). If FFX cannot drain its presents,
+    /// keep the chain alive and do not shut down the SDK.
+    #[must_use]
+    pub(crate) fn drop_presenter(&self) -> bool {
+        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         settle_now(WHY_SYNC);
-        *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if presenter.as_ref().is_some_and(|p| p.fsr) && !crate::streamline::fsr::drop_swap_chain() {
+            return false;
+        }
+        *presenter = None;
+        true
+    }
+
+    fn plain_swap_chain(
+        &self,
+        factory: &IDXGIFactory2,
+        hwnd: HWND,
+        desc: &DXGI_SWAP_CHAIN_DESC1,
+    ) -> windows::core::Result<IDXGISwapChain3> {
+        // Only a native, non-FG swap chain may get the DLSS SR-only present hook.
+        // SAFETY: a live window, native factory and the host's direct queue.
+        let chain = unsafe { factory.CreateSwapChainForHwnd(&self.queue, hwnd, desc, None, None)?.cast()? };
+        Ok(crate::streamline::present_hooked(chain))
     }
 
     fn presenter(
@@ -10542,53 +10634,46 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: width,
-                Height: height,
-                Format: format,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                ..Default::default()
-            };
-            // With frame generation, through Streamline's factory proxy and
-            // on its queue proxy: the swap chain is its proxy.
-            let proxied = crate::streamline::swap_chain_factory(&factory).map(|(proxy, queue)| {
-                proxy
-                    .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
-                    .and_then(|s| s.cast::<IDXGISwapChain3>())
-            });
-            let swap_chain = match proxied {
-                Some(Ok(swap_chain)) => {
-                    crate::streamline::swap_chain_made(true, None);
-                    // Frame generation must be off across a change between
-                    // windowed and full screen (Streamline's guide, 12.0):
-                    // the system's own Alt+Enter is not taken for this window.
-                    if let Ok(parent) = swap_chain.GetParent::<IDXGIFactory1>() {
-                        let _ = parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
-                    }
-                    swap_chain
-                }
-                Some(Err(e)) => {
-                    crate::streamline::swap_chain_made(false, Some(&e));
-                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?
-                }
-                // (`VICTORY_STREAMLINE_PRESENT=1`, DLSS without frame
-                // generation: Streamline's proxy of it, for its present hook.)
-                None => crate::streamline::present_hooked(
-                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
-                ),
-            };
+            // Allocate the fallible host list first: once created, the FFX
+            // context must not outlive the swap chain whose pointer it stores.
             let copy = self.new_list()?;
             copy.close();
+            let desc = swap_desc(width, height, format);
+            // device_made returns the native queue. Only this DLSS-G attempt
+            // uses Streamline's queue and factory proxies.
+            let dlssg = crate::streamline::swap_chain_factory(&factory).and_then(|(proxy, queue)| {
+                match proxy
+                    .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
+                    .and_then(|s| s.cast::<IDXGISwapChain3>())
+                {
+                    Ok(swap_chain) => {
+                        crate::streamline::swap_chain_made(true, None);
+                        if let Ok(parent) = swap_chain.GetParent::<IDXGIFactory1>() {
+                            let _ = parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+                        }
+                        Some(swap_chain)
+                    }
+                    Err(e) => {
+                        crate::streamline::swap_chain_made(false, Some(&e));
+                        None
+                    }
+                }
+            });
+            let (swap_chain, fsr) = if let Some(chain) = dlssg {
+                (chain, false)
+            } else if crate::streamline::start_fsr_proxy()
+                && let Some(chain) = crate::streamline::fsr::swap_chain(&factory, &self.queue, hwnd, &desc)
+            {
+                let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+                (chain, true)
+            } else {
+                (self.plain_swap_chain(&factory, hwnd, &desc)?, false)
+            };
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                fsr,
                 width,
                 height,
                 format,
