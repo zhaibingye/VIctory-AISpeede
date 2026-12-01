@@ -538,6 +538,12 @@ fn barrier(list: &ID3D12GraphicsCommandList, r: &(ID3D12Resource, u32), restore:
     }
 }
 
+// FidelityFX's optional view-space scale: zero means unspecified (one meter
+// per unit). Keep positive title-supplied scales; reject corrupt values.
+fn meter_scale(raw: f32) -> Option<f32> {
+    if raw == 0.0 { Some(1.0) } else { (raw.is_finite() && raw > 0.0).then_some(raw) }
+}
+
 fn prepare(
     api: &Ffx,
     g: &Generator,
@@ -548,6 +554,7 @@ fn prepare(
     motion: Resource,
 ) -> bool {
     let c = inputs.camera;
+    let Some(meters) = meter_scale(inputs.meters) else { return false };
     let p = PrepareV2 {
         header: Header::new(DISPATCH_PREPARE_V2),
         frame_id: id,
@@ -567,7 +574,7 @@ fn prepare(
         camera_near: c.near,
         camera_far: c.far,
         camera_fov_angle_vertical: c.fov_y,
-        view_space_to_meters_factor: inputs.meters,
+        view_space_to_meters_factor: meters,
         depth,
         motion_vectors: motion,
         camera_position: [0.; 3],
@@ -662,6 +669,8 @@ pub(crate) fn before_present(
     let hud_res = hud.as_ref().map_or(Resource::NONE, |(_, r)| *r);
     let ready = fresh.as_ref().and_then(|i| {
         let c = i.camera;
+        once!(info, render = ?c.render, output = ?c.output, present = ?size, meters = i.meters,
+            "FSR3: received submitted depth and motion at Present");
         let depth = input(&i.depth)?;
         let motion = input(&i.motion)?;
         (super::framegen_wanted() != 0
@@ -678,8 +687,7 @@ pub(crate) fn before_present(
             && i.frame_ms > 0.
             && c.fov_y > 0.
             && c.fov_y < std::f32::consts::PI
-            && i.meters.is_finite()
-            && i.meters > 0.
+            && meter_scale(i.meters).is_some()
             && c.near >= 0.
             && c.far >= 0.
             && c.near != c.far
@@ -773,6 +781,15 @@ pub(crate) fn presented(chain: &IDXGISwapChain3, frame: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omitted_unit_scale_uses_meters_but_invalid_values_never_reach_the_sdk() {
+        assert_eq!(meter_scale(0.0), Some(1.0));
+        assert_eq!(meter_scale(0.01), Some(0.01));
+        assert_eq!(meter_scale(-1.0), None);
+        assert_eq!(meter_scale(f32::NAN), None);
+        assert_eq!(meter_scale(f32::INFINITY), None);
+    }
 
     #[test]
     fn stale_or_multi_output_callback_is_not_dispatched() {
