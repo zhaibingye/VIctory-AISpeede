@@ -198,7 +198,7 @@ fn prompt_download(
         let _ = writeln!(output, "{} 中缺少{what}组件。本次跳过下载，可稍后运行 victory get-dlss。", dir.display());
         return false;
     }
-    if writeln!(output, "{} 中缺少{what}组件。安装包来自 NVIDIA 官方 GitHub；官方源失败时会通过第三方代理 gh-proxy.com 重试。文件受 NVIDIA 许可证约束。", dir.display()).is_err()
+    if writeln!(output, "{} 中缺少{what}组件。安装包约 263 MiB，来自 NVIDIA 官方 GitHub；官方源失败时会通过第三方代理 gh-proxy.com 重试一次，并验证相同的哈希和签名。文件受 NVIDIA 许可证约束。", dir.display()).is_err()
         || write!(output, "现在下载吗？仅输入 y 表示同意 [y/N] ").is_err() || output.flush().is_err() {
         return false;
     }
@@ -225,7 +225,7 @@ fn ensure_plugins(
         found = request.installed_in(dir);
     }
     if request != found {
-        println!("本次未使用缺少组件的 NVIDIA 功能；不影响另一项已就绪的功能。");
+        println!("NVIDIA 组件未就绪：本次对缺少组件的功能尝试 FSR；另一项已就绪的功能不受影响。");
     }
     found
 }

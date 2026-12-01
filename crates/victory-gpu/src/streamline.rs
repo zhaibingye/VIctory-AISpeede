@@ -202,8 +202,8 @@ pub const OUTPUT: usize = 6;
 pub enum Taken {
     /// DLSS does it: the title's own must not run.
     Dlss,
-    /// Only noted for frame generation: the title's own runs.
-    Noted,
+    /// The game's own SR should run; only note FG inputs if that dispatch succeeds.
+    NeedsGuest,
     /// Neither: the title's own runs. Why, for the log.
     No(&'static str),
 }
@@ -542,13 +542,15 @@ fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
-/// The adapter a device made with no adapter named is on (the first), its
-/// name and LUID.
+/// Match the startup probe and renderer: query the LUID of the default D3D12
+/// device, not the first display output on a hybrid laptop.
 fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
     // SAFETY: plain DXGI queries.
     unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters1(0).ok()?;
+        let mut probe: Option<ID3D12Device> = None;
+        D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut probe).ok()?;
+        let factory: IDXGIFactory4 = CreateDXGIFactory1().ok()?;
+        let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(probe?.GetAdapterLuid()).ok()?;
         let desc = adapter.GetDesc1().ok()?;
         let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         Some((String::from_utf16_lossy(&desc.Description[..len]), desc.AdapterLuid))
@@ -899,7 +901,9 @@ pub fn upscale_with_units(up: &Upscale, meters: f32) -> Taken {
         return Taken::No("渲染或输出尺寸为零");
     }
     if !dlss {
-        return if note_fsr_inputs_with_units(up, meters) { Taken::Noted } else { Taken::No("没有可提交的插帧输入") };
+        // Only the caller knows whether the game's own dispatch succeeded.
+        // Do not publish its inputs before the real producer was recorded.
+        return Taken::NeedsGuest;
     }
     if let Err(why) = validate(up) {
         return Taken::No(why);

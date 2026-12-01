@@ -332,7 +332,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     } else {
         match streamline::upscale_with_units(&up, d.view_space_to_meters_factor) {
             Taken::Dlss => return OK,
-            Taken::Noted => "仅记录了插帧输入",
+            Taken::NeedsGuest => "插帧等待游戏自身的升频输出",
             Taken::No(why) => why,
         }
     };
@@ -354,7 +354,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         unsafe { reset.write(d.reset) };
         code
     } else { own() };
-    if pc && code == OK { streamline::note_fsr_inputs_with_units(&up, d.view_space_to_meters_factor); }
+    if code == OK { streamline::note_fsr_inputs_with_units(&up, d.view_space_to_meters_factor); }
     code
 }
 

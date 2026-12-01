@@ -101,7 +101,7 @@ fn auto_handles_mixed_gpus_and_partial_installations_per_feature() {
         assert_eq!(flags(&s), [dlss, true, dlssg, true]);
         assert_eq!(s["VICTORY_FRAMEGEN_X"], if dlssg { "5" } else { "2" });
         assert_eq!(s["VICTORY_MENU_FRAMEGEN"], "5");
-        assert_eq!(s.contains_key("VICTORY_ASYNC_SUBMIT"), dlssg);
+        assert_eq!(s["VICTORY_ASYNC_SUBMIT"], "1");
     }
 }
 
@@ -241,8 +241,8 @@ fn explicitly_disabled_submission_line_is_not_forced_for_dlssg() {
     };
     let s = only_want(&o, "", None, NONE, NONE);
     assert_eq!(s["VICTORY_ASYNC_SUBMIT"], "0");
-    assert_eq!(s["VICTORY_FRAMEGEN_X"], "2");
-    assert_eq!(flags(&s), [false, false, false, true]);
+    assert!(!s.contains_key("VICTORY_FRAMEGEN_X"));
+    assert_eq!(flags(&s), [false, false, false, false]);
     o.more.push("VICTORY_THIN=1".into());
     let s = only_want(&o, "", Some(Nvidia::ALL), FG, FG);
     assert_eq!(s["VICTORY_ASYNC_SUBMIT"], "0");

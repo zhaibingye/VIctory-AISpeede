@@ -324,7 +324,7 @@ pub(super) fn resolve_settings(
         }
     }
     let amd_sr = sr.allow_amd(nv.dlss);
-    let amd_fg = x != 0 && fg.allow_amd(nv.framegen);
+    let amd_fg = allow_line && x != 0 && fg.allow_amd(nv.framegen);
     set_enabled(&mut s, "VICTORY_DLSS", nv.dlss);
     set_enabled(&mut s, "VICTORY_PC_FSR", amd_sr);
     set_enabled(&mut s, "VICTORY_FRAMEGEN", nv.framegen);
@@ -339,11 +339,11 @@ pub(super) fn resolve_settings(
             "VICTORY_FRAMEGEN_X".into(),
             if nv.framegen { x } else { 2 }.to_string(),
         );
+        // Both interpolation backends consume ordered depth/motion submissions.
+        if s.get("VICTORY_THIN").is_none_or(|v| v != "1") {
+            s.entry("VICTORY_ASYNC_SUBMIT".into()).or_insert_with(|| "1".into());
+        }
         if nv.framegen {
-            if s.get("VICTORY_THIN").is_none_or(|v| v != "1") {
-                s.entry("VICTORY_ASYNC_SUBMIT".into())
-                    .or_insert_with(|| "1".into());
-            }
             s.entry("VICTORY_TEXTURE_ROOM_PERCENT".into())
                 .or_insert_with(|| (if x == 0 { "86" } else { "80" }).into());
         }
