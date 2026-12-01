@@ -381,7 +381,7 @@ impl Memory {
         if joined.is_some() {
             // SAFETY: fresh staging for the directory, all entries initially empty.
             unsafe { std::ptr::write_bytes(cpu_dir as *mut u8, 0, bytes as usize) };
-            tracing::info!("BVH joined arena: only upload staging holds the CPU directory and arena images");
+            tracing::info!(cpu_only = directory.shadow().private_cpu_side(), "BVH joined arena: one CPU image for each arena and its directory");
         }
         crate::host::name(&directory.shadow().buffer, || "title memory by address: directory".into());
         let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
@@ -1096,11 +1096,13 @@ impl Memory {
         );
         if budget_probe() {
             let arena_span = self.arenas.len() as u64 * ARENA;
+            let private_span = self.arenas.iter().filter(|&&(copy, _)| self.copies[copy].private_cpu_side()).count() as u64 * ARENA;
             let local_arena_span = self.arenas.iter().filter(|&&(copy, _)| self.copies[copy].by_address_on_card()).count() as u64 * ARENA;
             tracing::info!(frame = self.frame, frames, arena_span_mib = arena_span >> 20,
                 arena_gpu_local_creation_mib = local_arena_span >> 20, arena_gpu_shared_creation_mib = (arena_span - local_arena_span) >> 20,
                 cpu_source_reservation_mib = if self.joined.is_some() { 0 } else { arena_span >> 20 },
-                cpu_stage_mapping_mib = arena_span >> 20, joined = self.joined.is_some(),
+                cpu_stage_mapping_mib = (arena_span - private_span) >> 20, cpu_private_image_mib = private_span >> 20,
+                directory_cpu_only = self.directory.1.private_cpu_side(), joined = self.joined.is_some(),
                 directory_bytes = u64::from(MEMORY_PAGES) * 8, payload_looked_bytes = s.looked * PAGE,
                 cpu_dword_changed_bytes = s.changed, page_init_forced_bytes = s.initial_forced,
                 packed_forced_bytes = s.packed_forced, "BVH arena budget (nominal spans; decisions at creation, not residency; ranges may overlap)");

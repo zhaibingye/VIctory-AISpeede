@@ -70,6 +70,15 @@ impl Reservation {
         allocate(len).map(Self)
     }
 
+    /// Host-owned CPU image only: never named by a guest address or a GPU
+    /// descriptor, and not write-watched (the page journal supplies changes).
+    pub(crate) fn private_image(len: usize) -> Option<Self> {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
+        // SAFETY: let the OS choose a fresh, page-aligned zeroed allocation.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        NonZeroUsize::new(base as usize).map(Self)
+    }
+
     pub(crate) fn address(&self) -> usize {
         self.0.get()
     }

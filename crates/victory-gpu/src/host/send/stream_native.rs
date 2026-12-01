@@ -60,7 +60,7 @@ fn prepare(
             let at = (i ^ (i >> 7) ^ (i >> 16) ^ (i >> 21)) as u8;
             *b = at.wrapping_mul(41) ^ [0x12, 0xc3][id] ^ [0, 0xff][generation];
         }
-        s.placed_copy(bytes.as_ptr() as usize, bytes); // replace the whole CPU side
+        s.placed_copy(s.span().0 as usize, bytes); // replace the whole CPU side
         for &(lo, hi) in runs {
             expected[base + lo..base + hi].copy_from_slice(&bytes[lo..hi]);
         }
@@ -164,6 +164,17 @@ fn native_segmented_sends_freeze_runs_and_pairs() -> Result<()> {
         return Ok(());
     }
     eprintln!("{NAME}");
+    native_two_generations(false)
+}
+
+#[test]
+#[ignore = "requires VICTORY_BVH_CPU_IMAGE=1, VICTORY_STREAM_SEND=1 and a hardware device"]
+fn native_private_cpu_images_freeze_runs_and_pairs() -> Result<()> {
+    assert!(crate::switch::on("VICTORY_REQUIRE_NATIVE_STREAM"));
+    native_two_generations(true)
+}
+
+fn native_two_generations(private: bool) -> Result<()> {
     let Some(host) = host() else {
         return unavailable("no D3D12 host");
     };
@@ -181,8 +192,11 @@ fn native_segmented_sends_freeze_runs_and_pairs() -> Result<()> {
     let shadows = title.each_ref().map(|v| {
         // Unpublished real two-sided Shadows: no entry in the registry, no
         // global dirty list and no fake COM pointers as in Shadow::unbacked.
-        let owner = by_address(v.as_ptr() as u64, v.len() as u64).expect("create two-sided Shadow");
+        let owner = if private { crate::shadow::by_address_joined(v.len() as u64) }
+            else { by_address(v.as_ptr() as u64, v.len() as u64) }.expect("create two-sided Shadow");
         let s = owner.shadow().clone();
+        assert_eq!(s.private_cpu_side(), private);
+        assert_eq!(s.card_sides().unwrap().0.is_none(), private);
         let mut heap = D3D12_HEAP_PROPERTIES::default();
         // SAFETY: query a live resource. Require the shader side on DEFAULT.
         unsafe { s.buffer.GetHeapProperties(Some(&mut heap), None) }
@@ -222,7 +236,7 @@ fn native_segmented_sends_freeze_runs_and_pairs() -> Result<()> {
         // *both* after B's freeze to catch a live source even in the last list.
         for (s, bytes) in shadows.iter().zip(&mut title) {
             bytes.fill(0xe5);
-            s.placed_copy(bytes.as_ptr() as usize, bytes);
+            s.placed_copy(s.span().0 as usize, bytes);
         }
         Ok(())
     }));

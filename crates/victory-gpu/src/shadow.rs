@@ -109,13 +109,25 @@ pub(crate) struct Shadow {
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
 }
 
+enum CpuSide {
+    Gpu(ID3D12Resource),
+    /// Owned until the last Shadow drops. Never bound to a GPU command.
+    Private(crate::upload::Reservation),
+}
+
+impl CpuSide {
+    fn gpu(&self) -> Option<&ID3D12Resource> {
+        match self { Self::Gpu(r) => Some(r), Self::Private(_) => None }
+    }
+}
+
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
 /// shaders see.
 struct Card {
     /// The CPU's side, in the PC's memory: what `data` maps. Title memory
     /// is copied into it as into any copy, and what changed in it goes to
     /// the card's side before the next submission.
-    staging: ID3D12Resource,
+    staging: CpuSide,
     /// The card side's bytes as they were when the submission's shaders
     /// started, in the card's memory too: made when shader writes are
     /// first declared for the copy, and compared with the card's side, on
@@ -4335,6 +4347,15 @@ impl Shadow {
         self.card.is_some()
     }
 
+    /// CPU image with no GPU resource or video-memory allocation of its own.
+    pub(crate) fn private_cpu_side(&self) -> bool {
+        if let Some(CpuSide::Private(image)) = self.card.as_ref().map(|c| &c.staging) {
+            debug_assert_eq!(image.address(), self.data as usize);
+            return true;
+        }
+        false
+    }
+
     /// Placement decision when a by-address backing was made; not its present residency.
     pub(crate) fn by_address_on_card(&self) -> bool {
         self.by_address_on_card
@@ -4435,10 +4456,10 @@ impl Shadow {
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
     /// card side's bytes from before if made yet, and their size.
-    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
+    pub(crate) fn card_sides(&self) -> Option<(Option<&ID3D12Resource>, Option<ID3D12Resource>, u64)> {
         let card = self.card.as_ref()?;
         let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Some((&card.staging, before, card.size))
+        Some((card.staging.gpu(), before, card.size))
     }
 
     /// Shader writes are declared for a copy in the card's memory: makes
@@ -4670,7 +4691,7 @@ impl Shadow {
         let mut shadow = Shadow::new(none(), data, 0, start, len);
         if card {
             shadow.card = Some(Card {
-                staging: none(),
+                staging: CpuSide::Gpu(none()),
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
@@ -4815,7 +4836,7 @@ impl Shadow {
 
 #[cfg(test)]
 mod land_tests {
-    use super::{Card, PIECE, Shadow};
+    use super::{Card, CpuSide, PIECE, Shadow};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -4827,7 +4848,7 @@ mod land_tests {
         unsafe { std::ptr::write_bytes(data, 0, len) };
         let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
         shadow.card = Some(Card {
-            staging: buffer,
+            staging: CpuSide::Gpu(buffer),
             before: Mutex::default(),
             dirty: Mutex::default(),
             sent: Mutex::default(),
@@ -5335,7 +5356,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     "a buffer's host copy is in the card's memory"
                 );
                 let card = Card {
-                    staging: buffer,
+                    staging: CpuSide::Gpu(buffer),
                     before: Mutex::default(),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
@@ -5583,7 +5604,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<ByAddressBacking> {
     by_address_with_source(Some(start), len)
 }
 
-/// The only CPU image is the mapping of `Card::staging`. The by-address
+/// The only CPU image is owned by `Card::staging`. The by-address
 /// owner writes it under its own guard and never refreshes it as guest memory.
 pub(crate) fn by_address_joined(len: u64) -> Option<ByAddressBacking> {
     by_address_with_source(None, len)
@@ -5603,7 +5624,17 @@ fn by_address_with_source(source: Option<u64>, len: u64) -> Option<ByAddressBack
         mb.unwrap_or(4096) << 20
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
-    let (staging, data) = host.shared_buffer(len)?;
+    static PRIVATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let private = source.is_none() && *PRIVATE.get_or_init(|| crate::switch::on("VICTORY_BVH_CPU_IMAGE"))
+        && crate::host::can_join_bvh_arena();
+    let (staging, data) = if private {
+        let image = crate::upload::Reservation::private_image(usize::try_from(len).ok()?)?;
+        let at = image.address() as *mut u8;
+        (CpuSide::Private(image), at)
+    } else {
+        let (staging, data) = host.shared_buffer(len)?;
+        (CpuSide::Gpu(staging), data)
+    };
     let start = source.unwrap_or(data as u64);
     let on_card = if room {
         try_by_address_card(&BY_ADDRESS_CARD_BYTES, len, most, || host.uav_buffer(len))
@@ -5614,7 +5645,9 @@ fn by_address_with_source(source: Option<u64>, len: u64) -> Option<ByAddressBack
         Some(buffer) => (buffer, true),
         None => (host.shared_buffer(len)?.0, false),
     };
-    crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
+    if let Some(mapped) = staging.gpu() {
+        crate::host::name(mapped, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
+    }
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -5713,7 +5746,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {
-                staging: buffer,
+                staging: CpuSide::Gpu(buffer),
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),

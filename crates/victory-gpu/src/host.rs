@@ -4733,7 +4733,10 @@ impl Host {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
-                        if own.is_none() {
+                        if own.is_none() && !ranges.is_empty() {
+                            let Some(staging) = staging else {
+                                fail(format_args!("a private BVH CPU image requires a complete immutable packet"));
+                            };
                             for &(a, b) in ranges {
                                 list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             }
