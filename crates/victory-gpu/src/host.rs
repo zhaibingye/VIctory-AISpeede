@@ -889,8 +889,10 @@ pub(crate) fn host() -> Option<&'static Host> {
 fn create() -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
-        // The debug layer only in builds with diagnostics.
-        let debug = cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DEBUG");
+        // A second, isolated witness run can request validation in the same
+        // binary. Keep the ordinary witness free of the D3D12 debug layer.
+        let debug = crate::switch::on("VICTORY_PRELUDE_VALIDATE")
+            || (cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DEBUG"));
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
@@ -3995,6 +3997,9 @@ pub(crate) mod awake;
 #[cfg(test)]
 mod writable_native;
 mod card_steps;
+mod prelude_witness;
+
+pub use prelude_witness::append as append_prelude_exception_note;
 #[cfg(feature = "diagnostics")]
 mod relay_dred;
 mod direct_packet;
@@ -6086,7 +6091,7 @@ impl Host {
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
-            if let Some(prelude) = list.prelude(&uploads) {
+            if let Some(prelude) = list.prelude(&uploads, self, this_submission, firsts.len() - 1, *submitted) {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -7212,7 +7217,14 @@ impl HostList {
     /// `crate::texture::prelude_uploads`) are copied into their host copies
     /// here, right before the list runs (Belobug/VIctory-Belobug-AMD
     /// 5d6bd84).
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
+    fn prelude(
+        &self,
+        uploads: &[(crate::texture::PreludeUpload, bool)],
+        device_host: &Host,
+        submission: u64,
+        list_index: usize,
+        direct_target: u64,
+    ) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -7323,25 +7335,67 @@ impl HostList {
         if let Err(e) = unsafe { list.Reset(allocator, None) } {
             fail(format_args!("{}", command_list_error("prelude list reset", &e, made_host())));
         }
-        // SAFETY: the list is open and the textures are live.
-        let closed = unsafe {
-            if !aliasing.is_empty() {
-                list.ResourceBarrier(&aliasing);
-            }
-            if !to_copy.is_empty() {
-                list.ResourceBarrier(&to_copy);
-            }
-            for (depth, twin, colour) in &syncs {
-                record_twin_copy(list, &depth.texture, twin, *colour);
-            }
-            for (upload, _) in uploads {
-                upload.record(list);
-            }
-            if !barriers.is_empty() {
-                list.ResourceBarrier(&barriers);
-            }
-            list.Close()
+        use prelude_witness::{Context, Owner, Phase};
+        let frame = crate::frame::current();
+        let witness = prelude_witness::enabled(frame).then(|| Context {
+            frame,
+            submission,
+            list_index,
+            native_list: list.as_raw() as usize,
+            direct_target,
+            // SAFETY: a plain query on the same Direct fence as submit().
+            direct_completed: unsafe { device_host.fence.GetCompletedValue() },
+            uploads: uploads.len(),
+            twins: syncs.len(),
+            states: states.len(),
+        });
+        let owner = |ptr| {
+            let describe = |copy: &std::sync::Arc<crate::resource::HostTexture>, use_kind, first_last| Owner {
+                serial: copy.serial,
+                refs: std::sync::Arc::strong_count(copy),
+                flags: copy.flags(),
+                predicted: copy.state.load(Ordering::Relaxed),
+                first_last,
+                tiled: copy.tiled.is_some(),
+                use_kind,
+            };
+            states.values().find(|(_, _, copy)| copy.texture.as_raw() as usize == ptr)
+                .map(|(first, last, copy)| describe(copy, "list-state", Some((*first, *last))))
+                .or_else(|| syncs.iter().find_map(|(depth, twin, _)| {
+                    if depth.texture.as_raw() as usize == ptr {
+                        Some(describe(depth, "depth-of-twin", None))
+                    } else if twin.colour.texture.as_raw() as usize == ptr {
+                        Some(describe(&twin.colour, "colour-twin", None))
+                    } else { None }
+                }))
+                .or_else(|| uploads.iter().find(|(upload, _)| upload.copy.texture.as_raw() as usize == ptr)
+                    .map(|(upload, _)| describe(&upload.copy, "upload-target", None)))
         };
+        let emit = |phase, batch: &[D3D12_RESOURCE_BARRIER]| {
+            if batch.is_empty() { return; }
+            // SAFETY: the list is open, and the states, twins and upload list
+            // still retain each resource in this call. Witnessing adds no ref.
+            let call = || unsafe { list.ResourceBarrier(batch) };
+            if let Some(witness) = witness {
+                witness.at(phase, batch, owner, call);
+            } else {
+                call();
+            }
+        };
+        emit(Phase::Aliasing, &aliasing);
+        emit(Phase::BeforeCopies, &to_copy);
+        for (depth, twin, colour) in &syncs {
+            let call = || record_twin_copy(list, &depth.texture, twin, *colour);
+            if let Some(witness) = witness { witness.at(Phase::CopyTwin, &[], owner, call); } else { call(); }
+        }
+        for (upload, _) in uploads {
+            let call = || upload.record(list);
+            if let Some(witness) = witness { witness.at(Phase::Upload, &[], owner, call); } else { call(); }
+        }
+        emit(Phase::AfterCopies, &barriers);
+        // SAFETY: the open prelude has been fully recorded.
+        let close = || unsafe { list.Close() };
+        let closed = if let Some(witness) = witness { witness.at(Phase::Close, &[], owner, close) } else { close() };
         if let Err(e) = closed {
             fail(format_args!("{}", command_list_error("prelude list close after recording", &e, made_host())));
         }

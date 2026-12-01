@@ -109,7 +109,7 @@ mod watch;
 mod texback;
 
 #[cfg(windows)]
-pub use host::{on_failure, try_reclaim_idle_scratch};
+pub use host::{append_prelude_exception_note, on_failure, try_reclaim_idle_scratch};
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
