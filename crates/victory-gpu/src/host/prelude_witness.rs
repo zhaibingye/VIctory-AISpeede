@@ -30,6 +30,37 @@ pub(super) struct Owner {
     pub(super) first_last: Option<(u32, u32)>,
     pub(super) tiled: bool,
     pub(super) use_kind: &'static str,
+    pub(super) previous: Option<Use>,
+}
+
+/// Previous list that planned this texture's end state, not a claim that
+/// the list has executed. An entry is valid only for the exact texture generation.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Use {
+    serial: u64,
+    submission: u64,
+    index: usize,
+    first: u32,
+    last: u32,
+}
+
+fn exchange(slots: &mut [Use], current: Use) -> Option<Use> {
+    let index = current.serial as usize % slots.len();
+    let previous = std::mem::replace(&mut slots[index], current);
+    (previous.serial == current.serial && previous.serial != 0).then_some(previous)
+}
+
+/// Includes lists needing no prelude. Bound memory; collisions report no
+/// history rather than attributing one texture's commands to another.
+pub(super) fn previous_uses(
+    submission: u64, index: usize, states: impl Iterator<Item = (u64, u32, u32)>,
+) -> std::collections::HashMap<u64, Use> {
+    static HISTORY: OnceLock<std::sync::Mutex<Vec<Use>>> = OnceLock::new();
+    let mut slots = HISTORY.get_or_init(|| std::sync::Mutex::new(vec![Use::default(); 8192]))
+        .lock().unwrap_or_else(|e| e.into_inner());
+    states.filter_map(|(serial, first, last)| {
+        exchange(&mut slots, Use { serial, submission, index, first, last }).map(|old| (serial, old))
+    }).collect()
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -52,6 +83,7 @@ pub(super) struct Context {
     pub(super) list_index: usize,
     pub(super) native_list: usize,
     pub(super) parent_member: Option<(usize, usize)>,
+    pub(super) earlier_occurrence: Option<usize>,
     pub(super) direct_target: u64,
     pub(super) direct_completed: u64,
     pub(super) uploads: usize,
@@ -165,6 +197,7 @@ pub fn append(out: &mut String) {
     let _ = writeln!(out, "  state prelude: active={:?} frame={} submission={} list_index={} native_list={:#x} last_direct_signal={} direct_completed={} states={} twins={} uploads={} batch={} stored={} suspect_state={} discontinuities={} owner_unknown={}",
         active.phase, c.frame, c.submission, c.list_index, c.native_list, c.direct_target, c.direct_completed,
         c.states, c.twins, c.uploads, active.total, active.stored, active.invalid, active.discontinuous, active.no_owner);
+    let _ = writeln!(out, "    same HostList earlier in this submission: {:?}", c.earlier_occurrence);
     if let Some((index, total)) = c.parent_member {
         let _ = writeln!(out, "    isolated barrier member {index} of {total} (zero based)");
     }
@@ -174,6 +207,9 @@ pub fn append(out: &mut String) {
         if let Some(o) = row.owner {
             let _ = writeln!(out, "      owned {} serial={} refs={} flags={:#x} predicted_end={:#x} list_first_last={:x?} tiled={}",
                 o.use_kind, o.serial, o.refs, o.flags, o.predicted, o.first_last, o.tiled);
+            if let Some(p) = o.previous {
+                let _ = writeln!(out, "      last planned use: submission={} list_index={} first={:#x} last={:#x}", p.submission, p.index, p.first, p.last);
+            }
         }
     }
 }
@@ -184,7 +220,7 @@ mod tests {
 
     #[test]
     fn active_prelude_note_only_reports_the_call_on_this_thread() {
-        let c = Context { frame: 10, submission: 30, list_index: 1, native_list: 42, parent_member: None,
+        let c = Context { frame: 10, submission: 30, list_index: 1, native_list: 42, parent_member: None, earlier_occurrence: None,
             direct_target: 29, direct_completed: 28, uploads: 0, twins: 0, states: 1 };
         let value = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
             Anonymous: D3D12_RESOURCE_BARRIER_0 { Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
@@ -207,6 +243,17 @@ mod tests {
         out.clear();
         append(&mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn previous_use_never_crosses_texture_generations() {
+        let mut slots = [Use::default(); 2];
+        let a = Use { serial: 1, submission: 100, index: 3, first: 0xc0, last: 4 };
+        assert!(exchange(&mut slots, a).is_none());
+        let prior = exchange(&mut slots, Use { submission: 101, ..a }).unwrap();
+        assert_eq!((prior.submission, prior.index, prior.last), (100, 3, 4));
+        assert!(exchange(&mut slots, Use { serial: 3, ..a }).is_none());
+        assert!(exchange(&mut slots, a).is_none());
     }
 
     #[test]

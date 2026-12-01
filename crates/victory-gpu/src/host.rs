@@ -6127,7 +6127,7 @@ impl Host {
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
-            if let Some(prelude) = list.prelude(&uploads, self, this_submission, firsts.len() - 1, *submitted) {
+            if let Some(prelude) = list.prelude(&uploads, self, this_submission, &runs[..firsts.len() - 1], *submitted) {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -7274,7 +7274,7 @@ impl HostList {
         uploads: &[(crate::texture::PreludeUpload, bool)],
         device_host: &Host,
         submission: u64,
-        list_index: usize,
+        earlier: &[&HostList],
         direct_target: u64,
     ) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
@@ -7369,6 +7369,11 @@ impl HostList {
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
+        let frame = crate::frame::current();
+        let list_index = earlier.len();
+        let previous = prelude_witness::enabled(frame).then(|| prelude_witness::previous_uses(
+            submission, list_index, states.values().map(|(first, last, copy)| (copy.serial, *first, *last)),
+        ));
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
@@ -7388,13 +7393,13 @@ impl HostList {
             fail(format_args!("{}", command_list_error("prelude list reset", &e, made_host())));
         }
         use prelude_witness::{Context, Owner, Phase};
-        let frame = crate::frame::current();
-        let witness = prelude_witness::enabled(frame).then(|| Context {
+        let witness = previous.as_ref().map(|_| Context {
             frame,
             submission,
             list_index,
             native_list: list.as_raw() as usize,
             parent_member: None,
+            earlier_occurrence: earlier.iter().position(|other| std::ptr::eq(*other, self)),
             direct_target,
             // SAFETY: a plain query on the same Direct fence as submit().
             direct_completed: unsafe { device_host.fence.GetCompletedValue() },
@@ -7411,6 +7416,7 @@ impl HostList {
                 predicted: copy.state.load(Ordering::Relaxed),
                 first_last,
                 tiled: copy.tiled.is_some(),
+                previous: previous.as_ref().and_then(|table| table.get(&copy.serial).copied()),
                 use_kind,
             };
             for (first, last, copy) in states.values() {
