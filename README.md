@@ -1,6 +1,6 @@
 # VIctory：Xbox Series X / Series S
 
-当前开发版默认 Xbox Series S（XSS），保留 Series X（XSX）供选择。开发延续现有 `main` 和 `arch/xss-buffer-sync`。以 [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) 为主要源码参考，择取经过验证的改动合入本项目，不更换代码基座或项目历史。`beta.0.1.27` 将通过宿舍操控验证的 BVH 实验路线、游戏内 DLSS／FSR 超分、独立帧生成和中英文 F1 菜单整合到主线。**这是预发布：过场可能黑屏，局部材质可能异常，BVH 高压场景仍可能卡顿或退出。**
+当前开发版默认 Xbox Series S（XSS），保留 Series X（XSX）供选择。开发延续现有 `main` 和 `arch/xss-buffer-sync`。`beta.0.1.27` 将通过宿舍操控验证的 BVH 实验路线、游戏内 DLSS／FSR 超分、独立帧生成和中英文 F1 菜单整合到主线。**这是预发布：过场可能黑屏，局部材质可能异常，BVH 高压场景仍可能卡顿或退出。**
 
 ## 快速开始
 
@@ -23,15 +23,15 @@
 
 ## 开发目标
 
-**最低准入配置是 Windows PC、16 GB RAM + 6 GB 独立显存。目标是在同等正确画面、同一可操作场景下，相对 [VIctory-NVIDIA 的最新正式发布](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/latest) 明显提高实际渲染帧率，并降低内存、显存与带宽开销。** 每轮固定发布标签、完整源码提交和官方 EXE 校验值；对照统一主机模式（Series X 与 Series S 分开）、关闭 BVH，不用上游分支 HEAD 代替发布包。保留 BVH 的验收另做。优化的是通用路径，不为本机单做低配版，也不能让更高配置更慢或更卡。优先消除通用的内存、显存和搬运浪费，不靠降画质、删渲染工作或给所有机器套固定资源上限达标。
+**最低准入配置是 Windows PC、16 GB RAM + 6 GB 独立显存。目标是在还原同一 Xbox 档位应有画面的前提下，提高实际渲染帧率，降低帧时间、内存、显存与搬运开销。** 性能基线取本项目改动前的可复现版本；同场景、同画质、同渲染工作量比较改前与改后，Series S 与 Series X 分开报告。不能用生成帧、降低画质或少做渲染来证明提速。
 
 ## 当前优先：修复画面
 
-在现有 `.26` 架构线上继续定位可复现的错误材质和丢绘。有对应的 NVIDIA 修复时，先核对是否解决同一问题，再在本项目里单独移植和复测。每处最多三次独立修复尝试，未通过就归档并转下一处；不开关遮掩、不降低画质。保留 BVH 的高压路线单独验收。见[画面验收与止损规则](docs/xss-render-correctness.md)。
+从本项目实机可复现的错误材质和丢绘入手，定位到具体着色器、资源或提交后再修复。每处最多三次独立修复尝试，未通过就归档并转下一处；不开关遮掩、不降低画质。保留 BVH 的高压路线单独验收。见[画面验收与止损规则](docs/xss-render-correctness.md)。
 
 ## 长期路线：重构 CPU/GPU 缓冲同步
 
-本阶段不以调开关、改阈值或减少某个内部计数为目标。**交付物是一类高成本缓冲的完整同步路径：在保持数据正确可见的前提下，删除不必要的快照、回读或等待。** 后续在现有 `arch/xss-buffer-sync` 上开发，保留已验证的缓冲放置、分块上传和点 mip 修正；只移植 NVIDIA 能独立验证的修复或优化，不把其默认预设或整套架构一起带入。重构不设模块或规模上限；选哪条路径，由真实帧的关键等待、资源成本和可验证的正确性决定。实测和取舍记在[缓冲同步阶段记录](docs/buffer-sync.md)。
+本阶段不以调开关、改阈值或减少某个内部计数为目标。**交付物是一类高成本缓冲的完整同步路径：在保持数据正确可见的前提下，删除不必要的快照、回读或等待。** 后续在现有 `arch/xss-buffer-sync` 上开发，保留已验证的缓冲放置、分块上传和点 mip 修正。重构不设模块或规模上限；选哪条路径，由真实帧的关键等待、资源成本和可验证的正确性决定。实测和取舍记在[缓冲同步阶段记录](docs/buffer-sync.md)。
 
 先取一个真实可操作帧，追踪 GPU 写过的大缓冲：谁写了哪些字节，下一位消费者是谁，最迟何时需要看到新值？若后续只由 GPU 使用，应让数据留在 GPU；若 CPU 或别名要读，必须在读取前同步。先量出可安全省掉的成本，再决定是否替换；收益上限不足就改查 GPU 执行或提交架构。详见[架构路线与交付条件](docs/development.md#架构路线与交付条件)。
 
@@ -41,11 +41,11 @@
 
 ## 当前证据与验收
 
-**已验证首次可控：** 本机在 `3845c25` 的 `run --execute --console series-s` 路径进入监狱宿舍，同一场景内已独立验证左右转镜头、走动改变角色位置并推进教学。启动、菜单、过场或仅渲染出 3D 画面均不算通过。这条历史基线在宿舍约 4–5 FPS。随后 `beta.0.1.21` 的 `play` 和实际 `Play-VIctory.cmd` 在默认关闭 BVH、隔离关闭 DLSS 和帧生成时也进入同一宿舍，并验证镜头、走动和修复后的面部。首次可控不是全流程稳定或已超越上游的结论。
+**已验证首次可控：** 本机在 `3845c25` 的 `run --execute --console series-s` 路径进入监狱宿舍，同一场景内已独立验证左右转镜头、走动改变角色位置并推进教学。启动、菜单、过场或仅渲染出 3D 画面均不算通过。这条历史基线在宿舍约 4–5 FPS。随后 `beta.0.1.21` 的 `play` 和实际 `Play-VIctory.cmd` 在默认关闭 BVH、隔离关闭 DLSS 和帧生成时也进入同一宿舍，并验证镜头、走动和修复后的面部。首次可控不是全流程稳定的证明。
 
-[Series X 单轮对照](docs/series-x-restore.md)中，本项目显示宿舍及操控提示，但未验证操控；NVIDIA 在同一宿舍前因 D3D12 命令列表关闭失败退出。不能据此比较同场景性能。[原 Series S 对照](docs/nvidia-release-baseline.md)中，`.26` 通过宿舍操控验证。[原 victory-fork 冷暖 `run` 数据](docs/victory-fork-run.md)保留作历史参考。新架构须通过两道实机验收：一是在宿舍同场景验证画面与操控，并实测性能和资源改善；二是保留 BVH 构建，在高压力路线验证正确性和稳定性，最终从 `play` 或双击正常启动到可操作。上游和候选均使用同等设置；不能用关闭渲染工作的 `run` 成绩替代第二道验收。自然存档用于固定对照场景，不替代正常启动。
+[Series X 的历史冷启动](docs/series-x-restore.md)见到 4K 宿舍和教学提示，但未验证操控。Series S 的 `.26` 冷启动 `run` 已验证宿舍操控；后续 `.28` 开启 BVH 的默认路线另见[该版实测](docs/release-0.1.28.md#验证范围)。关 BVH 的结果不能替代保留光照和渲染工作的高压验收。
 
-早期源码从 [fxceless/victory-fork](https://github.com/fxceless/victory-fork) 的提交 [`6b3ce6ce54288df514585caa6880f91468c8bc54`](https://github.com/fxceless/victory-fork/commit/6b3ce6ce54288df514585caa6880f91468c8bc54) 起步，感谢 [VIctory](https://github.com/Marvisak/VIctory)、[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) 和各分支的贡献者。[Xenia](https://github.com/xenia-project/xenia) 只作思路参考，不合用就不用，也不是项目依赖。
+早期代码来源和贡献者致谢保留在[历史版本记录](https://github.com/zhaibingye/VIctory-AISpeede/blob/v0.1.29-beta/README.md#当前证据与验收)中。
 
 - [运行架构：Xbox 代码怎样在 Windows 执行](docs/xss-runtime-architecture.md)
 - [开发原则](docs/development.md) · [项目分工、无人值守授权与停止条件](docs/development.md#推进与隔离) · [项目记忆与接续顺序](MEMORY.md)

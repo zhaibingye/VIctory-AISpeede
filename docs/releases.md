@@ -30,7 +30,7 @@
 - [GitHub 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.25-beta) · [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.25-beta/Victory-AISpeed-XSS-beta.0.1.25-windows-x64.zip) · [ZIP 校验文件](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.25-beta/SHA256SUMS.txt)。未设为 Latest，旧发布保留。
 - **源码标签** `v0.1.25-beta` → `1c0a4d74c9d7567e6bb99d6f3f02087e18c1ea52`（`arch/xss-buffer-sync`）。普通 Release：`cargo build --locked --offline --target x86_64-pc-windows-msvc --release -p victory --features blake3/pure`。
 - **ZIP SHA-256** `2ff391e5445a4c9491c67bec6f838c64499a2e11e588cf1ca810911aa1948799`；**EXE SHA-256** `9baba682747856460007b6ca9595e3a47365e0bf4dabf5a3a589ce8f43f8674a`。已从公开地址下载，并核对同一实测 EXE、ZIP 校验和六项白名单。没有打包游戏资料、存档、缓存或测试记录。
-- **改动与限制**：小型可写缓冲显存放置默认开启；纹理暂存提前回收保持关闭，不包含冻结回读。确认冷缓存 `play` 到宿舍且可操控，过场黑屏、材质异常及 BVH 路线的宿主内存不足仍未解决。不宣称超过上游或 8 GB+ 无回退。见[画面验收](xss-render-correctness.md)与[实测取舍](writable-placement-study.md)。
+- **改动与限制**：小型可写缓冲显存放置默认开启；纹理暂存提前回收保持关闭，不包含冻结回读。确认冷缓存 `play` 到宿舍且可操控，过场黑屏、材质异常及 BVH 路线的宿主内存不足仍未解决。未验证 8 GB+ 是否无回退。见[画面验收](xss-render-correctness.md)与[实测取舍](writable-placement-study.md)。
 
 ## 上一预发布：beta.0.1.24
 
@@ -41,10 +41,10 @@
 - **EXE SHA-256** `cd94f3797f86f1b11a0ad403bfd07ec4da05848e2e148e600e88a5afb9cbfe77`。
 - 从公开下载复核了两层校验、源码标签和 ZIP 内六项：`victory.exe`、`Play-VIctory.cmd`、中文 `README.md`、`LICENSE`、`build-info.txt`、`SHA256SUMS.txt`。外附的 `SHA256SUMS.txt` 校验 ZIP，包内同名文件校验 EXE。
 - **行为**：`play`、双击和普通 `run --execute` 共用旧 `run` 的渲染默认与 F1 保存项；不再强制加载 `.23` 的快速预设或开发探针。`--engine-defaults` 是跳过 F1、直接继承调用环境的排查入口。
-- **验收范围**：本机宿舍转镜头和移动已确认；冷启动过场仍可能黑屏，局部材质仍可能异常。开启 BVH 的高压路线未通过，未证明等画质领先或 8 GB 及以上显卡无回退。见[过场黑屏与回退实测](nvidia-xss.md#过场黑屏与回退实测beta0124)。
+- **验收范围**：本机宿舍转镜头和移动已确认；冷启动过场仍可能黑屏，局部材质仍可能异常。开启 BVH 的高压路线未通过，未证明等画质领先或 8 GB 及以上显卡无回退。见[过场黑屏与回退实测](launch-render-history.md#过场黑屏与回退实测beta0124)。
 
 ## 历史版本
 
-- **beta.0.1.21**：按用户要求，在 `.24` 公开下载与 README 链接确认后移除了旧 GitHub Release 和下载附件；保留[源码标签](https://github.com/zhaibingye/VIctory-AISpeede/tree/v0.1.21-beta)、本地包和存档。源码 `ffe0bb27c2eec1f376dfb8f532eefac2dda0a72e`，历史 ZIP SHA-256 `2600e2d690cb8fb35d8a5779cc5f91a8ced82e0246d6d37a6fd995344fb3f2ba`。当时公开包仍为旧 `play` 行为；兼容性证据见[宿舍可控与脸部修复](nvidia-xss.md#宿舍可控与脸部修复)。
+- **beta.0.1.21**：按用户要求，在 `.24` 公开下载与 README 链接确认后移除了旧 GitHub Release 和下载附件；保留[源码标签](https://github.com/zhaibingye/VIctory-AISpeede/tree/v0.1.21-beta)、本地包和存档。源码 `ffe0bb27c2eec1f376dfb8f532eefac2dda0a72e`，历史 ZIP SHA-256 `2600e2d690cb8fb35d8a5779cc5f91a8ced82e0246d6d37a6fd995344fb3f2ba`。当时公开包仍为旧 `play` 行为；兼容性证据见[宿舍可控与脸部修复](launch-render-history.md#宿舍可控与脸部修复)。
 - **beta.0.1.23**：只在本机测试，把旧 `play` 快速预设应用到两个正常入口；因过场反馈和画面差异，`.24` 只保留入口统一。`.23` 未发布。
 - 更早的 [v0.1.0-xss-preview.43321ee](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.0-xss-preview.43321ee) 是独立的历史预览，此次替换未动。

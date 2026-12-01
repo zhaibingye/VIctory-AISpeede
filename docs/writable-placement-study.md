@@ -1,6 +1,6 @@
 # Series S：小型可写缓冲的显存放置实验
 
-**结论：瓶颈在一部分着色器经 PCIe 访问系统内存，而不是跨半波同步指令的数量。** 在 16 GB RAM、RTX 3060 Laptop 6 GiB 的宿舍兼容路线，按缓冲用途准入使同一普通 EXE 的周期报告从 7.9 提升到 9.4 FPS，两组均快约 20–21 ms/帧。但私有提交、DXGI Local 用量和回读计数上升；保留 BVH 的路线未到可控，未修改的对照也未到同场景。**代码只留实验分支，不启用、不发布。**
+**结论：瓶颈在一部分着色器经 PCIe 访问系统内存，而不是跨半波同步指令的数量。** 在 16 GB RAM、RTX 3060 Laptop 6 GiB 的宿舍兼容路线，按缓冲用途准入使同一普通 EXE 的周期报告从 7.9 提升到 9.4 FPS，两组均快约 20–21 ms/帧。但私有提交、DXGI Local 用量和回读计数上升；该轮保留 BVH 时未验证操控。**代码只留实验分支，不启用、不发布。**
 
 ## 用 GPU 时间定位，而不是看等待归因
 
@@ -39,22 +39,21 @@
 
 ## 交付仍被什么阻塞
 
-- **同等工作量的上游对标：** 复核期间 `trustno1-coder/VIctory-NVIDIA` 默认 `main` 从 `cec481f45e3529b1e933d31f6be1da218838b9d9` 前进到 `f72cec7714aa6d6e274b761fb6fa40bfcf44243b`，后者改了启动时 XMem 地址窗口的保留策略。两次固定提交独立离线构建，源码未修改；EXE SHA-256 分别为 `7c3433c323364cc71ffdcc6077305f503960891d7558068858ce91c33553d8ad` 与 `d6b175c4e3311ab10136dc1ab29d6f7e8d6c0d87b7e2c625fce806fb43f7f3b3`。更新后冷、暖应用缓存均在确认提示后按 A，+150、180、211、260 秒采样未见匹配场景；分别有 1,312／1,233 条宿主 PSO `0x8007000E` 失败日志。不把缺失渲染或未到达折算为同场景 FPS，也不把 XMem 修改当作已修复 PSO 创建。
 - **实际运行 BVH：** 两轮都确认 53 个 builder pipeline 就绪且实际运行。B 约 +95.7 s 自行退出，relay Fence 报设备移除；A 约 +144.4 s 自行退出，宿主状态前导报 `E_OUTOFMEMORY`。进程退出码同为 `0x887A0005`，不把两种日志归因合并，也不凭失败时间推断根因。未验证 8 GB+。
 - **下一步：** 先查造成毫秒级 GPU 访问代价的那几类缓冲在真实 dispatch 的读写与驻留，区分哪些页反复被 GPU 读而无需搬运，哪些必须立即交付 CPU。以更小驻留集合替代整个大小阈值，而不是继续扩大准入；核对该集合的常驻 CPU 后备与每次刷新／写回是否可在不延迟来宾可见性的前提下去重。单独查高压首次失败的提交与资源持有，不把关闭 BVH 当作修复。
 
 ## 三项同时启用：改用 `run` 的对照
 
-候选在 `lab/xss-three-way@7cacefac0d9aff524814d3c5d4f04eab4b9d186e`，EXE SHA-256 `1da8866c58f43aa6548cca5f5e6f17f76060241ab703ca95edfe9eda79f84e9a`；`run --execute --console series-s --engine-defaults` 跳过启动预设。未修改上游为 `trustno1-coder/VIctory-NVIDIA/main@fbe3dc20521247298809e978abb05fe7b8cebe0f`，独立 Release SHA-256 `8ed03b0723e83d7d08cbb5d86a3c9b6fc16939cbcd22a877052e506e234fcf6d`，原生 `run --execute --console series-s`。每轮复制同一存档快照、冷应用缓存、30 FPS cap、1 MiB 准入，BVH／DLSS／帧生成关闭。候选 B 显式开 `VICTORY_FENCED_AHEAD_STAGING`、`VICTORY_EAGER_RELAY` 和 `VICTORY_PLACE_WRITABLE`，同 EXE A 三项都关；上游代码未改。
+候选在 `lab/xss-three-way@7cacefac0d9aff524814d3c5d4f04eab4b9d186e`，EXE SHA-256 `1da8866c58f43aa6548cca5f5e6f17f76060241ab703ca95edfe9eda79f84e9a`；`run --execute --console series-s --engine-defaults` 跳过启动预设。每轮复制同一存档快照、冷应用缓存、30 FPS cap、1 MiB 准入，BVH／DLSS／帧生成关闭。候选 B 显式开 `VICTORY_FENCED_AHEAD_STAGING`、`VICTORY_EAGER_RELAY` 和 `VICTORY_PLACE_WRITABLE`，同 EXE A 三项都关。
 
-首次只设 `VICTORY_UPLOAD_AHEAD=1` 时，提前退役的认证数是零。实查还需 `VICTORY_SHOW_AFTER=1` 才在描述符尚未显示时走提前上传分支。因此下表三轮均明确设这两个共同前提和暂存池计数器。B 的日志验证小缓冲已准入、约 35.8 逻辑 MB/帧走冻结回读，且结束前有 32,094 个暂存片段按实际完成认证退役（累计数，不是节省字节）。
+首次只设 `VICTORY_UPLOAD_AHEAD=1` 时，提前退役的认证数是零。实查还需 `VICTORY_SHOW_AFTER=1` 才在描述符尚未显示时走提前上传分支。因此下表 A/B 均明确设这两个共同前提和暂存池计数器。B 的日志验证小缓冲已准入、约 35.8 逻辑 MB/帧走冻结回读，且结束前有 32,094 个暂存片段按实际完成认证退役（累计数，不是节省字节）。
 
 | 条件（按 A 后 +220～275 s） | FPS | ms/帧 | draws/帧 | 显存缓冲上传／回读 MB/帧 | 私有提交峰值 MiB | DXGI Local 范围 MiB | 截至窗口的纹理暂存池峰值 MiB |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | A：三项关 | 7.8 | 127.95 | 4,419 | 56.15／60.3 | 16,431 | 4,649–4,668 | 832 |
 | B：三项开 | 9.5 | 104.9 | 4,467 | 58.6／72.4 | 16,512 | 4,871–4,882 | 640 |
 
-A/B 都通过宿舍画面匹配、转镜头和走动。约 +22% FPS 是相对**本分支三项关**的单轮结果，周期报告中位数，不是对上游的结论，也不能拆分三项贡献。暂存池峰值少 192 MiB，私有提交却多 81 MiB，Local 和显存缓冲回读也上涨。上游 `run` 已匹配账户提示并发 A，到 +276 s 仍未匹配宿舍；记录 1,315 条 PSO `0x8007000E` 错误，无有效同场景 FPS，不能用缺失绘制的输出宣称胜出。**合并条件未触发，默认不变。**
+A/B 都通过宿舍画面匹配、转镜头和走动。约 +22% FPS 是相对**本分支三项关**的单轮结果，周期报告中位数，不能拆分三项贡献。暂存池峰值少 192 MiB，私有提交却多 81 MiB，Local 和显存缓冲回读也上涨。**合并条件未触发，默认不变。**
 
 ## 择优合入：单开小缓冲 vs. 再加纹理暂存退役
 

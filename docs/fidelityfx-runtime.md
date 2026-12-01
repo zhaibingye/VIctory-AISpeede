@@ -10,7 +10,7 @@ Windows / RTX 3060 Laptop / Series S、BVH 关闭的两次隔离实游戏 `play`
 
 ### DLSS 显存预算告警与 FSR 插帧连续性（.28 之后的主线）
 
-在 .28 的 BVH 开启样本中，`slEvaluateFeature` 先成功，随后 600 次返回 39。固定版本 [v2.14.16 的 sl.common](https://github.com/NVIDIA-RTX/Streamline/blob/625db07d4bca5abc67d781c42af7e7fb0761f1b6/source/plugins/sl.common/commonInterface.cpp#L549-L565) 只在派发成功**之后**，才可能把成功改报为“超出显存预算”。旧代码将其当失败，漏记输出、没有恢复宿主命令列表状态，也不再给 FSR 新一帧的深度和运动矢量。现在仅对这项调用区分“成功并告警”和真正错误（参照 VIctory-NVIDIA `374806ca`）。不会重做一次超分，不把 SDK 分配失败算作成功。
+在 .28 的 BVH 开启样本中，`slEvaluateFeature` 先成功，随后 600 次返回 39。固定版本 [v2.14.16 的 sl.common](https://github.com/NVIDIA-RTX/Streamline/blob/625db07d4bca5abc67d781c42af7e7fb0761f1b6/source/plugins/sl.common/commonInterface.cpp#L549-L565) 只在派发成功**之后**，才可能把成功改报为“超出显存预算”。旧代码将其当失败，漏记输出、没有恢复宿主命令列表状态，也不再给 FSR 新一帧的深度和运动矢量。现在仅对这项调用区分“成功并告警”和真正错误。不会重做一次超分，不把 SDK 分配失败算作成功。
 
 本机 RTX 3060 Laptop 6 GiB、XSS、BVH 开、自动质量超分实际选中 DLSS、显式 FSR 2× 的有界测试：首个预算告警后约 182 秒，随后报告的 152 个统计周期均有确认生成，合计 623 次（首个周期跨越告警时刻）。按下账户确认后约 +291 秒，左上角仍显示渲染 4.4 FPS、FSR 估算显示 8.8 FPS。窗口估算只加同一统计周期内成功回调并成功代理 Present 的额外帧；没有确认额外帧显示 `FSR: 0 EXTRA`，主动关闭显示 `FSR: OFF`（已有 FSR 交换链时）。不是物理显示刷新率、显存不足已解决或长时间运行保证。
 

@@ -1,6 +1,6 @@
 # Xbox Series S 游戏如何在 Windows 上运行
 
-核对的是公开 `v0.1.26-beta` 的实际构建源码 `021f32b32c875a2dc126fd9fcd5faaef4168c81e`（`arch/xss-buffer-sync`），不是旧 VNME，也不是未修改的性能对照。下面的源码路径相对于该标签；本机实作树在 `依赖/xss-buffer-sync`。没有分析或保存游戏原始内容。
+核对的是公开 `v0.1.26-beta` 的实际构建源码 `021f32b32c875a2dc126fd9fcd5faaef4168c81e`（`arch/xss-buffer-sync`），不代表当前版本。下面的源码路径相对于该标签；本机实作树在 `依赖/xss-buffer-sync`。没有分析或保存游戏原始内容。
 
 **这是同进程兼容层，不是把整款游戏重编译成 PC 版本，也不是启动一个 Xbox 虚拟机。** CPU 执行原来的 x86-64 游戏代码；平台调用由高层兼容实现或 Windows API 接手；Xbox 图形命令重建为宿主 D3D12 命令，Xbox GPU 着色器在运行期转译成 PC 驱动能接收的 DXIL。
 
@@ -45,10 +45,10 @@ Xbox 统一内存下，游戏可把 CPU 地址交给 GPU；在独显 PC 上，�
 - **纹理**是另一条路径：`texture.rs` 把 Xbox 平铺布局按需解铺排到 staging，再上传到宿主纹理；`victory-formats` 提供布局、BCPack、XMA 等纯格式处理。`victory-pipeline` 是内容寻址缓存/转换框架，不是 GPU PSO 调度器；`victory-game` 留游戏专属格式和兼容线索，核心 GPU/HLE 并不等于支持所有 Xbox 游戏。
 - **裸 GPU 地址**有 `memory.rs` 的 64 KiB 页目录和 arena（例如 BVH）。这是现行 Shadow 路径的专用地址映射，不是统一稀疏 GPU 缓冲。`tiles.rs` 还另有 `VICTORY_LEVELS_ON_DEMAND=1` 的实验性纹理 mip 驻留（默认关）。两者都不等于本地 `main` 的 `SparseBacking` 硬件夹具，更不等于未采用的 VNME。
 - **提交和落地**：`queue.rs::execute` 接收来宾提交与等待；[`host.rs::submit`](https://github.com/zhaibingye/VIctory-AISpeede/blob/v0.1.26-beta/crates/victory-gpu/src/host.rs#L5840) 处理刷新、必要的前导命令和资源状态，再提交宿主队列。允许异步时把提交记为在途 flight；relay 按真实 Fence 判断完成，取回需要的字节、合并并按序向来宾发布结果，最后复用相应资源。CPU 录制完命令、GPU 执行完、CPU 已看到正确数据是三件事；设备移除不能当作完成。
-- **呈现**：`queue.rs::present` 接受 `PresentX`；`host.rs::present_planes` 获取宿主纹理。Series S 有效的场景和 UI 双平面由 `compose.rs` 缩放、合成到 DXGI 后台缓冲，再送显；支持的单平面可复制。应用层请求过 Present 不代表 GPU 已画出正确内容，甚至 DXGI 成功也不能证明上游像素正确。
+- **呈现**：`queue.rs::present` 接受 `PresentX`；`host.rs::present_planes` 获取宿主纹理。Series S 有效的场景和 UI 双平面由 `compose.rs` 缩放、合成到 DXGI 后台缓冲，再送显；支持的单平面可复制。应用层请求过 Present 不代表 GPU 已画出正确内容，DXGI 成功也不能证明合成前的像素正确。
 
 ## 证据与下一步
 
 本次只读代码并跑合成验证，**未修改运行时代码，未启动游戏**。普通系统临时目录下，Loader 46 项、HLE 175 项通过（另有两项忽略）；Loader 的 `hle-probe` 真实映射了合成 PE、绑定 HLE／宿主／自带 DLL 并执行回调。两项 Shader 定向用例和实际 D3D12 双平面合成像素夹具通过。另一次用包含非 ASCII 路径的临时目录，HLE 测试末尾原样传给宿主的窄字符 `fopen` 断言失败；不把正常临时目录的通过外推成任意路径均可用。
 
-接下来适合挑一个真实宿舍帧，逐个对齐两个具体对象：**一份热可写缓冲**，追从游戏地址、描述符到宿主 Fence 和下一个消费者；**一处可见材质**，追从着色器、资源写入到合成。这样才能判断哪些页适合稀疏后备、哪笔上传或回读真的能删除、紫色第一次出现在哪个 pass。现有实机证据见[缓冲同步审计](buffer-sync.md)、[画面验收](xss-render-correctness.md)和[最新 fork 对照](victory-fork-run.md)。
+接下来适合挑一个真实宿舍帧，逐个对齐两个具体对象：**一份热可写缓冲**，追从游戏地址、描述符到宿主 Fence 和下一个消费者；**一处可见材质**，追从着色器、资源写入到合成。这样才能判断哪些页适合稀疏后备、哪笔上传或回读真的能删除、紫色第一次出现在哪个 pass。现有实机证据见[缓冲同步审计](buffer-sync.md)和[画面验收](xss-render-correctness.md)。
