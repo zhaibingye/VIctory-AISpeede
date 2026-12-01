@@ -305,9 +305,13 @@ fn rest() -> u32 {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    make_from_with_rest(device, source, rest())
+}
+
+fn make_from_with_rest(device: &ID3D12Device, source: &str, take_rest: u32) -> windows::core::Result<Clamp> {
     #[cfg(feature = "diagnostics")]
     let batched = source == batch::SOURCE;
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = &format!("#define WIDEST {}u\n#define REST {take_rest}\n{source}", widest(amd(device)));
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -2610,8 +2614,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     /// left then, and the records as clamped.
     fn four_records_of_a_group(rest: bool) -> Option<(u32, Vec<u32>)> {
         let mut warp = WarpHarness::new()?;
-        let source = SOURCE.replace("REST ?", if rest { "true ?" } else { "false ?" });
-        let clamp = make_from(&warp.device, &source).expect("the clamp must compile on WARP");
+        let clamp = make_from_with_rest(&warp.device, SOURCE, u32::from(rest)).expect("the clamp must compile on WARP");
         const KIND_DRAW: u32 = 0;
         const STRIDE: u32 = 16;
         const BUDGET_CAP: u32 = 1 << 27;
@@ -2701,8 +2704,10 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             }
             sig.unwrap()
         };
-        // Three records of 65,535 x 16 groups: about half the budget each.
-        let Some((big, big_ptr)) = host.shared_buffer(3 * u64::from(STRIDE)) else {
+        // 2^20 groups x 64 threads = exactly half the list budget per record.
+        // No over-budget record needs to take the rest for this test to fill it.
+        const BIG_RECORDS: u32 = 2;
+        let Some((big, big_ptr)) = host.shared_buffer(u64::from(BIG_RECORDS * STRIDE)) else {
             return;
         };
         let Some((small, small_ptr)) = host.shared_buffer(u64::from(STRIDE)) else {
@@ -2713,8 +2718,8 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         };
         // SAFETY: mapped buffers of these sizes; nothing runs yet.
         unsafe {
-            for i in 0..3 {
-                let words = [65535u32, 16, 1];
+            for i in 0..BIG_RECORDS as usize {
+                let words = [32_768u32, 32, 1];
                 std::ptr::copy_nonoverlapping(
                     words.as_ptr().cast::<u8>(),
                     big_ptr.add(i * STRIDE as usize),
@@ -2728,7 +2733,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         let hits_gpu = unsafe { hits_buf.GetGPUVirtualAddress() };
         for round in 0..2 {
             // Spends the budget (clamped, not executed), then one group.
-            bound(&list, (&big, 0), None, (KIND_DISPATCH, STRIDE, 3)).unwrap();
+            bound(&list, (&big, 0), None, (KIND_DISPATCH, STRIDE, BIG_RECORDS)).unwrap();
             let scratch = bound(&list, (&small, 0), None, (KIND_DISPATCH, STRIDE, 1)).unwrap();
             // SAFETY: an open list; the worker's root signature and
             // pipeline; buffers the test holds until the list has run.
@@ -3157,47 +3162,65 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let Some(mut warp) = WarpHarness::new() else {
             return;
         };
-        let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
-        const BUDGET: u32 = 1 << 27;
-        // 2^26 vertices each, as much as a draw is let run: two fill it.
-        for (times, records, filled) in [(1u32, 3u64, 2usize), (2, 1, 1), (1, 1, 1), (3, 1, 0)] {
-            let (_src, src_ptr, src_gpu) = warp.shared_buffer(64 << 10);
+        for take_rest in [false, true] {
+            check_batch_charges(&mut warp, take_rest);
+        }
+    }
+
+    fn check_batch_charges(warp: &mut WarpHarness, take_rest: bool) {
+        let pass = make_from_with_rest(&warp.device, batch::SOURCE, u32::from(take_rest))
+            .expect("the batched clamp must compile on WARP");
+        const BUDGET: u64 = 1 << 27;
+        const DRAW: [u32; 4] = [1 << 22, 16, 5, 6]; // 2^26 vertex instances per execution
+        // Each entry is a distinct job's execution count. All jobs are in one
+        // group (lane order); 64 single draws request 2^32 instances in total.
+        let cases: &[&[u32]] = &[&[1, 1, 1], &[2], &[1], &[3], &[1, 3, 1], &[1; 64], &[batch::TIMES; 3]];
+        for &repeats in cases {
+            let bytes = repeats.len() as u64 * u64::from(batch::SLOT);
+            let (_src, src_ptr, src_gpu) = warp.shared_buffer(repeats.len() as u64 * 16);
             let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
-            let (back, back_ptr, _) = warp.shared_buffer(1024);
+            let (back, back_ptr, _) = warp.shared_buffer(bytes);
             let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
-            let dst = warp.default_uav(64 << 10);
+            let dst = warp.default_uav(bytes);
             batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
             // SAFETY: mapped buffers, which the list has not read yet.
             let mut table = unsafe {
                 std::ptr::write_bytes(budget_ptr, 0, 256);
-                for r in 0..records {
-                    for (w, word) in [1u32 << 22, 16, 5, 6].into_iter().enumerate() {
-                        src_ptr.cast::<u32>().add(r as usize * 4 + w).write_volatile(word);
-                    }
+                for r in 0..repeats.len() {
+                    std::ptr::copy_nonoverlapping(DRAW.as_ptr(), src_ptr.cast::<u32>().add(r * 4), 4);
                 }
                 batch::Table::new(table_ptr, 0, [1, 0, 0, 0])
             };
-            for _ in 0..times {
-                for r in 0..records {
-                    assert_eq!(table.place(1, r * 16, 0), Some(r * u64::from(batch::SLOT)));
+            for (r, &times) in repeats.iter().enumerate() {
+                for _ in 0..times {
+                    assert_eq!(table.place(1, r as u64 * 16, 0), Some(r as u64 * u64::from(batch::SLOT)));
                 }
             }
             // SAFETY: an open list; the records are readable as arguments.
             unsafe {
                 warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                warp.list.CopyBufferRegion(&back, 0, &dst, 0, 256);
+                warp.list.CopyBufferRegion(&back, 0, &dst, 0, bytes);
             }
             warp.submit_and_wait();
-            // SAFETY: the list has run; mapped words.
-            let (spent, out): (u32, Vec<u32>) = unsafe {
-                (
-                    budget_ptr.cast::<u32>().read_volatile(),
-                    (0..records as usize).map(|r| back_ptr.cast::<u32>().add(r * batch::SLOT as usize / 4).read_volatile()).collect(),
-                )
-            };
-            assert_eq!(out.iter().filter(|&&v| v == 1 << 22).count(), filled, "{times} times {records}: {out:?}");
-            assert!(out.iter().all(|&v| v == 0 || v == 1 << 22));
-            assert_eq!(spent, BUDGET.min((1 << 26) * times * records as u32));
+            let mut remaining = BUDGET;
+            for (r, &times) in repeats.iter().enumerate() {
+                // All executions of a job share the same arguments: either all
+                // fit or none run. A refused job need not consume the remainder.
+                let charge = u64::from(DRAW[0]) * u64::from(DRAW[1]) * u64::from(times);
+                let expected = if let Some(left) = remaining.checked_sub(charge) {
+                    remaining = left;
+                    DRAW
+                } else {
+                    if take_rest { remaining = 0; }
+                    [0, 0, DRAW[2], DRAW[3]]
+                };
+                // SAFETY: the list has completed; each mapped slot begins with a draw.
+                let actual = unsafe { back_ptr.add(r * batch::SLOT as usize).cast::<[u32; 4]>().read_volatile() };
+                assert_eq!(actual, expected, "REST={take_rest}, repeats={repeats:?}, record {r}");
+            }
+            // SAFETY: the list has completed; first mapped budget word.
+            let spent = unsafe { budget_ptr.cast::<u32>().read_volatile() };
+            assert_eq!(u64::from(spent), BUDGET - remaining, "REST={take_rest}, repeats={repeats:?}");
         }
     }
 
