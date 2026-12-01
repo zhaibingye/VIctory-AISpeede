@@ -25,6 +25,8 @@ tempfile.workspace = true
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
+# Bounded, local one-shot observation. Absent in ordinary release builds.
+consumer-audit = []
 # Read-only FG observations for victory-hle's opt-in native integration test.
 sr-smoke = []
 

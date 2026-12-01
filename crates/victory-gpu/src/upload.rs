@@ -63,13 +63,24 @@ pub(crate) struct Reservation(NonZeroUsize);
 // In the release test, keep parallel users of this allocator from taking
 // the same address between VirtualFree and VirtualQuery.
 #[cfg(test)]
-static RESERVATION_TEST_LOCK: Mutex<()> = Mutex::new(());
+pub(super) static RESERVATION_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 impl Reservation {
     pub(crate) fn new(len: usize) -> Option<Self> {
         #[cfg(test)]
         let _lock = RESERVATION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         allocate(len).map(Self)
+    }
+
+    /// Host-owned CPU image only: never named by a guest address or a GPU
+    /// descriptor, and not write-watched (the page journal supplies changes).
+    pub(crate) fn private_image(len: usize) -> Option<Self> {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        #[cfg(test)]
+        let _lock = RESERVATION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: let the OS choose a fresh, page-aligned zeroed allocation.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        NonZeroUsize::new(base as usize).map(Self)
     }
 
     /// The allocation base, valid while this owner lives or after `keep`.

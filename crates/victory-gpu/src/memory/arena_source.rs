@@ -96,8 +96,26 @@ impl Originals {
 }
 
 impl PageJournal {
+    /// A clean slot, with its earlier CPU values still in staging.
+    pub(super) fn clean(generation: u64, words: usize) -> Self {
+        Self {
+            generation,
+            words,
+            pending: Pending::Partial {
+                originals: Originals::empty(),
+                forced: ByteRanges::default(),
+            },
+        }
+    }
+
+    /// A new owner needs the whole slot, even where its values equal the old owner's.
+    pub(super) fn whole(generation: u64, words: usize) -> Self {
+        Self { generation, words, pending: Pending::Whole }
+    }
+
     /// Initialize the entire slot, which must be frozen even if all zero.
     /// `initial` and `staging` must have identical lengths.
+    #[cfg(test)]
     pub(super) fn new(generation: u64, staging: &mut [u32], initial: &[u32]) -> Self {
         staging.copy_from_slice(initial);
         Self {
@@ -109,6 +127,7 @@ impl PageJournal {
 
     /// Reuse the slot for a strictly newer generation of the same size. This
     /// replaces any pending changes; the caller must retire the old ownership.
+    #[cfg(test)]
     pub(super) fn reset(&mut self, generation: u64, staging: &mut [u32], initial: &[u32]) -> bool {
         if generation <= self.generation
             || staging.len() != self.words
@@ -203,6 +222,7 @@ impl PageJournal {
     /// for a mutable staging reference or a partial packet. An allocation
     /// failure before submission permits retry; a failure after commands
     /// were submitted with uncertain completion does not.
+    #[cfg(test)]
     pub(super) fn try_freeze<T, E>(
         &mut self,
         generation: u64,
@@ -220,6 +240,7 @@ impl PageJournal {
     /// Call only after a successful frozen commit for this generation, and
     /// before making another observation. A generation identifies ownership,
     /// not a snapshot: it cannot be used to acknowledge an older freeze.
+    #[cfg(test)]
     fn published(&mut self, generation: u64) -> bool {
         if generation != self.generation {
             return false;

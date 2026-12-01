@@ -64,13 +64,17 @@
 //!
 //! A packed structure is gone when title memory has no header of it any more
 //! (looked at over [`SWEEP`] frames); the pages it alone has are given back.
+//! A replacement at the same address keeps the intersecting pages' slots;
+//! old-only pages are eligible for return in a later sweep, not at submission.
 //!
-//! **Pages from faults go round**: at most [`FAULT_MB`] of arena pages are
+//! **On the legacy path pages from faults go round**: at most [`FAULT_MB`] of arena pages are
 //! held because a shader found them empty. A present page leaves no note, so
 //! whether such a page is still read is not known; at the limit the oldest
 //! goes for the new one, and if it was still read its note comes back in the
 //! next frame and it is made again from title memory (one frame of zeros
-//! there; counted, see [`Memory::report`]). A page a list names, or a packed
+//! there; counted, see [`Memory::report`]). Joined backing instead keeps the
+//! original [`JOINED_FAULT_LIMIT`] admissions without fault-driven eviction.
+//! On the recycling path a page a list names, or a packed
 //! structure is unpacked in, is no longer one of these: it may hold what is
 //! on the card alone. A page whose title memory is gone goes at once.
 //!
@@ -78,18 +82,21 @@
 //! shortcut: pages a list does not name are looked at again in turn, over
 //! [`SWEEP`] frames.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::ops::Range;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+
+mod arena_source;
+use arena_source::PageJournal;
 
 use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
 use windows::Win32::Graphics::Direct3D12::*;
 
-use crate::descriptor::host::HostHeap;
+use crate::descriptor::host::{HostHeap, MemorySlots};
 use crate::host::{HostList, host};
 use crate::shadow::Shadow;
-
-#[cfg(test)]
-mod arena_source;
+use crate::upload::Reservation;
 
 /// Copies that can be numbered (the run of heap slots is one longer).
 const COPIES: u32 = (1 << 12) - 1;
@@ -182,6 +189,30 @@ const FAULT_YOUNG: u64 = 128;
 /// A page given back and wanted again within so many frames was still read
 /// (a submission lands up to two frames late).
 const FAULT_SOON: u64 = 4;
+/// The joined mode retains the fault admission limit of its verified single-image path.
+const JOINED_FAULT_LIMIT: usize = 2048;
+
+pub(super) fn budget_probe() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BUDGET_PROBE").is_some_and(|v| v == "1"))
+}
+
+/// Sample the CPU directory and the Windows mapping without calling
+/// `texture::committed` or the write watch, which can materialize pages.
+fn fault_bucket(page: u64, mapped_now: bool, registered: bool, fully_committed: bool) -> usize {
+    if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 {
+        0
+    } else if mapped_now {
+        1
+    } else if registered {
+        2
+    } else if fully_committed {
+        3
+    } else {
+        4
+    }
+}
+
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
@@ -202,16 +233,16 @@ pub(crate) enum Use {
 
 /// A GPU slot's identity does not include the CPU source address. A
 /// directory entry is a numbered buffer and a byte offset in that buffer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ArenaSlot {
     copy: usize,
     offset: usize,
 }
 
 impl ArenaSlot {
-    /// The legacy source is write-watched memory at the shadow's span. Only
-    /// CPU refresh code needs to interpret it as an address.
-    fn legacy_source(self, arena: &Shadow) -> usize {
+    /// CPU image at the shadow's span: either the legacy watched reservation
+    /// or the joined staging image. Never encode this address in a directory entry.
+    fn cpu_address(self, arena: &Shadow) -> usize {
         let (start, len) = arena.span();
         debug_assert!(self.offset.is_multiple_of(PAGE as usize));
         debug_assert!(self.offset as u64 + PAGE <= len);
@@ -245,6 +276,9 @@ struct Packed {
     len: u64,
     /// Its first two dwords in title memory.
     header: u64,
+    /// Arena pages actually claimed, in page order. A failed admission or
+    /// a page already backed by a title buffer does not add an arena claim.
+    owned: Vec<u64>,
 }
 
 struct Memory {
@@ -270,6 +304,10 @@ struct Memory {
     /// Their addresses in the order they came, and where the sweep is.
     packed_order: Vec<u64>,
     packed_sweep: usize,
+    /// Old-only claims from replacements: the submission that landed them
+    /// and the pages still held on its behalf, in submission order.
+    replaced: VecDeque<(u64, Vec<u64>)>,
+    joined: Option<Joined>,
     /// Places of pages that are free, independent of any CPU mapping.
     free: Vec<ArenaSlot>,
     /// Copies of title buffers the builder may store in.
@@ -296,9 +334,9 @@ struct Memory {
     /// again in it); the page last asked for got no place for want of room.
     full: bool,
     turned: bool,
-    /// Per host view heap (by address): the first slot of its run, and how
+    /// Per host view heap generation: the first slot of its run, and how
     /// many copies have their view there.
-    heaps: HashMap<usize, (u32, u32)>,
+    heaps: HashMap<u64, (u32, u32)>,
     /// The frame the faults were last read in.
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
@@ -323,6 +361,8 @@ struct Stats {
     /// Pages looked at, bytes that changed, packed structures sent.
     looked: u64,
     changed: u64,
+    initial_forced: u64,
+    packed_forced: u64,
     packed: u64,
     packed_bytes: u64,
     gone: u64,
@@ -350,6 +390,116 @@ unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
+/// Transient changes to the sole CPU copies, under MEMORY. The journal holds
+/// pre-cut CPU values only where needed. It never stores GPU-authored values.
+#[derive(Default)]
+struct Joined {
+    pages: BTreeMap<ArenaSlot, (u64, PageJournal)>,
+    directory: BTreeSet<u64>,
+    new_directory: bool,
+    heaps: HashMap<usize, Weak<MemorySlots>>,
+}
+
+impl Joined {
+    fn observe(&mut self, held: &Held, shadow: &Shadow, from: usize, title: &[u32], force: bool) -> usize {
+        let (_, journal) = self.pages.entry(held.slot).or_insert_with(|| {
+            (held.serial, PageJournal::clean(held.serial, PAGE as usize / 4))
+        });
+        // SAFETY: the live arena slot is mapped and aligned. Only MEMORY's
+        // owner writes it. The GPU sees only the other buffer and owned sends.
+        let image = unsafe { std::slice::from_raw_parts_mut(held.slot.cpu_address(shadow) as *mut u32, PAGE as usize / 4) };
+        let from = from / 4;
+        let changed = image[from..from + title.len()].iter().zip(title).filter(|(a, b)| a != b).count();
+        assert!(journal.observe(held.serial, image, from, title, force));
+        changed
+    }
+}
+
+fn join_backing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_JOINED_ARENA").is_some_and(|v| v == "1")
+        && crate::host::can_join_bvh_arena())
+}
+
+/// Locked only while forming one immutable copy packet. This also covers the
+/// exact CPU directory values and the descriptor runs that will see them.
+pub(super) struct SendCut<'a>(MutexGuard<'a, Option<Memory>>);
+
+pub(super) fn send_cut() -> Option<SendCut<'static>> {
+    if !join_backing() {
+        return None;
+    }
+    let memory = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    memory.as_ref()?.joined.as_ref()?;
+    Some(SendCut(memory))
+}
+
+impl SendCut<'_> {
+    /// Advertise ranges for the normal uploader while all images stay still.
+    pub(super) fn stage(&mut self) -> bool {
+        let m = self.0.as_mut().expect("live joined memory");
+        let j = m.joined.as_mut().expect("joined memory");
+        j.heaps.retain(|_, weak| {
+            let Some(run) = weak.upgrade() else { return false };
+            let start = run.installed.load(Ordering::Relaxed);
+            for (i, shadow) in m.copies.iter().enumerate().skip(start) {
+                run.install(i, &shadow.buffer, shadow.span().1);
+            }
+            run.installed.store(m.copies.len(), Ordering::Relaxed);
+            true
+        });
+        let mut dirty = j.new_directory || !j.directory.is_empty();
+        if j.new_directory {
+            m.directory.1.resend(0, u64::from(MEMORY_PAGES) as usize * 8);
+        } else {
+            for &page in &j.directory {
+                m.directory.1.resend(page as usize * 8, page as usize * 8 + 8);
+            }
+        }
+        for (&slot, (generation, journal)) in &j.pages {
+            let shadow = &m.copies[slot.copy];
+            let base = slot.offset;
+            let at = slot.cpu_address(shadow);
+            // SAFETY: a live slot held immutable by the cut guard until the
+            // packet has copied its ranges (including worker joins).
+            let image = unsafe { std::slice::from_raw_parts(at as *const u32, PAGE as usize / 4) };
+            for range in journal.ranges(*generation, image).expect("live slot journal") {
+                shadow.resend(base + range.start * 4, base + range.end * 4);
+                dirty = true;
+            }
+        }
+        dirty
+    }
+
+    /// After the complete immutable packet has been copied, or if it was empty.
+    pub(super) fn acknowledge(mut self) {
+        let j = self.0.as_mut().unwrap().joined.as_mut().unwrap();
+        j.pages.clear();
+        j.directory.clear();
+        j.new_directory = false;
+    }
+}
+
+// The journal remains authoritative until the entire packet is immutable. If
+// a cut was abandoned even before card_dirty() drained its advertised spans,
+// retract those spans: a subsequent CPU write may revert some of their words.
+impl Drop for SendCut<'_> {
+    fn drop(&mut self) {
+        let Some(m) = self.0.as_ref() else { return };
+        let Some(j) = &m.joined else { return };
+        if j.new_directory || !j.directory.is_empty() {
+            m.directory.1.discard_joined_resend();
+        }
+        let mut last = None;
+        for slot in j.pages.keys() {
+            if last != Some(slot.copy) {
+                m.copies[slot.copy].discard_joined_resend();
+                last = Some(slot.copy);
+            }
+        }
+    }
+}
+
 /// What a draw binds.
 pub(crate) struct Ready {
     pub(crate) directory: u64,
@@ -359,27 +509,56 @@ pub(crate) struct Ready {
     pub(crate) base: u32,
 }
 
-/// Only failed, unpublished reservations reach this diagnostic. The owner
-/// releases them as the caller returns; no live submission names these bytes.
+/// Only failed, unpublished reservations reach this diagnostic. The caller drops
+/// any allocations it acquired; no live submission names these bytes.
 fn note_unpublished_backing(bytes: u64, stage: &'static str) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static FAILURES: AtomicU64 = AtomicU64::new(0);
     let count = FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
     if count.is_power_of_two() {
-        tracing::warn!(count, bytes, stage, "releasing an unpublished by-address reservation");
+        tracing::warn!(count, bytes, stage, "failed to admit an unpublished by-address backing");
     }
+}
+
+/// A refused number must release both sides without publishing the backing.
+fn numbered_arena<B>(
+    source: Option<Reservation>,
+    backing: B,
+    number: impl FnOnce(&B) -> Option<usize>,
+    publish: impl FnOnce(B),
+) -> Option<usize> {
+    let n = number(&backing)?;
+    if let Some(source) = source {
+        source.keep();
+    }
+    publish(backing);
+    Some(n)
 }
 
 impl Memory {
     fn new() -> Option<Memory> {
+        Self::new_backing(join_backing())
+    }
+
+    fn new_backing(joined: bool) -> Option<Memory> {
         let host = host()?;
         let bytes = u64::from(MEMORY_PAGES) * 8;
-        // Zeroed, and watched for writes as the title's memory is.
-        let entries = crate::upload::Reservation::new(bytes as usize)?;
-        let Some(directory) = crate::shadow::by_address(entries.address() as u64, bytes) else {
+        let joined = joined.then(|| Joined { new_directory: true, ..Default::default() });
+        let entries = if joined.is_some() { None } else { Some(Reservation::new(bytes as usize)?) };
+        let backing = match &entries {
+            Some(entries) => crate::shadow::by_address(entries.address() as u64, bytes),
+            None => crate::shadow::by_address_joined(bytes),
+        };
+        let Some(directory) = backing else {
             note_unpublished_backing(bytes, "directory buffer");
             return None;
         };
+        let cpu_dir = directory.shadow().span().0 as usize;
+        if joined.is_some() {
+            // SAFETY: fresh staging for the directory, all entries initially empty.
+            unsafe { std::ptr::write_bytes(cpu_dir as *mut u8, 0, bytes as usize) };
+            tracing::info!(cpu_only = directory.shadow().private_cpu_side(), "BVH joined arena: one CPU image for each arena and its directory");
+        }
         crate::host::name(&directory.shadow().buffer, || "title memory by address: directory".into());
         // Twice the notes a shader knows of: the programs that walk leave
         // theirs in the first half, the builder in the second ([`ready`]).
@@ -393,8 +572,12 @@ impl Memory {
         // SAFETY: a live buffer.
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
         tracing::info!("title memory by address: a shader reads or writes through raw addresses");
+        if let Some(entries) = entries {
+            entries.keep();
+        }
         Some(Memory {
-            directory: (entries.keep() as *mut u32, directory.publish()),
+            directory: (cpu_dir as *mut u32, directory.publish()),
+            joined,
             faults: (faults, data.cast::<u32>(), gpu),
             copies: Vec::new(),
             numbers: HashMap::new(),
@@ -406,6 +589,7 @@ impl Memory {
             packed: HashMap::new(),
             packed_order: Vec::new(),
             packed_sweep: 0,
+            replaced: Default::default(),
             free: Vec::new(),
             open: Default::default(),
             faulted: 0,
@@ -435,6 +619,22 @@ impl Memory {
         debug_assert!(page < u64::from(MEMORY_PAGES));
         // SAFETY: inside the directory.
         unsafe { self.directory.0.add(page as usize * 2) }
+    }
+
+    fn set_entry(&mut self, page: u64, entry: Option<(usize, u64)>) {
+        let ptr = self.entry(page);
+        // SAFETY: two dwords in the live CPU directory, serialized by MEMORY.
+        unsafe {
+            let before = (ptr.read(), ptr.add(1).read());
+            let after = entry.map_or((0, before.1), |(n, off)| (n as u32 + 1, off as u32));
+            if before != after {
+                ptr.add(1).write_volatile(after.1);
+                ptr.write_volatile(after.0);
+                if let Some(j) = &mut self.joined {
+                    j.directory.insert(page);
+                }
+            }
+        }
     }
 
     /// The place in `copies` of the copy that holds `page`, if one does.
@@ -535,14 +735,14 @@ impl Memory {
                     let entry = self.entry(at / PAGE);
                     // SAFETY: an entry of the directory.
                     if unsafe { entry.read() } == 0 {
-                        close(entry, n, at - first);
+                        self.set_entry(at / PAGE, Some((n | MEMORY_READ_ONLY as usize, at - first)));
                     }
                     at += PAGE;
                 }
             }
             // SAFETY: as above.
             if unsafe { self.entry(page).read() } == 0 {
-                close(self.entry(page), n, start - shadow.span().0);
+                self.set_entry(page, Some((n | MEMORY_READ_ONLY as usize, start - shadow.span().0)));
             }
             return true;
         }
@@ -554,7 +754,7 @@ impl Memory {
             {
                 drop(backing.publish());
                 self.windows += 1;
-                fill(self.entry(page), n, 0);
+                self.set_entry(page, Some((n, 0)));
                 return true;
             }
             return false;
@@ -653,9 +853,11 @@ impl Memory {
         if held.fault != 0 {
             self.fault_held[usize::from(held.fault) - 1] -= 1;
         }
+        if let Some(j) = &mut self.joined {
+            j.pages.remove(&held.slot);
+        }
+        self.set_entry(page, None);
         self.free.push(held.slot);
-        // SAFETY: an entry of the directory, under the mutex.
-        unsafe { self.entry(page).write_volatile(0) };
     }
 
     /// The age in frames of the oldest page held from a fault.
@@ -697,27 +899,26 @@ impl Memory {
 
     fn add_arena(&mut self, len: u64) -> Result<(), ArenaAddError> {
         debug_assert!(len > 0 && len <= ARENA && len.is_multiple_of(PAGE));
-        let Some(reservation) = crate::upload::Reservation::new(len as usize) else {
-            if arena_fallback() {
-                use std::sync::atomic::{AtomicU64, Ordering};
-                static FAILURES: AtomicU64 = AtomicU64::new(0);
-                let n = FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
-                if n.is_power_of_two() {
-                    tracing::warn!(bytes = len, failures = n, "title memory by address: CPU arena reservation failed");
-                }
-            }
-            return Err(ArenaAddError::Source);
+        let source = if self.joined.is_some() {
+            None
+        } else {
+            Some(Reservation::new(len as usize).ok_or_else(|| {
+                note_unpublished_backing(len, "arena source allocation");
+                ArenaAddError::Source
+            })?)
         };
-        let Some(backing) = crate::shadow::by_address(reservation.address() as u64, len) else {
+        let backing = match &source {
+            Some(source) => crate::shadow::by_address(source.address() as u64, len),
+            None => crate::shadow::by_address_joined(len),
+        }.ok_or_else(|| {
             note_unpublished_backing(len, "arena buffer");
-            return Err(ArenaAddError::Buffer);
-        };
-        let Some(n) = self.number(backing.shadow().clone()) else {
-            note_unpublished_backing(len, "arena descriptor");
-            return Err(ArenaAddError::Descriptor);
-        };
-        reservation.keep();
-        drop(backing.publish());
+            ArenaAddError::Buffer
+        })?;
+        let n = numbered_arena(source, backing, |b| self.number(b.shadow().clone()), |b| drop(b.publish()))
+            .ok_or_else(|| {
+                note_unpublished_backing(len, "arena descriptor");
+                ArenaAddError::Descriptor
+            })?;
         self.arenas.push(n);
         // The lowest first, exactly the pages physically allocated.
         self.free.extend((0..(len / PAGE) as usize).rev().map(|i| ArenaSlot { copy: n, offset: i * PAGE as usize }));
@@ -726,14 +927,21 @@ impl Memory {
 
     /// Bind `page` to a slot that was taken from the free list.
     fn hold(&mut self, page: u64, slot: ArenaSlot) {
-        self.holdings += 1;
+        self.holdings = self.holdings.checked_add(1).expect("by-address slot generation exhausted");
         let serial = self.holdings;
+        if let Some(j) = &mut self.joined {
+            // The new owner initializes *every* dword before its directory entry can be frozen.
+            let cpu = slot.cpu_address(&self.copies[slot.copy]);
+            crate::host::copy_mapped(cpu as *mut u8, (page * PAGE) as *const u8, PAGE as usize, false);
+            j.pages.insert(slot, (serial, PageJournal::whole(serial, PAGE as usize / 4)));
+            self.stats.initial_forced += PAGE;
+        }
         self.pages.insert(
             page,
             Held { slot, taken: 0, looked: u64::MAX, born: self.frame, serial, fault: 0, owners: 0, theirs: false },
         );
         self.order.push((page, serial));
-        fill(self.entry(page), slot.copy, slot.offset as u64);
+        self.set_entry(page, Some((slot.copy, slot.offset as u64)));
     }
 
     /// Where the arena page `page` of title memory lies on the card: the
@@ -757,8 +965,17 @@ impl Memory {
     /// `heap`'s run of slots with a view of each numbered copy, made or
     /// brought up to the copies there are ([`ready`] does the same): the
     /// slot of its null view.
-    fn run(&mut self, heap: &HostHeap) -> Option<u32> {
-        let key = std::ptr::from_ref(heap) as usize;
+    fn run(&mut self, list: &HostList, heap: &HostHeap) -> Option<u32> {
+        if let Some(joined) = &mut self.joined {
+            let run = heap.memory_slots(COPIES)?;
+            let key = Arc::as_ptr(run) as usize;
+            if list.first_use(key) {
+                joined.heaps.insert(key, Arc::downgrade(run));
+                list.hold_memory_slots(run.clone());
+            }
+            return Some(run.base);
+        }
+        let key = heap.id();
         let (base, made) = match self.heaps.get(&key) {
             Some(&run) => run,
             None => {
@@ -777,20 +994,23 @@ impl Memory {
         Some(base)
     }
 
-    /// The packed structure at `address` is gone: the pages it alone had are
-    /// given back.
-    fn gone(&mut self, address: u64) {
-        let Some(packed) = self.packed.remove(&address) else { return };
+    /// Drop exactly the claim this packed structure acquired. Last release
+    /// cancels any unfrozen journal together with its old directory mapping.
+    fn release_packed(&mut self, page: u64) {
+        let held = self.pages.get_mut(&page).expect("a packed claim has an arena page");
+        held.owners -= 1;
+        if held.owners == 0 && held.theirs {
+            self.let_go(page);
+        }
+    }
+
+    /// The packed structure at this position in the sweep is gone.
+    fn gone(&mut self, index: usize) {
+        let address = self.packed_order.swap_remove(index);
+        let packed = self.packed.remove(&address).expect("packed order contains only live addresses");
         crate::guide::went(address);
-        for page in address / PAGE..=(address + packed.len - 1) / PAGE {
-            let Some(held) = self.pages.get_mut(&page) else { continue };
-            held.owners = held.owners.saturating_sub(1);
-            if held.owners == 0 && held.theirs {
-                self.free.push(held.slot);
-                self.pages.remove(&page);
-                // SAFETY: an entry of the directory, under the mutex.
-                unsafe { self.entry(page).write_volatile(0) };
-            }
+        for page in packed.owned {
+            self.release_packed(page);
         }
         self.stats.gone += 1;
     }
@@ -829,16 +1049,29 @@ impl Memory {
                 }
             }
         }
+        self.sweep_packed(crate::host::submissions().1);
+    }
+
+    fn sweep_packed(&mut self, finished: u64) {
+        // Do not return an old slot while the submission that replaced its
+        // owner may still see the old directory. From here we rely on the
+        // same directory refresh and lifetime assumptions as ordinary gone.
+        while self.replaced.front().is_some_and(|(submission, _)| *submission <= finished) {
+            let (_, pages) = self.replaced.pop_front().unwrap();
+            for page in pages {
+                self.release_packed(page);
+            }
+        }
         for _ in 0..self.packed_order.len().div_ceil(SWEEP) {
-            self.packed_sweep = (self.packed_sweep + 1) % self.packed_order.len();
-            let address = self.packed_order[self.packed_sweep];
-            if !self.packed.contains_key(&address) {
-                self.packed_order.swap_remove(self.packed_sweep);
+            let index = self.packed_sweep % self.packed_order.len();
+            if self.there(self.packed_order[index]) {
+                self.packed_sweep = index + 1;
+            } else {
+                self.gone(index);
+                self.packed_sweep = index;
                 if self.packed_order.is_empty() {
                     break;
                 }
-            } else if !self.there(address) {
-                self.gone(address);
             }
         }
     }
@@ -862,7 +1095,7 @@ impl Memory {
         );
         for page in first.div_ceil(PAGE)..(first + len) / PAGE {
             if self.copy_of(page) == Some(n) {
-                fill(self.entry(page), n, page * PAGE - first);
+                self.set_entry(page, Some((n, page * PAGE - first)));
             }
         }
     }
@@ -908,8 +1141,19 @@ impl Memory {
             }
             let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
             let shadow = &self.copies[held.slot.copy];
+            if let Some(j) = &mut self.joined {
+                // hold() already initialized the slot and forced its first cut.
+                // A first write-watch scan *after* that cut is an ordinary observation:
+                // unchanged CPU words may now have GPU-owned values.
+                let mut title = [0u32; PIECE / 4];
+                for piece in (0..PAGE as usize).step_by(PIECE) {
+                    crate::host::copy_mapped(title.as_mut_ptr().cast(), ((page * PAGE) as usize + piece) as *const u8, PIECE, false);
+                    self.stats.changed += j.observe(held, shadow, piece, &title, false) as u64 * 4;
+                }
+                continue;
+            }
             let base = held.slot.offset;
-            let source = held.slot.legacy_source(shadow);
+            let source = held.slot.cpu_address(shadow);
             let mut title = [0u8; PIECE];
             for piece in (0..PAGE as usize).step_by(PIECE) {
                 let from = (page * PAGE) as usize + piece;
@@ -920,6 +1164,7 @@ impl Memory {
                 self.stats.changed += merge(&title, ours, never) as u64 * 4;
             }
             if never {
+                self.stats.initial_forced += PAGE;
                 shadow.resend(base, base + PAGE as usize);
             }
         }
@@ -943,7 +1188,7 @@ impl Memory {
     /// there now goes up. When the dispatch is recorded it may not be there
     /// yet: the title's queue waits for its streaming. (Nothing is asked of
     /// the write watch here: the submission's asking stands.)
-    fn land(&mut self, address: u64) {
+    fn land(&mut self, address: u64, submission: u64) {
         let page = address / PAGE;
         if !crate::texture::committed((page * PAGE) as *const u8, PAGE as usize) {
             return;
@@ -957,53 +1202,79 @@ impl Memory {
             }
             return;
         };
-        if let Some(known) = self.packed.get_mut(&address) {
-            let soon = known.frame + AGAIN >= self.frame;
-            known.frame = self.frame;
-            if known.header == header && soon {
+        match self.packed.get_mut(&address) {
+            Some(known) if known.header == header => {
+                debug_assert_eq!(known.len, len);
+                let soon = known.frame + AGAIN >= self.frame;
+                known.frame = self.frame;
                 crate::guide::came(address, len, header, self.frame);
-                return;
-            }
-            if known.header != header {
-                self.gone(address);
-            }
-        }
-        // (The host's ray guide copies it back once the builder has left it
-        // alone for a while: it is unpacked in place on the card.)
-        crate::guide::came(address, len, header, self.frame);
-        let last = (address + len - 1) / PAGE;
-        if !self.packed.contains_key(&address) {
-            self.packed.insert(address, Packed { frame: self.frame, len, header });
-            self.packed_order.push(address);
-            for page in page..=last {
-                let new = self.copy_of(page).is_none();
-                if new && !self.place(page) {
-                    continue;
+                if soon {
+                    return;
                 }
-                if let Some(held) = self.pages.get_mut(&page) {
-                    held.owners += 1;
-                    held.theirs |= new;
-                }
-                // (Unpacked in place, on the card alone.)
-                self.adopt(page);
             }
-            self.stats.packed_bytes += len;
-            if crate::raycounts::on() {
-                // Its header, as title memory has it (the first 8 bytes
-                // were just read there; a packed structure begins on 256
-                // bytes and is 128 long at least).
-                let mut head = [0u8; crate::raycounts::HEADER];
-                crate::host::copy_mapped(head.as_mut_ptr(), address as *const u8, head.len().min(len as usize), false);
-                let place = self.place_of(address);
-                self.counts.structure(address, &head, place);
-            }
+            _ => self.claim_packed(address, len, header, submission),
         }
-        for page in page..=last {
+        for page in packed_pages(address, len) {
             let from = address.max(page * PAGE) - page * PAGE;
             let to = (address + len).min((page + 1) * PAGE) - page * PAGE;
+            if self.pages.contains_key(&page) {
+                self.stats.packed_forced += to - from;
+            }
             self.take(page, from as usize, to as usize, true);
         }
         self.stats.packed += 1;
+    }
+
+    fn claim_packed(&mut self, address: u64, len: u64, header: u64, submission: u64) {
+        // The directory's shadow may already have been snapped. Freeing and
+        // placing intersecting pages again can change their slots (the free
+        // list is LIFO), so the builder would unpack into the wrong places.
+        let before = if let Some(old) = self.packed.remove(&address) {
+            self.stats.gone += 1;
+            crate::guide::went(address);
+            old.owned
+        } else {
+            self.packed_order.push(address);
+            Vec::new()
+        };
+        crate::guide::came(address, len, header, self.frame);
+        let pages = packed_pages(address, len);
+        let mut owned = Vec::new();
+        let mut before = before.into_iter().peekable();
+        for page in pages {
+            if before.next_if_eq(&page).is_some() {
+                // Transfer the old claim without touching the slot or directory.
+                owned.push(page);
+                continue;
+            }
+            let new = self.copy_of(page).is_none();
+            if new && !self.place(page) {
+                continue;
+            }
+            if let Some(held) = self.pages.get_mut(&page) {
+                // A claimed fault page is no longer eligible for recycling.
+                held.owners += 1;
+                held.theirs |= new;
+                owned.push(page);
+                self.adopt(page);
+            }
+        }
+        // Same start, so any claims not transferred are beyond the new end.
+        // Keep them out of the free list at this cut, even if unshared.
+        if before.peek().is_some() {
+            self.replaced.push_back((submission, before.collect()));
+        }
+        self.packed.insert(address, Packed { frame: self.frame, len, header, owned });
+        self.stats.packed_bytes += len;
+        if crate::raycounts::on() {
+            // Its header, as title memory has it (the first 8 bytes
+            // were just read there; a packed structure begins on 256
+            // bytes and is 128 long at least).
+            let mut head = [0u8; crate::raycounts::HEADER];
+            crate::host::copy_mapped(head.as_mut_ptr(), address as *const u8, head.len().min(len as usize), false);
+            let place = self.place_of(address);
+            self.counts.structure(address, &head, place);
+        }
     }
 
     /// A place in an arena for a page of committed title memory, at a
@@ -1021,8 +1292,11 @@ impl Memory {
             return false;
         };
         self.hold(page, slot);
-        crate::watch::wrote(self.entry(page) as usize, 8);
-        self.take(page, 0, PAGE as usize, true);
+        if self.joined.is_none() {
+            crate::watch::wrote(self.entry(page) as usize, 8);
+            self.stats.initial_forced += PAGE;
+            self.take(page, 0, PAGE as usize, true);
+        } // joined hold() already captured the whole new generation.
         true
     }
 
@@ -1032,8 +1306,20 @@ impl Memory {
     fn take(&mut self, page: u64, from: usize, to: usize, whole: bool) {
         let Some(held) = self.pages.get(&page) else { return };
         let shadow = &self.copies[held.slot.copy];
+        if let Some(j) = &mut self.joined {
+            assert!(from.is_multiple_of(4) && to.is_multiple_of(4), "unaligned arena input");
+            let mut title = [0u32; PIECE / 4];
+            let mut at = from;
+            while at < to {
+                let n = (PIECE - at % PIECE).min(to - at);
+                crate::host::copy_mapped(title.as_mut_ptr().cast(), ((page * PAGE) as usize + at) as *const u8, n, false);
+                j.observe(held, shadow, at, &title[..n / 4], whole);
+                at += n;
+            }
+            return;
+        }
         let base = held.slot.offset;
-        let source = held.slot.legacy_source(shadow);
+        let source = held.slot.cpu_address(shadow);
         let mut title = [0u8; PIECE];
         let mut at = from;
         while at < to {
@@ -1096,6 +1382,9 @@ impl Memory {
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let said = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let say = said < 40 || said.is_multiple_of(100);
+        if budget_probe() && say {
+            self.sample_faults(&pages);
+        }
         // (Of those above 4 GiB: the others are counted, and tell nothing.)
         let some: Vec<String> = pages[low..]
             .iter()
@@ -1123,7 +1412,9 @@ impl Memory {
                 left[2] += 1;
             } else if made >= FAULTS {
                 left[0] += 1;
-            } else if self.map_for(page, Some(builds)) {
+            } else if self.joined.is_some() && self.faulted >= JOINED_FAULT_LIMIT {
+                left[1] += 1;
+            } else if self.map_for(page, self.joined.is_none().then_some(builds)) {
                 made += 1;
                 self.faulted += 1;
                 self.given.remove(&page);
@@ -1166,6 +1457,33 @@ impl Memory {
                 "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); those that are the title's are there now"
             );
         }
+    }
+
+    fn sample_faults(&self, pages: &[(u64, bool)]) {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let mut categories = [0u32; 5];
+        let n = pages.len().min(64);
+        for i in 0..n {
+            let (page, _) = pages[(2 * i + 1) * pages.len() / (2 * n)];
+            let at = (page * PAGE) as usize;
+            let range = page >= 0x1_0000 && page < u64::from(MEMORY_PAGES) - 1;
+            let mapped = range && self.copy_of(page).is_some();
+            let registered = range && !mapped && crate::shadow::in_buffer(page * PAGE, PAGE).is_some();
+            let mut committed = false;
+            if range && !mapped && !registered {
+                let mut info = MEMORY_BASIC_INFORMATION::default();
+                // SAFETY: this only queries the address, never reads its contents.
+                let ok = unsafe { VirtualQuery(at as *const _, &mut info, std::mem::size_of_val(&info)) };
+                committed = ok != 0 && info.State == MEM_COMMIT
+                    && (info.BaseAddress as usize).saturating_add(info.RegionSize) >= at + PAGE as usize;
+            }
+            categories[fault_bucket(page, mapped, registered, committed)] += 1;
+        }
+        let [outside, in_directory, in_buffer, committed, not_fully_committed] = categories;
+        let (started, landed) = crate::host::submissions();
+        tracing::info!(frame = self.frame, rows = pages.len(), samples = n, outside, in_directory, in_buffer,
+            committed, not_fully_committed, started, landed, previous_admissions = self.faulted,
+            "BVH fault sample before repair (CPU state; GPU may have seen an older directory)");
     }
 
     /// The structures named in a list's upload memory around `address`
@@ -1216,9 +1534,14 @@ impl Memory {
     /// Every copy is brought up to date when `list` is submitted, after what
     /// it deferred so far (once until a copy of the title's intervenes).
     fn bring_up(&self, list: &HostList) {
-        let (start, len) = self.directory.1.span();
-        self.directory.1.refresh(list, start, len);
-        for shadow in &self.copies {
+        if self.joined.is_none() {
+            let (start, len) = self.directory.1.span();
+            self.directory.1.refresh(list, start, len);
+        }
+        for (i, shadow) in self.copies.iter().enumerate() {
+            if self.joined.is_some() && self.arenas.contains(&i) {
+                continue; // CPU image belongs to the by-address owner, not the guest refresh code.
+            }
             let (start, len) = shadow.span();
             shadow.refresh(list, start, len);
         }
@@ -1298,6 +1621,20 @@ impl Memory {
             wanted[1],
             wanted[0]
         );
+        if budget_probe() {
+            let arenas = || self.arenas.iter().map(|&n| &self.copies[n]);
+            let arena_span: u64 = arenas().map(|s| s.span().1).sum();
+            let private_span: u64 = arenas().filter(|s| s.private_cpu_side()).map(|s| s.span().1).sum();
+            let local_arena_span: u64 = arenas().filter(|s| s.by_address_on_card()).map(|s| s.span().1).sum();
+            tracing::info!(frame = self.frame, frames, arena_span_mib = arena_span >> 20,
+                arena_gpu_local_creation_mib = local_arena_span >> 20, arena_gpu_shared_creation_mib = (arena_span - local_arena_span) >> 20,
+                cpu_source_reservation_mib = if self.joined.is_some() { 0 } else { arena_span >> 20 },
+                cpu_stage_mapping_mib = (arena_span - private_span) >> 20, cpu_private_image_mib = private_span >> 20,
+                directory_cpu_only = self.directory.1.private_cpu_side(), joined = self.joined.is_some(),
+                directory_bytes = u64::from(MEMORY_PAGES) * 8, payload_looked_bytes = s.looked * PAGE,
+                cpu_dword_changed_bytes = s.changed, page_init_forced_bytes = s.initial_forced,
+                packed_forced_bytes = s.packed_forced, "BVH arena budget (nominal spans; decisions at creation, not residency; ranges may overlap)");
+        }
         self.stats.from = Some((now, self.frame));
         if let Some(line) = self.counts.line() {
             tracing::info!("{line}");
@@ -1350,6 +1687,94 @@ impl Memory {
             room
         );
     }
+}
+
+#[test]
+fn joined_arena_cut_stages_a_new_generation_and_omits_reverted_dwords() {
+    let _turn = crate::indirect::tests::warp_turn();
+    let Some(mut m) = Memory::new_backing(true) else {
+        assert!(std::env::var_os("VICTORY_REQUIRE_NATIVE_BVH_FIXTURE").is_none(), "no joined D3D12 backing");
+        eprintln!("no D3D12 by-address host; skipping joined cut fixture");
+        return;
+    };
+    m.add_arena(4 * PAGE).expect("short joined arena");
+    let title = Reservation::new(2 * PAGE as usize).expect("two synthetic guest pages");
+    let guest = title.address() as u64 / PAGE;
+    let slot = m.free.pop().unwrap();
+    let shadow = m.copies[slot.copy].clone();
+    let base = slot.offset;
+    let directory = m.directory.1.clone();
+    m.hold(guest, slot);
+    let local = Mutex::new(Some(m));
+
+    let mut cut = SendCut(local.lock().unwrap());
+    assert!(cut.stage());
+    assert_eq!(shadow.card_dirty_now(), [(base, base + PAGE as usize)]);
+    assert_eq!(directory.card_dirty_now(), [(0, u64::from(MEMORY_PAGES) as usize * 8)]);
+    let packet = crate::shadow::card_dirty(0);
+    assert!(packet.iter().any(|(s, _)| Arc::ptr_eq(s, &shadow)));
+    cut.acknowledge();
+
+    let mut state = local.lock().unwrap();
+    let m = state.as_mut().unwrap();
+    // The first ordinary scan can be *after* the initial cut. It must not
+    // force the page again: a shader may already have changed it on the GPU.
+    m.frame = 1;
+    m.bring(guest, guest + 1);
+    drop(state);
+    let mut unchanged = SendCut(local.lock().unwrap());
+    assert!(!unchanged.stage());
+    unchanged.acknowledge();
+
+    let mut state = local.lock().unwrap();
+    let m = state.as_mut().unwrap();
+    let held = m.pages.get(&guest).unwrap();
+    let old_generation = held.serial;
+    let joined = m.joined.as_mut().unwrap();
+    joined.observe(held, &shadow, 4, &[7, 9], false);
+    drop(state);
+    // No immutable packet: dropping the cut retracts the advertisement, not its journal.
+    let mut abandoned = SendCut(local.lock().unwrap());
+    assert!(abandoned.stage());
+    drop(abandoned);
+    let mut state = local.lock().unwrap();
+    let m = state.as_mut().unwrap();
+    let held = m.pages.get(&guest).unwrap();
+    m.joined.as_mut().unwrap().observe(held, &shadow, 4, &[0], false);
+    drop(state);
+    let mut cut = SendCut(local.lock().unwrap());
+    assert!(cut.stage());
+    assert_eq!(shadow.card_dirty_now(), [(base + 8, base + 12)]);
+    assert!(directory.card_dirty_now().is_empty());
+    drop(crate::shadow::card_dirty(0));
+    cut.acknowledge();
+
+    let mut state = local.lock().unwrap();
+    let m = state.as_mut().unwrap();
+    let held = m.pages.get_mut(&guest).unwrap();
+    held.owners = 1;
+    held.theirs = true;
+    m.release_packed(guest);
+    assert_eq!(m.free.pop(), Some(slot));
+    m.hold(guest + 1, slot);
+    assert!(m.pages[&(guest + 1)].serial > old_generation);
+    assert!(m.copy_of(guest).is_none());
+    drop(state);
+    let mut cut = SendCut(local.lock().unwrap());
+    assert!(cut.stage());
+    assert_eq!(shadow.card_dirty_now(), [(base, base + PAGE as usize)]);
+    assert_eq!(directory.card_dirty_now(), [(guest as usize * 8, (guest as usize + 2) * 8)]);
+    drop(crate::shadow::card_dirty(0));
+    cut.acknowledge();
+}
+
+#[test]
+fn bvh_fault_sample_buckets_do_not_turn_cpu_commit_into_gpu_mapping() {
+    assert_eq!(fault_bucket(1, false, false, false), 0);
+    assert_eq!(fault_bucket(0x1_0000, true, true, true), 1);
+    assert_eq!(fault_bucket(0x1_0000, false, true, true), 2);
+    assert_eq!(fault_bucket(0x1_0000, false, false, true), 3);
+    assert_eq!(fault_bucket(0x1_0000, false, false, false), 4);
 }
 
 /// A list with this key ([`HostList::used`]) asks the builder for sizes.
@@ -1433,11 +1858,6 @@ fn mark(bits: &mut [u64], page: u64) -> bool {
     new
 }
 
-/// [`fill`] of a page stores by address do not reach.
-fn close(entry: *mut u32, n: usize, offset: u64) {
-    fill(entry, n | MEMORY_READ_ONLY as usize, offset);
-}
-
 /// Before a program that walks with the host's ray-tracing hardware for a
 /// guide is bound in `list` (`VICTORY_RAY_GUIDE=2` and up): the host's own
 /// top levels of the title's at `addresses` are made there
@@ -1453,7 +1873,7 @@ pub(crate) fn guide_tops(list: &HostList, heap: &HostHeap, addresses: &[u64]) ->
         *guard = Memory::new();
     }
     let Some(m) = guard.as_mut() else { return (false, false) };
-    let Some(base) = m.run(heap) else { return (false, false) };
+    let Some(base) = m.run(list, heap) else { return (false, false) };
     // A list that has not come to title memory yet: the guide's copies back
     // and builds first, while the list has not touched the arenas.
     if !list.used(LIST_READ) {
@@ -1492,13 +1912,9 @@ pub(crate) fn no_guide() -> Option<u64> {
         .map(|table| table.1)
 }
 
-/// The offset first: a shader that sees the number sees it too.
-fn fill(entry: *mut u32, n: usize, offset: u64) {
-    // SAFETY: an entry of the directory, under the mutex.
-    unsafe {
-        entry.add(1).write_volatile(offset as u32);
-        entry.write_volatile(n as u32 + 1);
-    }
+/// The directory pages intersecting a nonempty packed range.
+fn packed_pages(address: u64, len: u64) -> Range<u64> {
+    address / PAGE..(address + len).div_ceil(PAGE)
 }
 
 /// The bytes of a packed structure whose first two dwords these are: the
@@ -1576,7 +1992,6 @@ pub(crate) fn ready(
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.
-    const READ: usize = usize::MAX - 0x6d;
     let named = |kind: usize, at: u64| list.first_use(usize::MAX - (kind << 26) - (at / PAGE) as usize);
     // A title address in two constants (low dword, then bits 32 to 39), or
     // in one in 256-byte units (the builder's alone). A constant that only
@@ -1601,7 +2016,7 @@ pub(crate) fn ready(
             }
         }
     }
-    let mut came = [held(m) - before, 0, 0, 0];
+    let mut came = [held(m).saturating_sub(before), 0, 0, 0];
     if !builds && crate::raycounts::on() && m.counts.wants_walked(frame) {
         for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
             let place = m.place_of(at);
@@ -1633,7 +2048,7 @@ pub(crate) fn ready(
             }
             list.defer_host(move || {
                 if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                    m.land(at);
+                    m.land(at, crate::host::submissions().0);
                 }
             });
             m.bring_up(list);
@@ -1681,31 +2096,14 @@ pub(crate) fn ready(
     for (sum, n) in m.stats.came.iter_mut().zip(came) {
         *sum += n;
     }
-    let key = std::ptr::from_ref(heap) as usize;
-    let (base, made) = match m.heaps.get(&key) {
-        Some(&run) => run,
-        None => {
-            // Held for the heap's life: not given back with a list's slots.
-            let base = heap.dynamic(COPIES + 1)?;
-            // Every slot of the run: a number shows no view of another kind.
-            for n in 0..=COPIES {
-                heap.null_raw_uav_at(base + n);
-            }
-            (base, 0)
-        }
-    };
-    for (n, shadow) in m.copies.iter().enumerate().skip(made as usize) {
-        let (_, len) = shadow.span();
-        heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
-    }
-    m.heaps.insert(key, (base, m.copies.len() as u32));
+    let base = m.run(list, heap)?;
     // Every copy by every list that has come to by-address memory, whoever
     // numbered it: an arena another list made while this one was being
     // recorded was brought up to date by that list's submission alone, which
     // may run after this one's (structures unpacked from zeros, and then
     // written over by the arena's first upload: in frames that stream much in
     // half of them, run light-8).
-    let first_read = list.first_use(READ);
+    let first_read = list.first_use(LIST_READ);
     if list.first_use(usize::MAX - (6 << 33) - m.copies.len()) {
         m.bring_up(list);
     }
@@ -1966,7 +2364,7 @@ mod tests {
 
     #[test]
     fn native_arena_fallback_publishes_only_the_pages_it_backed() {
-        let Some(mut memory) = Memory::new() else {
+        let Some(mut memory) = Memory::new_backing(false) else {
             eprintln!("no D3D12 by-address host; skipping native arena fallback");
             return;
         };
@@ -1990,7 +2388,7 @@ mod tests {
             let title_page = 0x1_0000 + i;
             let slot = memory.free.pop().unwrap();
             assert_eq!(slot, ArenaSlot { copy, offset: (i * PAGE) as usize });
-            assert_eq!(slot.legacy_source(&memory.copies[copy]), (base + i * PAGE) as usize);
+            assert_eq!(slot.cpu_address(&memory.copies[copy]), (base + i * PAGE) as usize);
             memory.hold(title_page, slot);
             assert_eq!(memory.copy_of(title_page), Some(copy));
             assert_eq!(memory.card_page(title_page).unwrap().1, i * PAGE);
@@ -2016,6 +2414,51 @@ mod tests {
         assert_eq!(memory.copy_of(first_page + 64), Some(reused.copy));
         assert_eq!(memory.card_page(first_page + 63).unwrap().1, 63 * PAGE);
         eprintln!("native arena fallback: two extents, exact slot bounds and slot reuse");
+    }
+
+    #[test]
+    fn unpublished_reservation_releases_pages_on_arena_number_refusal() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_FREE, MEM_RELEASE, MEMORY_BASIC_INFORMATION, VirtualFree, VirtualQuery,
+        };
+
+        fn query(at: usize) -> MEMORY_BASIC_INFORMATION {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: VirtualQuery writes `info` without dereferencing `at`.
+            assert_ne!(unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) }, 0);
+            info
+        }
+
+        let len = 2 * PAGE as usize;
+        let unpublished = Reservation::new(len).unwrap();
+        let kept = Reservation::new(len).unwrap();
+        let at = unpublished.address();
+        let before = query(at);
+        assert_eq!(before.AllocationBase as usize, at);
+        assert_eq!(before.State, MEM_COMMIT);
+        assert!(before.RegionSize >= len);
+
+        // Inject refusal at numbering, after both sides exist, without a GPU or title data.
+        let _lock = crate::upload::RESERVATION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let backing = Arc::new(());
+        let pending = Arc::downgrade(&backing);
+        let arena = numbered_arena(Some(unpublished), backing, |_| None, |_| panic!("published without a number"));
+        assert_eq!(arena, None);
+        assert!(pending.upgrade().is_none());
+        let after = query(at);
+        assert_eq!(after.State, MEM_FREE);
+        assert!(after.RegionSize >= len);
+
+        let at = kept.address();
+        let mut published = false;
+        assert_eq!(numbered_arena(Some(kept), (), |_| Some(7), |()| published = true), Some(7));
+        assert!(published);
+        let after = query(at);
+        assert_eq!(after.AllocationBase as usize, at);
+        assert_eq!(after.State, MEM_COMMIT);
+        assert!(after.RegionSize >= len);
+        // SAFETY: this kept allocation was never shared outside the test.
+        assert_ne!(unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }, 0);
     }
 
     #[test]
@@ -2058,6 +2501,104 @@ mod tests {
         assert_eq!(bits, [0, 3, 0, 0]);
         // Past the directory: not counted.
         assert!(!mark(&mut bits, 4 * 64));
+    }
+
+    #[test]
+    fn packed_pages_account_for_the_offset_and_exclude_a_boundary_end() {
+        let address = 3 * PAGE - 0x100;
+        assert_eq!(packed_pages(address, 0x100), 2..3);
+        assert_eq!(packed_pages(address, PAGE + 0x100), 2..4);
+        assert_eq!(packed_pages(address, PAGE + 0x140), 2..5);
+    }
+
+    #[test]
+    fn packed_replacement_keeps_slots_and_sweeps_old_only_claims() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(mut m) = Memory::new() else {
+            assert!(std::env::var_os("VICTORY_REQUIRE_NATIVE_BVH_FIXTURE").is_none(), "no by-address D3D12 backing");
+            eprintln!("no by-address D3D12 backing; cannot exercise packed landing");
+            return;
+        };
+        assert!(m.another());
+        let title = Reservation::new(4 * PAGE as usize).unwrap();
+        let first = title.address() as u64 / PAGE;
+        let address = (first + 1) * PAGE - 0x100;
+        let shared = (first + 2) * PAGE;
+        let set_header = |at: u64, len: u64| {
+            let header = 0x8102_0006 | ((len / 64 - 1) << 32);
+            // SAFETY: these aligned headers are inside the fixture's reservation.
+            unsafe { (at as *mut u64).write(header.to_le()) };
+        };
+        let slot = |m: &Memory, page| {
+            let entry = m.entry(page);
+            // SAFETY: a live directory entry owned by this test's Memory.
+            unsafe { (entry.read(), entry.add(1).read()) }
+        };
+
+        // A nonmonotonic slot order: returning all four to the LIFO free
+        // list and placing the new range would name different offsets.
+        let last = m.free.len() - 1;
+        m.free.swap(last, last - 2);
+        m.frame = 1;
+        set_header(address, 3 * PAGE);
+        m.land(address, 1);
+        let slots: Vec<_> = (first..first + 4).map(|p| slot(&m, p)).collect();
+        assert!(slots[0].1 > slots[1].1);
+        let old_only = &m.pages[&(first + 3)];
+        let released = old_only.slot;
+        let free = m.free.len();
+        set_header(shared, 0x100);
+        m.land(shared, 2);
+        assert_eq!(m.pages[&(first + 2)].owners, 2);
+
+        set_header(address, PAGE);
+        // SAFETY: the sentinels are inside the fixture's reservation. Two
+        // fall just outside the new packed range and must not be sent by land.
+        unsafe {
+            ((address - 1) as *mut u8).write(0x11);
+            ((address + 8) as *mut u8).write(0x22);
+            ((address + PAGE - 1) as *mut u8).write(0x33);
+            ((address + PAGE) as *mut u8).write(0x44);
+        }
+        m.land(address, 3);
+        assert_eq!(m.packed[&address].owned, [first, first + 1]);
+        assert_eq!(m.packed_order, [address, shared]);
+        assert_eq!(m.pages[&first].owners, 1);
+        assert_eq!(m.pages[&(first + 1)].owners, 1);
+        assert_eq!(m.free.len(), free);
+        assert_eq!((first..first + 4).map(|p| slot(&m, p)).collect::<Vec<_>>(), slots);
+        let arena_byte = |m: &Memory, at: u64| {
+            let held = &m.pages[&(at / PAGE)];
+            // SAFETY: a byte inside the arena page held for this title address.
+            unsafe { ((held.slot.cpu_address(&m.copies[held.slot.copy]) + (at % PAGE) as usize) as *const u8).read() }
+        };
+        assert_eq!(arena_byte(&m, address - 1), 0);
+        assert_eq!(arena_byte(&m, address + 8), 0x22);
+        assert_eq!(arena_byte(&m, address + PAGE - 1), 0x33);
+        assert_eq!(arena_byte(&m, address + PAGE), 0);
+
+        m.sweep_packed(2);
+        assert_eq!(m.free.len(), free);
+        assert_eq!(slot(&m, first + 3), slots[3]);
+        m.sweep_packed(3);
+        assert_eq!(m.free.len(), free + 1);
+        assert_eq!(m.free.last().copied(), Some(released));
+        assert!(!m.pages.contains_key(&(first + 3)));
+        assert_eq!(m.copy_of(first + 3), None);
+        assert_eq!(slot(&m, first + 2), slots[2]);
+        assert_eq!(m.pages[&(first + 2)].owners, 1);
+
+        // The ordinary gone sweep removes its order entry immediately, so
+        // landing it again cannot revive a stale duplicate.
+        // SAFETY: the header lies in the fixture's reservation.
+        unsafe { (shared as *mut u64).write(0) };
+        m.sweep_packed(3);
+        m.sweep_packed(3);
+        assert_eq!(m.copy_of(first + 2), None);
+        assert_eq!(m.packed_order, [address]);
+        set_header(shared, 0x100);
+        m.land(shared, 4);
+        assert_eq!(m.packed_order, [address, shared]);
     }
 
     #[test]

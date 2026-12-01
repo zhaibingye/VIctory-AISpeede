@@ -45,6 +45,14 @@ pub fn save_on_crash(ranges: Vec<(usize, usize, std::path::PathBuf)>) {
 /// The file crash reports are appended to, besides being printed.
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
+static EXCEPTION_NOTE: std::sync::OnceLock<fn(&mut String)> = std::sync::OnceLock::new();
+
+/// Adds best-effort context on the faulting thread. The callback must not
+/// take renderer locks, access guest memory, or perform native GPU calls.
+pub fn set_exception_note(note: fn(&mut String)) {
+    let _ = EXCEPTION_NOTE.set(note);
+}
+
 /// Also appends every unhandled-exception report and panic to `file`, so a
 /// crash can be read after the console is gone.
 pub fn log_crashes_to(file: std::path::PathBuf) {
@@ -616,6 +624,15 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         context.R14,
         context.R15
     ));
+    if code == EXCEPTION_ACCESS_VIOLATION
+        && let Some(note) = EXCEPTION_NOTE.get()
+    {
+        let mut extra = String::new();
+        note(&mut extra);
+        for entry in extra.lines() {
+            line(entry.to_owned());
+        }
+    }
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }

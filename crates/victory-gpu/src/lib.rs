@@ -19,7 +19,8 @@
 mod ambient;
 #[cfg(windows)]
 mod byte_ranges;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(all(windows, any(feature = "diagnostics", feature = "consumer-audit")))]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 mod capture;
 #[cfg(windows)]
 mod compose;
@@ -45,6 +46,7 @@ mod book;
 mod heap_marks;
 #[cfg(windows)]
 mod guide;
+#[cfg(windows)]
 mod host;
 /// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
 /// (read by the input module).
@@ -117,7 +119,7 @@ mod watch;
 mod texback;
 
 #[cfg(windows)]
-pub use host::on_failure;
+pub use host::{append_prelude_exception_note, on_failure, try_reclaim_idle_scratch};
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).

@@ -124,7 +124,53 @@ impl Made {
 
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// A private, append-only by-address descriptor run. A recorded list keeps
+/// its run even if the title destroys the corresponding heap before submit.
+pub(crate) struct MemorySlots {
+    _heap: ID3D12DescriptorHeap,
+    cpu: usize,
+    stride: u32,
+    count: u32,
+    pub(crate) base: u32,
+    pub(crate) installed: std::sync::atomic::AtomicUsize,
+}
+
+impl MemorySlots {
+    /// Called under the memory cut guard; no slot already installed is changed.
+    pub(crate) fn install(&self, n: usize, buffer: &ID3D12Resource, len: u64) {
+        assert!(n < self.count as usize, "by-address number exceeds its heap run");
+        let at = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.cpu + (self.base as usize + 1 + n) * self.stride as usize,
+        };
+        assert!(write_raw_uav(at, buffer, 0, len), "invalid by-address backing view");
+    }
+}
+
+fn write_raw_uav(at: D3D12_CPU_DESCRIPTOR_HANDLE, buffer: &ID3D12Resource, offset: u64, len: u64) -> bool {
+    let Some(host) = host() else { return false };
+    let Some(range) = raw_view_range(buffer, offset, len, &RAW_UAV_CUTS) else { return false };
+    let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                FirstElement: range.first,
+                NumElements: range.elements,
+                StructureByteStride: 0,
+                CounterOffsetInBytes: 0,
+                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+            },
+        },
+    };
+    // SAFETY: the caller owns the slot in the live heap and buffer.
+    unsafe {
+        host.device.CreateUnorderedAccessView(buffer, None::<&ID3D12Resource>, Some(&desc), at);
+    }
+    true
+}
+
 pub(crate) struct HostHeap {
+    memory_slots: std::sync::OnceLock<Arc<MemorySlots>>,
     /// Identity of this host heap instance, checked by [`release`] so a stale
     /// list resetting after a title heap was replaced at the same address does
     /// not free slots belonging to the new heap.
@@ -2071,6 +2117,7 @@ impl HostHeap {
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
         let h = HostHeap {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            memory_slots: Default::default(),
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
@@ -3661,6 +3708,15 @@ impl HostHeap {
         Some(slot.as_ref()?.resource().clone())
     }
 
+    /// Whether host slot `index` shows `buffer`; `None` if it shows no
+    /// resource (diagnostics: a buffer view's slot must show the host copy
+    /// that is brought up to date for it).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
+        let shown = self.kept_in(index)?;
+        Some(windows::core::Interface::as_raw(&shown) == windows::core::Interface::as_raw(buffer))
+    }
+
     /// The actual backing and title bytes of the buffer view made in this
     /// slot. Native buffer padding has no title bytes to refresh or return.
     pub(crate) fn bound_buffer(&self, index: u32) -> Option<(Arc<Shadow>, u64, u64)> {
@@ -3735,37 +3791,37 @@ impl HostHeap {
     /// root UAV with a size, whose accesses past it do nothing instead of
     /// reaching whatever the host placed after the buffer.
     pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
-        let Some(host) = host() else { return };
-        let Some(range) = raw_view_range(buffer, offset, len, &RAW_UAV_CUTS) else {
+        if !write_raw_uav(self.at(index), buffer, offset, len) {
             self.null_raw_uav_at(index);
             return;
-        };
-        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                Buffer: D3D12_BUFFER_UAV {
-                    FirstElement: range.first,
-                    NumElements: range.elements,
-                    StructureByteStride: 0,
-                    CounterOffsetInBytes: 0,
-                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                },
-            },
-        };
-        // SAFETY: a slot of our heap and a live buffer covering the range.
-        unsafe {
-            host.device.CreateUnorderedAccessView(
-                buffer,
-                None::<&ID3D12Resource>,
-                Some(&desc),
-                self.at(index),
-            )
-        };
+        }
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 1);
         self.keep(index, Some(SlotResource::Resource(buffer.clone())));
+    }
+
+    /// Reserve and initialize a run once, under the by-address owner lock.
+    pub(crate) fn memory_slots(&self, count: u32) -> Option<&Arc<MemorySlots>> {
+        if self.memory_slots.get().is_none() {
+            let slots = count.checked_add(1)?;
+            let base = self.dynamic(slots)?;
+            for n in 0..=count {
+                self.null_raw_uav_at(base + n);
+            }
+            let run = Arc::new(MemorySlots {
+                _heap: self.heap.clone(),
+                cpu: self.cpu,
+                stride: self.step,
+                count,
+                base,
+                installed: Default::default(),
+            });
+            if self.memory_slots.set(run).is_err() {
+                self.release(self.id, base, slots);
+            }
+        }
+        self.memory_slots.get().filter(|run| run.count == count)
     }
 
     /// Makes slot `index` (a dynamic one) the view of the host ray-tracing

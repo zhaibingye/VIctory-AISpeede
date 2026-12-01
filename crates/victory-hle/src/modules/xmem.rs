@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_COMMITMENT_LIMIT, ERROR_NO_SYSTEM_RESOURCES, ERROR_NOT_ENOUGH_MEMORY,
+    ERROR_OUTOFMEMORY, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WIN32_ERROR,
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
@@ -798,8 +799,7 @@ impl View {
         }
         let view = View { at, len };
         if !commit(at.Value as usize, len) {
-            tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
-            return None;
+            return None; // commit already reported the captured error
         }
         Some(view)
     }
@@ -2027,12 +2027,62 @@ fn commit(base: usize, len: usize) -> bool {
     if on_wine() {
         return true; // sections are committed whole there
     }
-    // SAFETY: `[base, base + len)` is a view of a reserved section.
-    if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
-        return true;
+    let attempt = || {
+        // SAFETY: `[base, base + len)` is a view of a reserved section.
+        let at = unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) };
+        if at.is_null() {
+            // SAFETY: reads this thread's Win32 error before any reclamation or logging.
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(())
+        }
+    };
+    // Leave existing mapping guards and views alone. The spare pool is
+    // only tried, never waited on, and the retry commits the same bytes.
+    match commit_with_idle_reclaim(attempt, victory_gpu::try_reclaim_idle_scratch) {
+        Ok(released_bytes) => {
+            if released_bytes != 0 {
+                static REPORTED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !REPORTED.swap(true, Ordering::Relaxed) {
+                    tracing::info!(released_bytes, "physical pages committed after idle scratch release");
+                }
+            }
+            true
+        }
+        Err(error) => {
+            commit_refused(
+                len,
+                "physical pages",
+                std::io::Error::from_raw_os_error(error as i32),
+            );
+            false
+        }
     }
-    commit_refused(len, "physical pages", std::io::Error::last_os_error());
-    false
+}
+
+/// Retry once only if the original commit failed for lack of resources and
+/// reclaiming idle scratch actually released something. On final failure
+/// keep the original error, in particular its commit-limit diagnostic.
+fn commit_with_idle_reclaim(
+    mut attempt: impl FnMut() -> Result<(), WIN32_ERROR>,
+    reclaim: impl FnOnce() -> u64,
+) -> Result<u64, WIN32_ERROR> {
+    let error = match attempt() {
+        Ok(()) => return Ok(0),
+        Err(error) => error,
+    };
+    if !matches!(
+        error,
+        ERROR_COMMITMENT_LIMIT | ERROR_NO_SYSTEM_RESOURCES | ERROR_NOT_ENOUGH_MEMORY | ERROR_OUTOFMEMORY
+    ) {
+        return Err(error);
+    }
+    let released = reclaim();
+    if released == 0 {
+        return Err(error);
+    }
+    attempt().map(|()| released).map_err(|_| error)
 }
 
 /// Reports memory the host would not give: at the Windows commit limit to
@@ -2906,6 +2956,70 @@ mod tests {
         assert_eq!(size_of::<WorkingSet>(), 0x50);
         assert_eq!(size_of::<BasicInformation>(), 0x40);
         assert_eq!(std::mem::offset_of!(WorkingSet, gpu_optimal_limit), 0x28);
+    }
+
+    #[test]
+    fn commit_does_not_reclaim_or_retry_on_success_or_invalid_request() {
+        use windows_sys::Win32::Foundation::{ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER};
+
+        for first in [Ok(()), Err(ERROR_INVALID_ADDRESS), Err(ERROR_INVALID_PARAMETER)] {
+            let mut attempts = std::iter::once(first);
+            assert_eq!(
+                commit_with_idle_reclaim(
+                    || attempts.next().expect("no second commit"),
+                    || panic!("no scratch should be reclaimed"),
+                ),
+                first.map(|()| 0),
+            );
+            assert_eq!(attempts.len(), 0);
+        }
+    }
+
+    #[test]
+    fn commit_pressure_without_reclaimed_scratch_does_not_retry() {
+        let mut attempts = std::iter::once(Err(ERROR_COMMITMENT_LIMIT));
+        assert_eq!(
+            commit_with_idle_reclaim(|| attempts.next().expect("no second commit"), || 0),
+            Err(ERROR_COMMITMENT_LIMIT),
+        );
+        assert_eq!(attempts.len(), 0);
+    }
+
+    #[test]
+    fn commit_pressure_retries_once_only_after_reclamation() {
+        use std::cell::Cell;
+        use windows_sys::Win32::Foundation::ERROR_INVALID_ADDRESS;
+
+        for error in [
+            ERROR_COMMITMENT_LIMIT,
+            ERROR_NO_SYSTEM_RESOURCES,
+            ERROR_NOT_ENOUGH_MEMORY,
+            ERROR_OUTOFMEMORY,
+        ] {
+            for second in [Ok(()), Err(ERROR_INVALID_ADDRESS)] {
+                let step = Cell::new(0);
+                let released = 4 * MIB as u64;
+                let result = commit_with_idle_reclaim(
+                    || match step.get() {
+                        0 => {
+                            step.set(1);
+                            Err(error)
+                        }
+                        2 => {
+                            step.set(3);
+                            second
+                        }
+                        _ => panic!("retry only once, and only after reclamation"),
+                    },
+                    || {
+                        assert_eq!(step.replace(2), 1);
+                        released
+                    },
+                );
+                assert_eq!(step.get(), 3);
+                assert_eq!(result, second.map(|()| released).map_err(|_| error));
+            }
+        }
     }
 
     #[test]
