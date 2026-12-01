@@ -17,7 +17,7 @@
 //!   the latency markers Frame Generation needs (Reflex on). Needs the line
 //!   of submissions (`VICTORY_THIN=1` or `VICTORY_ASYNC_SUBMIT=1`).
 //! - `VICTORY_STREAMLINE_DIR`: the folder of `sl.interposer.dll`, its plugins
-//!   and NGX's DLLs (default [`DEFAULT_DIR`]).
+//!   and NGX's DLLs (default: `%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64`).
 //!
 //! Anything missing (the folder, a signature, a feature on this GPU, the
 //! device hand-over) leaves the title's own upscaling and our plain present
@@ -46,8 +46,20 @@ use windows::core::Interface;
 
 use crate::object::Object;
 
-/// Where `sl.interposer.dll` is looked for without `VICTORY_STREAMLINE_DIR`.
-pub const DEFAULT_DIR: &str = r"C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64";
+/// Resolve a single plugin directory, without searching the disk. An empty
+/// explicit directory resets the inherited one. Never fall back to the CWD.
+pub fn plugin_dir(named: Option<&Path>, local_app_data: Option<&Path>) -> Option<PathBuf> {
+    named.filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).or_else(|| {
+        Some(local_app_data.filter(|p| p.is_absolute())?.join(r"victory\nvidia-sdk\Streamline\bin\x64"))
+    })
+}
+
+pub fn configured_plugin_dir(named: Option<&Path>) -> Option<PathBuf> {
+    let inherited = std::env::var_os("VICTORY_STREAMLINE_DIR").map(PathBuf::from);
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    plugin_dir(named.or(inherited.as_deref()), local.as_deref())
+}
+
 const INTERPOSER: &str = "sl.interposer.dll";
 /// The project id NGX is given (engine "custom", no NVIDIA application id).
 const PROJECT_ID: &CStr = c"6f0d7b2e-3a41-4c1e-9b57-2d8e4f1a9c30";
@@ -63,7 +75,7 @@ pub struct Asked {
     pub framegen: bool,
     pub mode: Mode,
     pub preset: u32,
-    pub dir: PathBuf,
+    pub dir: Option<PathBuf>,
     /// `VICTORY_DLSS_JITTER` and `VICTORY_DLSS_MV`: sign or scale fixes.
     pub jitter: [f32; 2],
     pub mvec: [f32; 2],
@@ -84,28 +96,33 @@ pub struct Asked {
 impl Asked {
     /// The switches; an unknown mode or preset name is an error.
     pub fn from_env() -> Result<Self, String> {
+        Self::read_env(false)
+    }
+
+    fn read_env(for_check: bool) -> Result<Self, String> {
         let var = |name: &str| std::env::var(name).ok();
         let on = |name: &str| var(name).is_some_and(|v| v.trim() == "1");
+        let dlss = on("VICTORY_DLSS");
         let framegen = on("VICTORY_FRAMEGEN");
         let mode = match var("VICTORY_DLSS_MODE") {
             Some(name) => Mode::from_name(&name).ok_or_else(|| {
-                format!("VICTORY_DLSS_MODE={name}: not one of dlaa, quality, balanced, performance, ultraperformance")
+                format!("VICTORY_DLSS_MODE={name}: 可选值为 dlaa、quality、balanced、performance、ultraperformance")
             })?,
             // Frame generation alone keeps the scene at the output's size.
-            None if framegen && !on("VICTORY_DLSS") => Mode::Dlaa,
+            None if framegen && !dlss => Mode::Dlaa,
             None => Mode::Quality,
         };
         let preset = match var("VICTORY_DLSS_PRESET") {
             Some(name) => plan::preset(&name)
-                .ok_or_else(|| format!("VICTORY_DLSS_PRESET={name}: not one of default, e, f, j, k, l, m"))?,
+                .ok_or_else(|| format!("VICTORY_DLSS_PRESET={name}: 可选值为 default、e、f、j、k、l、m"))?,
             None => 0,
         };
         Ok(Asked {
-            dlss: on("VICTORY_DLSS"),
+            dlss,
             framegen,
             mode,
             preset,
-            dir: var("VICTORY_STREAMLINE_DIR").map_or_else(|| PathBuf::from(DEFAULT_DIR), PathBuf::from),
+            dir: if dlss || framegen || for_check { configured_plugin_dir(None) } else { None },
             jitter: plan::pair(var("VICTORY_DLSS_JITTER").as_deref()),
             mvec: plan::pair(var("VICTORY_DLSS_MV").as_deref()),
             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
@@ -309,8 +326,8 @@ pub fn init(asked: &Asked) -> Available {
         Ok(available) => available,
         Err(why) => {
             tracing::warn!(
-                folder = %asked.dir.display(),
-                "Streamline: {why}; DLSS and frame generation stay off, the title's own upscaling and our present run"
+                folder = ?asked.dir,
+                "Streamline：{why}。DLSS 和帧生成保持关闭，沿用游戏自身的升频和呈现路径"
             );
             Available::default()
         }
@@ -318,14 +335,16 @@ pub fn init(asked: &Asked) -> Available {
 }
 
 fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String> {
-    let path = std::path::absolute(asked.dir.join(INTERPOSER)).map_err(|e| e.to_string())?;
+    let dir = asked.dir.as_deref().ok_or("无法确定 Streamline 目录，请设置 LOCALAPPDATA 或 VICTORY_STREAMLINE_DIR")?;
+    let dir = std::path::absolute(dir).map_err(|e| format!("无法解析 Streamline 目录：{e}"))?;
+    let path = dir.join(INTERPOSER);
     if !path.is_file() {
-        return Err(format!("no {INTERPOSER} in that folder (VICTORY_STREAMLINE_DIR)"));
+        return Err(format!("在 {} 中找不到 {INTERPOSER}（可用 VICTORY_STREAMLINE_DIR 指定目录）", dir.display()));
     }
     verify_signature(&path)?;
     let sl = load(&path)?;
     let sl = SL.get_or_init(|| sl);
-    let dir_wide: Vec<u16> = wide(&asked.dir);
+    let dir_wide: Vec<u16> = wide(&dir);
     let paths = [dir_wide.as_ptr()];
     let log_wide = asked.log_dir.as_deref().map(wide);
     // Frame generation presents from the line's thread, in order with the
@@ -333,7 +352,7 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     let framegen_asked = asked.framegen && (!require_line || line_asked());
     if asked.framegen && !framegen_asked {
         tracing::warn!(
-            "DLSS Frame Generation needs the line of submissions (VICTORY_THIN=1 or VICTORY_ASYNC_SUBMIT=1): frame generation stays off"
+            "帧生成需要启用提交队列（VICTORY_THIN=1 或 VICTORY_ASYNC_SUBMIT=1），本次保持关闭"
         );
     }
     let mut features = Vec::new();
@@ -370,12 +389,12 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     // SAFETY: a filled preferences structure; the library copies what it keeps.
     let code = unsafe { (sl.init)(&preferences, abi::SDK_VERSION) };
     if code != 0 {
-        return Err(format!("slInit failed: {} ({code})", abi::result_name(code)));
+        return Err(format!("slInit 失败： {} ({code})", abi::result_name(code)));
     }
     let adapter = default_adapter();
     let luid = adapter.as_ref().map(|a| a.1);
     let supported = |feature: u32| -> Result<(), String> {
-        let Some(luid) = luid else { return Err("no adapter".into()) };
+        let Some(luid) = luid else { return Err("未找到显卡".into()) };
         let info = abi::AdapterInfo {
             base: abi::BaseStructure::new(abi::ADAPTER_INFO, 1),
             device_luid: std::ptr::from_ref(&luid).cast(),
@@ -398,7 +417,7 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
         framegen,
         mode = asked.mode.name(),
         preset = asked.preset,
-        "Streamline loaded (manual hooking, no downloads)"
+        "Streamline 已加载（手动接入，无在线下载）"
     );
     let _ = PLAN.set(Plan { asked: asked.clone(), dlss, framegen });
     Ok(Available { dlss, framegen })
@@ -411,22 +430,22 @@ fn report(name: &str, feature: u32, supported: Result<(), String>, sl: &Sl) -> b
     let asked = unsafe { (sl.get_feature_requirements)(feature, &mut requirements) };
     let needs = (asked == 0).then(|| {
         format!(
-            "OS {} (needs {}), driver {} (needs {}){}{}",
+            "操作系统 {}（需要 {}），驱动 {}（需要 {}）{}{}",
             requirements.os_version_detected,
             requirements.os_version_required,
             requirements.driver_version_detected,
             requirements.driver_version_required,
-            if requirements.flags & abi::REQUIRES_HARDWARE_SCHEDULING != 0 { ", hardware GPU scheduling" } else { "" },
-            if requirements.flags & abi::REQUIRES_VSYNC_OFF != 0 { ", v-sync off" } else { "" },
+            if requirements.flags & abi::REQUIRES_HARDWARE_SCHEDULING != 0 { "，需要硬件加速 GPU 调度" } else { "" },
+            if requirements.flags & abi::REQUIRES_VSYNC_OFF != 0 { "，需要关闭垂直同步" } else { "" },
         )
     });
     match supported {
         Ok(()) => {
-            tracing::info!(requirements = needs.as_deref().unwrap_or("?"), "Streamline: {name} is supported on this GPU");
+            tracing::info!(requirements = needs.as_deref().unwrap_or("?"), "Streamline：此显卡支持 {name}");
             true
         }
         Err(why) => {
-            tracing::warn!(requirements = needs.as_deref().unwrap_or("?"), "Streamline: {name} is not supported here: {why}");
+            tracing::warn!(requirements = needs.as_deref().unwrap_or("?"), "Streamline：当前不支持 {name}：{why}");
             false
         }
     }
@@ -510,7 +529,7 @@ fn verify_signature(path: &Path) -> Result<(), String> {
     if code == 0 {
         Ok(())
     } else {
-        Err(format!("{} is not validly signed ({:#x})", path.display(), code as u32))
+        Err(format!("{} 的数字签名无效（{:#x}）", path.display(), code as u32))
     }
 }
 
@@ -524,14 +543,14 @@ fn load(path: &Path) -> Result<Sl, String> {
     let module =
         unsafe { LoadLibraryExW(file.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) };
     if module.is_null() {
-        return Err(format!("{INTERPOSER} did not load ({})", std::io::Error::last_os_error()));
+        return Err(format!("无法加载 {INTERPOSER}（{}）", std::io::Error::last_os_error()));
     }
     let library = Library(module);
     let find = |name: &CStr| {
         // SAFETY: a loaded module and a NUL-terminated name.
         unsafe { GetProcAddress(module, name.as_ptr().cast()) }
             .map(|f| f as *const c_void)
-            .ok_or_else(|| format!("{INTERPOSER} has no {}", name.to_string_lossy()))
+            .ok_or_else(|| format!("{INTERPOSER} 缺少导出函数 {}", name.to_string_lossy()))
     };
     macro_rules! get {
         ($name:literal, $t:ty) => {
@@ -581,7 +600,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     let code = unsafe { (sl.set_d3d_device)(device.as_raw()) };
     if code != 0 {
         tracing::warn!(
-            "Streamline: slSetD3DDevice failed: {} ({code}); DLSS and frame generation stay off",
+            "Streamline：slSetD3DDevice 失败：{} ({code})，DLSS 和帧生成保持关闭",
             abi::result_name(code)
         );
         return None;
@@ -592,7 +611,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         let code = unsafe { (sl.get_feature_function)(feature, name.as_ptr(), &mut f) };
         if code != 0 || f.is_null() {
             tracing::warn!(
-                "Streamline: no {} ({}, {code})",
+                "Streamline：缺少 {}（{}，{code}）",
                 name.to_string_lossy(),
                 abi::result_name(code)
             );
@@ -638,13 +657,13 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
                 };
                 // SAFETY: filled options.
                 let code = unsafe { reflex(&options) };
-                tracing::info!(code, result = abi::result_name(code), "Streamline: Reflex low latency on (needed by frame generation)");
+                tracing::info!(code, result = abi::result_name(code), "Streamline：已开启帧生成所需的 Reflex 低延迟模式");
             }
             queue = proxied_queue(sl, device);
         }
         FG_READY.store(have && queue.is_some(), Release);
         if !(have && queue.is_some()) {
-            tracing::warn!("DLSS Frame Generation stays off: the device hand-over to Streamline did not complete");
+            tracing::warn!("向 Streamline 移交设备失败，帧生成保持关闭");
         }
     }
     let _ = FUNCTIONS.set(functions);
@@ -660,9 +679,9 @@ fn log_version(sl: &Sl, feature: u32, name: &str) {
     // SAFETY: a structure to fill.
     let code = unsafe { (sl.get_feature_version)(feature, &mut version) };
     if code == 0 {
-        tracing::info!(streamline = %version.version_sl, ngx = %version.version_ngx, "Streamline: {name} loaded");
+        tracing::info!(streamline = %version.version_sl, ngx = %version.version_ngx, "Streamline：已加载 {name}");
     } else {
-        tracing::warn!("Streamline: {name} has no version: {} ({code})", abi::result_name(code));
+        tracing::warn!("Streamline：无法取得 {name} 的版本：{} ({code})", abi::result_name(code));
     }
 }
 
@@ -675,7 +694,7 @@ fn proxied_queue(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     // that holds its own reference to the device.
     let code = unsafe { (sl.upgrade_interface)(&mut raw) };
     if code != 0 || raw.is_null() || raw == device.as_raw() {
-        tracing::warn!("Streamline: the device was not upgraded: {} ({code})", abi::result_name(code));
+        tracing::warn!("Streamline：设备代理初始化失败：{} ({code})", abi::result_name(code));
         return None;
     }
     // SAFETY: the proxy's one reference, now ours.
@@ -685,7 +704,7 @@ fn proxied_queue(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     let proxy_queue: ID3D12CommandQueue = match unsafe { proxy_device.CreateCommandQueue(&desc) } {
         Ok(q) => q,
         Err(e) => {
-            tracing::warn!(error = %e, "Streamline: no queue from the device proxy");
+            tracing::warn!(error = %e, "Streamline：无法通过设备代理创建队列");
             return None;
         }
     };
@@ -693,12 +712,12 @@ fn proxied_queue(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     // SAFETY: a proxy queue; the native one comes back with a reference.
     let code = unsafe { (sl.get_native_interface)(proxy_queue.as_raw(), &mut native) };
     if code != 0 || native.is_null() {
-        tracing::warn!("Streamline: no native queue behind the proxy: {} ({code})", abi::result_name(code));
+        tracing::warn!("Streamline：无法从代理取得原生队列：{} ({code})", abi::result_name(code));
         return None;
     }
     // SAFETY: the reference slGetNativeInterface added.
     let native = unsafe { ID3D12CommandQueue::from_raw(native) };
-    tracing::info!("Streamline: the direct queue was made through the device proxy (frame generation)");
+    tracing::info!("Streamline：已通过设备代理创建帧生成所需的直接队列");
     let _ = PROXIES.set(Proxies { _device: proxy_device, queue: proxy_queue });
     Some(native)
 }
@@ -715,7 +734,7 @@ pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactor
     // SAFETY: as for the device: a new proxy with its own reference.
     let code = unsafe { (sl.upgrade_interface)(&mut raw) };
     if code != 0 || raw.is_null() || raw == factory.as_raw() {
-        tracing::warn!("Streamline: the DXGI factory was not upgraded: {} ({code})", abi::result_name(code));
+        tracing::warn!("Streamline：无法建立 DXGI 工厂代理：{} ({code})", abi::result_name(code));
         FG_READY.store(false, Release);
         return None;
     }
@@ -730,12 +749,12 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
     SWAP_CHAIN_PROXIED.store(proxied, Release);
     HUDLESS_WANTED.store(proxied && FG_READY.load(Acquire) && PLAN.get().is_some_and(|p| p.asked.hudless), Release);
     if proxied {
-        tracing::info!("Streamline: our swap chain is Streamline's proxy; DLSS Frame Generation can run on its presents");
+        tracing::info!("Streamline：交换链已使用代理，可以在呈现时生成帧");
     } else {
         FG_READY.store(false, Release);
         tracing::warn!(
             error = error.map(|e| e.to_string()).unwrap_or_default(),
-            "Streamline: the swap chain could not be made through the proxy; made as before, frame generation off"
+            "Streamline：无法通过代理创建交换链，已使用原生交换链，帧生成关闭"
         );
     }
 }
@@ -758,12 +777,12 @@ pub(crate) fn present_hooked(swap_chain: IDXGISwapChain3) -> IDXGISwapChain3 {
     let code = unsafe { (sl.upgrade_interface)(&mut raw) };
     if code != 0 || raw.is_null() || raw == swap_chain.as_raw() {
         tracing::warn!(
-            "Streamline: the swap chain was not upgraded: {} ({code}); presents stay unseen by Streamline",
+            "Streamline：无法建立交换链代理：{} ({code})，Streamline 将不跟踪呈现",
             abi::result_name(code)
         );
         return swap_chain;
     }
-    tracing::info!("Streamline: our swap chain is Streamline's proxy of it (VICTORY_STREAMLINE_PRESENT=1): it sees every present");
+    tracing::info!("Streamline：已使用交换链代理（VICTORY_STREAMLINE_PRESENT=1）跟踪每次呈现");
     PRESENT_HOOKED.store(true, Release);
     // SAFETY: the proxy's one reference, now ours; it implements the swap
     // chain interfaces up to IDXGISwapChain4 and holds the swap chain.
@@ -783,18 +802,18 @@ fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
 /// otherwise.
 pub fn upscale(up: &Upscale) -> Taken {
     let Some(plan) = PLAN.get() else {
-        return Taken::No("Streamline is not loaded");
+        return Taken::No("Streamline 未加载");
     };
     let dlss = plan.dlss && DLSS_READY.load(Acquire);
     let framegen = plan.framegen && FG_READY.load(Acquire);
     if !dlss && !framegen {
-        return Taken::No("Streamline has no device yet, or its features did not start");
+        return Taken::No("Streamline 设备尚未就绪，或所需功能未启动");
     }
     if [COLOUR, DEPTH, MOTION, OUTPUT].iter().any(|&i| up.resources[i].0.is_null()) {
-        return Taken::No("a required texture (colour, depth, motion vectors, output) is missing");
+        return Taken::No("缺少必要纹理（颜色、深度、运动矢量或输出）");
     }
     if up.camera.render.contains(&0) || up.camera.output.contains(&0) {
-        return Taken::No("an empty render or output size");
+        return Taken::No("渲染或输出尺寸为零");
     }
     if dlss && let Err(why) = validate(up) {
         return Taken::No(why);
@@ -811,7 +830,7 @@ pub fn upscale(up: &Upscale) -> Taken {
         }),
     );
     if !asked {
-        return Taken::No("the title's list records nowhere (no host list)");
+        return Taken::No("无法记录游戏命令（无宿主命令列表）");
     }
     if dlss { Taken::Dlss } else { Taken::Noted }
 }
@@ -830,17 +849,17 @@ fn validate(up: &Upscale) -> Result<(), &'static str> {
             continue;
         }
         if !crate::resource::is_resource(resource) {
-            return Err("a texture of the upscaling is no resource of ours");
+            return Err("升频纹理不是已知的宿主资源");
         }
         let Some(copy) = crate::resource::host_copy(resource) else {
-            return Err("a texture of the upscaling has no host copy (a buffer?)");
+            return Err("升频纹理没有宿主副本（可能是缓冲区）");
         };
         let wanted = if i == OUTPUT { plan::output_state(state) } else { plan::input_state(state) };
         if crate::host::legal_state(&copy.texture, wanted) != wanted {
             return Err(if i == OUTPUT {
-                "the output cannot be written by a shader (no unordered access)"
+                "着色器无法写入输出纹理（不支持无序访问）"
             } else {
-                "an input cannot be read by a shader"
+                "着色器无法读取输入纹理"
             });
         }
     }
@@ -923,7 +942,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     let camera = up.camera;
     let fail = |why: &str| {
         FAILED.fetch_add(1, Relaxed);
-        tracing::warn!(id, "DLSS: the upscaling was not recorded: {why} (the output keeps what it had)");
+        tracing::warn!(id, "DLSS：未能记录升频命令：{why}。输出保持原内容");
         false
     };
     // The inputs as a compute shader's would be (aliased views, uploads of
@@ -940,14 +959,14 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         let (resource, state) = up.resources[i];
         if i != OUTPUT && crate::external::prepare_input(host, resource).is_none() {
-            return fail("an input could not be prepared");
+            return fail("无法准备输入资源");
         }
         let wanted = if i == OUTPUT { plan::output_state(state) } else { plan::input_state(state) };
         let Some((texture, legal)) = crate::external::host_texture(host, resource, wanted) else {
-            return fail("a texture has no host copy");
+            return fail("纹理没有宿主副本");
         };
         if legal != wanted {
-            return fail("a texture cannot be in the state DLSS needs");
+            return fail("纹理无法切换到 DLSS 所需状态");
         }
         textures[i] = Some((texture, legal));
     }
@@ -978,7 +997,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             fov = camera.fov_y,
             formats = ?formats(&textures),
             evaluations = all,
-            "DLSS: upscaling recorded in place of the title's FidelityFX"
+            "DLSS：已记录升频命令，替代游戏自身的 FidelityFX"
         );
     }
     true
@@ -1015,10 +1034,10 @@ struct Recorded {
 /// as local tags. The textures are left in the states given.
 fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64) -> Result<Recorded, String> {
     let (Some(plan), Some(sl), Some(functions)) = (PLAN.get(), SL.get(), FUNCTIONS.get()) else {
-        return Err("Streamline is not ready".into());
+        return Err("Streamline 尚未就绪".into());
     };
     let (Some(optimal_of), Some(set_options)) = (functions.dlss_optimal, functions.dlss_set_options) else {
-        return Err("no DLSS functions".into());
+        return Err("找不到 DLSS 函数".into());
     };
     // (Timed with frame generation: its present shares this lock and
     // Streamline with the upscaling.)
@@ -1044,7 +1063,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let sizes: Vec<(u32, Option<[u32; 2]>)> = plan::MODES.iter().map(|&m| (m, optimal(&mut calls, m))).collect();
     let optimal_of_mode = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
     let mode = plan::pick_mode(camera.render, output, optimal_of_mode)
-        .ok_or_else(|| format!("no DLSS mode takes a {:?} render for a {output:?} output", camera.render))?;
+        .ok_or_else(|| format!("没有支持渲染尺寸 {:?}、输出尺寸 {output:?} 的 DLSS 模式", camera.render))?;
     let mut options = abi::DlssOptions::new(mode, output, plan.asked.preset);
     options.pre_exposure = if pre_exposure > 0.0 { pre_exposure } else { 1.0 };
     options.color_buffers_hdr = abi::boolean(camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0);
@@ -1057,7 +1076,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     }
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
-    let token = frame_token(sl, id as u32).ok_or("no frame token")?;
+    let token = frame_token(sl, id as u32).ok_or("无法取得帧令牌")?;
     let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
@@ -1272,7 +1291,7 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
             format = desc.Format.0,
             levels = desc.MipLevels,
             samples = desc.SampleDesc.Count,
-            "DLSS Frame Generation: the presented texture cannot be copied for the colour without the interface; none is tagged"
+            "DLSS 帧生成：无法复制呈现纹理，本帧未标记无界面颜色"
         );
         return None;
     };
@@ -1284,7 +1303,7 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         match (make(), make()) {
             (Ok(a), Ok(b)) => *textures = Some(HudlessTextures { size, format: format.0, textures: [a, b] }),
             (Err(e), _) | (_, Err(e)) => {
-                once!(warn, error = %e, "DLSS Frame Generation: no texture for the colour without the interface; none is tagged");
+                once!(warn, error = %e, "DLSS 帧生成：缺少无界面颜色纹理，本帧未标记");
                 return None;
             }
         }
@@ -1349,7 +1368,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     // present left: only the line of submissions orders the two.
     if !crate::queue::line_on() && !CHECKING.load(Relaxed) {
         HUDLESS_WANTED.store(false, Relaxed);
-        once!(warn, "DLSS Frame Generation: the line of submissions did not start; frame generation stays off");
+        once!(warn, "DLSS 帧生成：提交队列未启动，保持关闭");
         return None;
     }
     // Where the interface is no plane of its own (Series X): the copy of
@@ -1392,7 +1411,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
         if code != 0 {
-            once!(warn, "frame generation: slSetConstants: {} ({code})", abi::result_name(code));
+            once!(warn, "帧生成：slSetConstants： {} ({code})", abi::result_name(code));
         }
         let mut resources = vec![
             (depth.tagged(), abi::BUFFER_DEPTH, camera.render),
@@ -1422,7 +1441,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         // present (the line of submissions sends the present after them).
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
         if code != 0 {
-            once!(warn, "frame generation: slSetTagForFrame: {} ({code})", abi::result_name(code));
+            once!(warn, "帧生成：slSetTagForFrame： {} ({code})", abi::result_name(code));
         }
         once!(
             info,
@@ -1483,7 +1502,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
             let most = if code == 0 { state.num_frames_to_generate_max.max(1) } else { 1 };
             if generated > most {
-                tracing::warn!(asked = generated + 1, given = most + 1, "DLSS Frame Generation: more frames asked than this card generates");
+                tracing::warn!(asked = generated + 1, given = most + 1, "DLSS 帧生成：请求的倍率超过显卡支持的上限");
                 generated = most;
             }
         }
@@ -1496,12 +1515,12 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         options.on_error_callback = Some(present_error);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         let code = unsafe { set_options(&viewport, &options) };
-        tracing::info!(frame, on, times = generated + 1, code, result = abi::result_name(code), "DLSS Frame Generation switched");
+        tracing::info!(frame, on, times = generated + 1, code, result = abi::result_name(code), "DLSS 帧生成已切换");
         // 39, "warning: out of VRAM": the options are set all the same, with the card's memory
         // past its budget. Taken as set: asked again at every present (1,828 times in one
         // run, after the menu's 3X on a full 12 GB card) it showed no generated frame at all.
         if code == 39 {
-            tracing::warn!(times = generated + 1, "DLSS Frame Generation is on with the card's memory past its budget: frames may come unevenly (the launcher leaves it room when it is on from the start)");
+            tracing::warn!(times = generated + 1, "显存用量已超过预算，启用帧生成可能造成卡顿（在启动时启用可预留显存）");
         }
         if code == 0 || code == 39 {
             calls.framegen_on = on;
@@ -1574,7 +1593,7 @@ pub(crate) fn present_returned(called: Option<std::time::Instant>) {
 unsafe extern "C" fn present_error(error: *const i32) {
     // SAFETY: the error for the call.
     let code = unsafe { error.as_ref() }.copied().unwrap_or(0);
-    once!(warn, hresult = format_args!("{:#x}", code as u32), "DLSS Frame Generation: a present failed");
+    once!(warn, hresult = format_args!("{:#x}", code as u32), "DLSS 帧生成：呈现失败");
 }
 
 /// Frames shown for each one rendered with frame generation on, as asked at the start:
@@ -1612,7 +1631,7 @@ pub(crate) fn framegen_live() -> bool {
 /// from the next present on.
 pub(crate) fn set_framegen(times: u32) {
     FG_WANTED.store(if times == 0 { 0 } else { times.clamp(2, 6) }, Relaxed);
-    tracing::info!(times, "DLSS Frame Generation: asked from the settings menu");
+    tracing::info!(times, "DLSS 帧生成：收到设置菜单的切换请求");
 }
 
 /// For the frame-rate texts: frames shown for each one rendered (1 without frame generation).
@@ -1651,7 +1670,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
             if state.status != before {
                 tracing::warn!(
                     status = format_args!("{:#x}", state.status),
-                    "DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
+                    "DLSS 帧生成状态变化（0 正常，1 输出过小，2 未检测到 Reflex，4 HDR 格式，8 常量无效，16 未请求后台缓冲区索引）"
                 );
             }
         }
@@ -1718,12 +1737,12 @@ fn shut_down() -> Option<String> {
     lock(&HUD_SUBMITTED).clear();
     // SAFETY: initialised; nothing of it is in use or called from here on.
     let code = unsafe { (sl.shutdown)() };
-    Some(format!("Streamline shut down: {} ({code})", abi::result_name(code)))
+    Some(format!("Streamline 已关闭：{} ({code})", abi::result_name(code)))
 }
 
 fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
     let mut lines = Vec::new();
-    let mut asked = match Asked::from_env() {
+    let mut asked = match Asked::read_env(true) {
         Ok(asked) => asked,
         Err(why) => return vec![why],
     };
@@ -1732,30 +1751,30 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
     asked.framegen = !asked.present_hook;
     let available = match load_and_init(&asked, false) {
         Ok(available) => available,
-        Err(why) => return vec![format!("Streamline did not load from {}: {why}", asked.dir.display())],
+        Err(why) => return vec![format!("Streamline 加载失败：{why}")],
     };
     lines.push(format!(
-        "Streamline loaded from {}: DLSS {}, frame generation {} on this GPU",
-        asked.dir.display(),
-        if available.dlss { "supported" } else { "NOT supported" },
+        "Streamline 加载目录：{}。显卡对 DLSS 的支持：{}；对帧生成的支持：{}",
+        asked.dir.as_deref().expect("load_and_init checked the directory").display(),
+        if available.dlss { "支持" } else { "不支持" },
         if available.framegen {
-            "supported"
+            "支持"
         } else if asked.framegen {
-            "NOT supported"
+            "不支持"
         } else {
-            "not asked for (VICTORY_STREAMLINE_PRESENT=1)"
+            "未请求（VICTORY_STREAMLINE_PRESENT=1）"
         }
     ));
     if !device {
         return lines;
     }
     let Some(host) = crate::host::host() else {
-        lines.push("no host D3D12 device".into());
+        lines.push("没有可用的 D3D12 设备".into());
         return lines;
     };
     CHECK_DEVICE.store(true, Relaxed);
     let (dlss, framegen) = (DLSS_READY.load(Acquire), FG_READY.load(Acquire));
-    lines.push(format!("device handed over: DLSS ready {dlss}, frame generation ready {framegen} (queue through Streamline's device proxy)"));
+    lines.push(format!("设备已移交；DLSS 就绪：{dlss}，帧生成就绪：{framegen}（通过 Streamline 设备代理创建队列）"));
     let render = asked.mode.render_size(output);
     let camera = plan::Camera {
         jitter: [0.0, 0.0],
@@ -1782,7 +1801,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
     let (depth, motion, colour, out, base) = match made {
         Ok(made) => made,
         Err(e) => {
-            lines.push(format!("stand-in textures not made: {e}"));
+            lines.push(format!("无法创建测试纹理：{e}"));
             return lines;
         }
     };
@@ -1815,7 +1834,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
             let list = match host.new_list() {
                 Ok(list) => list,
                 Err(e) => {
-                    lines.push(format!("no command list: {e}"));
+                    lines.push(format!("无法创建命令列表：{e}"));
                     return lines;
                 }
             };
@@ -1826,29 +1845,29 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
             let removed = unsafe { device.GetDeviceRemovedReason() };
             match (recorded, removed) {
                 (Ok(r), Ok(())) if round == 0 => lines.push(format!(
-                    "DLSS ran on the GPU: {render:?} -> {output:?} as {} (optimal {:?}); render sizes for {output:?}: {}",
+                    "GPU 已执行 DLSS：{render:?} → {output:?}，模式 {}（最佳尺寸 {:?}）；输出 {output:?} 可用的渲染尺寸：{}",
                     plan::sl_mode_name(r.mode),
                     r.optimal,
                     sizes()
                 )),
                 (Ok(_), Ok(())) => {}
                 (Err(why), _) => {
-                    lines.push(format!("DLSS did not run: {why}"));
+                    lines.push(format!("DLSS 未运行：{why}"));
                     return lines;
                 }
                 (_, Err(e)) => {
-                    lines.push(format!("the device was removed after DLSS ran: {e}"));
+                    lines.push(format!("DLSS 运行后设备已丢失：{e}"));
                     return lines;
                 }
             }
         }
         lines.push(if hooked {
             format!(
-                "DLSS ran 120 times on stand-in textures with a present after each; our swap chain is {}Streamline's proxy of it (VICTORY_STREAMLINE_PRESENT=1); the device is fine",
-                if PRESENT_HOOKED.load(Relaxed) { "" } else { "NOT " }
+                "DLSS 已使用测试纹理运行 120 次并逐次呈现；交换链{}使用 Streamline 代理（VICTORY_STREAMLINE_PRESENT=1），设备正常",
+                if PRESENT_HOOKED.load(Relaxed) { "已" } else { "未" }
             )
         } else {
-            "DLSS ran three times on stand-in textures; the device is fine".into()
+            "DLSS 已使用测试纹理运行三次，设备正常".into()
         });
     }
     if present && framegen {
@@ -1878,19 +1897,19 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         }
         crate::host::settle_for_fence();
         lines.push(format!(
-            "frame generation: 180 presents, {} with it on, {} frames shown by it, {} presents tagged with a colour without the interface, status {:#x} (0 is fine){}",
+            "帧生成：共呈现 180 次，启用 {} 次，显示 {} 帧，标记无界面场景颜色 {} 次，状态 {:#x}（0 为正常）{}",
             FG_ON_ALL.load(Relaxed) - on,
             FG_SHOWN_ALL.load(Relaxed) - shown,
             HUD_COUNTS[HUD_TAGGED].load(Relaxed) - tagged,
             FG_STATUS.load(Relaxed),
-            if SWAP_CHAIN_PROXIED.load(Relaxed) { "" } else { "; the swap chain is NOT Streamline's proxy" }
+            if SWAP_CHAIN_PROXIED.load(Relaxed) { "" } else { "；交换链未使用 Streamline 代理" }
         ));
         // SAFETY: a plain query.
         if let Err(e) = unsafe { device.GetDeviceRemovedReason() } {
-            lines.push(format!("the device was removed while presenting: {e}"));
+            lines.push(format!("呈现时设备已丢失：{e}"));
         }
     } else if present {
-        lines.push("frame generation is not ready: no presents tried".into());
+        lines.push("帧生成尚未就绪，未尝试呈现".into());
     }
     lines
 }
