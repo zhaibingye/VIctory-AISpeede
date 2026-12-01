@@ -10,16 +10,19 @@
 //!
 //! NVIDIA's DLSS and frame generation files are NVIDIA's and are not part of
 //! this program. Only a start requesting these features can offer to
-//! fetch them from NVIDIA's own GitHub (`victory get-dlss` does it later);
-//! without them the title runs with its own upscaling.
+//! install them. SR and frame generation are selected independently; the
+//! renderer makes the final SDK/driver capability checks.
 
-use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use victory_hle::streamline::{Mode, configured_plugin_dir, plan};
+use victory_hle::streamline::configured_plugin_dir;
+
+mod adapter;
+mod graphics;
+use graphics::{Nvidia, resolve_settings};
 
 use crate::{ConsoleChoice, ConsoleModel};
 
@@ -38,6 +41,7 @@ const KEPT: &[&str] = &[
     "VICTORY_CACHE_DIR",
     "VICTORY_DATA_DIR",
     "VICTORY_STREAMLINE_DIR",
+    "VICTORY_FIDELITYFX_DIR",
     "VICTORY_LOG",
 ];
 
@@ -56,13 +60,19 @@ pub(crate) struct Play {
 /// One graphics profile for all normal ways of starting the game.
 #[derive(clap::Args, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LaunchOptions {
-    /// 用 DLSS 替代游戏自身的升频（需要 NVIDIA 组件，默认关闭）。
+    /// 超分辨率：自动（优先 DLSS，回退 PC FSR）、DLSS、PC FSR 或关闭。
+    #[arg(long, value_parser = ["auto", "dlss", "fsr", "off"])]
+    upscaler: Option<String>,
+    /// 帧生成后端，不会自行开启帧生成；FSR 只支持 2 倍。
+    #[arg(long, value_parser = ["auto", "dlss", "fsr"])]
+    fg_type: Option<String>,
+    /// 兼容旧 DLSS 档位；也可配合 --upscaler 指定画质。单独使用 off 沿用旧版全关语义。
     #[arg(long, value_parser = DLSS_MODES)]
     dlss: Option<String>,
-    /// 启动时启用帧生成；每个渲染帧显示 2 至 6 帧。仅启用 DLSS 时，帧生成默认待命。
+    /// 启动时启用帧生成；每个渲染帧显示 2 至 6 帧（实际倍率取决于后端）。
     #[arg(long, value_parser = clap::value_parser!(u32).range(2..=6))]
     framegen: Option<u32>,
-    /// 不为帧生成待命（不影响已开启的帧生成）。
+    /// 兼容旧参数。现在默认不为帧生成待命；不影响已开启的帧生成。
     #[arg(long)]
     no_framegen_ready: bool,
     /// 指定帧率上限（1000 表示不限；默认跟随游戏）。
@@ -78,23 +88,6 @@ fn home() -> Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute())
         .context("无法确定设置和日志的位置，请设置 LOCALAPPDATA 为绝对路径")?;
     Ok(base.join("victory"))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Nvidia {
-    dlss: bool,
-    framegen: bool,
-}
-
-impl Nvidia {
-    const ALL: Self = Self { dlss: true, framegen: true };
-
-    fn installed(self, dir: &Path) -> bool {
-        let has = |dll: &&str| dir.join(*dll).is_file();
-        ["sl.interposer.dll", "sl.common.dll"].iter().all(has)
-            && (!self.dlss || ["sl.dlss.dll", "nvngx_dlss.dll"].iter().all(has))
-            && (!self.framegen || ["sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll", "nvngx_dlssg.dll"].iter().all(has))
-    }
 }
 
 /// The lines `NAME=value` of the menu's file.
@@ -116,105 +109,6 @@ fn console_model(explicit: Option<ConsoleModel>, menu: &[(String, String)]) -> C
             _ => None,
         }
     }).unwrap_or_default()
-}
-
-/// Start from the renderer's own defaults, as the old run did. Applying the
-/// former play preset to both commands regressed cutscenes and room lighting.
-/// Keep explicit and saved choices without adding implicit rendering switches.
-fn resolve_settings(
-    o: &LaunchOptions,
-    menu: &[(String, String)],
-    locate: impl FnOnce(Nvidia, Option<&Path>) -> Option<PathBuf>,
-) -> Result<BTreeMap<String, String>> {
-    let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-    let mut s = BTreeMap::new();
-    for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
-        if v.is_empty() {
-            s.remove(k);
-        } else {
-            s.insert(k.clone(), v.clone());
-        }
-    }
-    // A hand-edited/older menu file can contain raw switches too. A CLI
-    // feature choice supersedes those; only this launch's --set can override it.
-    if o.dlss.is_some() {
-        s.remove("VICTORY_DLSS");
-        s.remove("VICTORY_DLSS_MODE");
-    }
-    if o.framegen.is_some() || o.dlss.as_deref() == Some("off") {
-        s.remove("VICTORY_FRAMEGEN");
-        s.remove("VICTORY_FRAMEGEN_X");
-    }
-    for assignment in &o.more {
-        let (k, v) = assignment.split_once('=').context("--set 需要 NAME=VALUE")?;
-        anyhow::ensure!(!k.trim().is_empty(), "--set 缺少变量名");
-        // Windows environment keys are case-insensitive; the last --set wins.
-        s.insert(k.trim().to_ascii_uppercase(), v.trim().to_owned());
-    }
-
-    let fps = saved("VICTORY_MENU_FPS").and_then(|f| f.parse::<u32>().ok())
-        .filter(|f| (1..=1000).contains(f)).or(o.fps);
-    if let Some(fps) = fps {
-        s.entry("VICTORY_FRAME_INTERVAL_US".to_owned())
-            .or_insert_with(|| (1_000_000.0 / f64::from(fps)).round().to_string());
-    }
-    s.insert("VICTORY_MENU_FPS".to_owned(), fps.unwrap_or(30).to_string());
-
-    // Resolve the actual runtime switches *before* any SDK lookup or prompt.
-    // MODE, PRESET, DIR and FRAMEGEN_X are modifiers, not feature requests.
-    let mode = s.get("VICTORY_MENU_DLSS").map(String::as_str).or(o.dlss.as_deref())
-        .or_else(|| saved("VICTORY_MENU_DLSS")).filter(|m| DLSS_MODES.contains(m)).unwrap_or("off");
-    let dlss = s.get("VICTORY_DLSS").map_or(mode != "off", |v| v == "1");
-    let menu_x = |v: &str| v.parse::<u32>().ok().filter(|n| (1..=6).contains(n)).map(|n| n.max(2));
-    let explicit_off = s.get("VICTORY_MENU_DLSS").map(String::as_str).or(o.dlss.as_deref()) == Some("off");
-    let times = if explicit_off {
-        None // --dlss off also cancels high-level frame generation from an old F1 profile.
-    } else if let Some(v) = s.get("VICTORY_MENU_FRAMEGEN") {
-        menu_x(v)
-    } else {
-        o.framegen.or_else(|| saved("VICTORY_MENU_FRAMEGEN").and_then(menu_x))
-    };
-    // Standby belongs to the launcher's DLSS profile, not a raw
-    // --set VICTORY_DLSS=1. The latter enables only the named engine feature.
-    let standby = dlss && mode != "off" && !o.no_framegen_ready;
-    let planned_x = times.or(standby.then_some(0)); // ready, not generating
-    let framegen = s.get("VICTORY_FRAMEGEN").map_or(planned_x.is_some(), |v| v == "1");
-    let mut shown_mode = "off";
-    let mut shown_x = 0;
-    if dlss || framegen {
-        let mode = s.get("VICTORY_DLSS_MODE").map(String::as_str)
-            .unwrap_or(if mode != "off" { mode } else if dlss { "quality" } else { "dlaa" });
-        let mode = Mode::from_name(mode).with_context(|| format!("无效的 VICTORY_DLSS_MODE：{mode}"))?;
-        if let Some(p) = s.get("VICTORY_DLSS_PRESET") {
-            anyhow::ensure!(plan::preset(p).is_some(), "无效的 VICTORY_DLSS_PRESET：{p}");
-        }
-        let dir = s.get("VICTORY_STREAMLINE_DIR").map(Path::new);
-        if let Some(dir) = locate(Nvidia { dlss, framegen }, dir) {
-            s.insert("VICTORY_STREAMLINE_DIR".into(), dir.to_string_lossy().into_owned());
-            if dlss {
-                shown_mode = mode.name();
-                s.insert("VICTORY_DLSS".into(), "1".into());
-                s.insert("VICTORY_DLSS_MODE".into(), shown_mode.into());
-            }
-            if framegen {
-                shown_x = s.get("VICTORY_FRAMEGEN_X").map_or(planned_x.unwrap_or(2), |v| {
-                    v.parse::<u32>().map_or(2, |n| if n == 0 { 0 } else { n.clamp(2, 6) })
-                });
-                s.insert("VICTORY_FRAMEGEN".into(), "1".into());
-                s.insert("VICTORY_FRAMEGEN_X".into(), shown_x.to_string());
-                // Leave room for the models; standby uses less memory.
-                s.entry("VICTORY_TEXTURE_ROOM_PERCENT".into())
-                    .or_insert_with(|| (if shown_x == 0 { "86" } else { "80" }).into());
-            }
-        } else {
-            // Also strip raw --set enables, so the runtime won't try the missing SDK again.
-            s.remove("VICTORY_DLSS");
-            s.remove("VICTORY_FRAMEGEN");
-        }
-    }
-    s.insert("VICTORY_MENU_DLSS".into(), shown_mode.into());
-    s.insert("VICTORY_MENU_FRAMEGEN".into(), shown_x.to_string());
-    Ok(s)
 }
 
 /// `year-month-day-hour-minute-second` (UTC) of `seconds` since 1970.
@@ -274,45 +168,72 @@ fn fetch(dir: &Path) -> Result<()> {
 /// Explicit installation doesn't depend on a title, menu setting or earlier refusal.
 pub(crate) fn get_dlss() -> Result<()> {
     let dir = configured_plugin_dir(None).context("请设置 LOCALAPPDATA 或 VICTORY_STREAMLINE_DIR 以指定安装位置")?;
-    if Nvidia::ALL.installed(&dir) {
+    if Nvidia::ALL.installed_in(&dir) == Nvidia::ALL {
         println!("NVIDIA 组件已安装，无需下载：{}", dir.display());
         return Ok(());
     }
-    fetch(&dir)
+    fetch(&dir)?;
+    anyhow::ensure!(Nvidia::ALL.installed_in(&dir) == Nvidia::ALL, "安装后仍缺少 NVIDIA 组件：{}", dir.display());
+    Ok(())
 }
 
-/// Called only on an effective request, with the final --set directory (if any).
-fn locate_dlss(request: Nvidia, named: Option<&Path>) -> Option<PathBuf> {
-    let dir = configured_plugin_dir(named)?;
-    if request.installed(&dir) {
-        return Some(dir);
+/// Only called for missing plugins. Existing opt-outs and unattended starts
+/// never invoke PowerShell. An empty line (or EOF/error) is *not* consent.
+fn confirm_download(dir: &Path, missing: Nvidia) -> bool {
+    let declined = home().ok().map(|p| p.join("nvidia-sdk").join("declined"));
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    prompt_download(dir, missing, interactive, declined.as_deref(), std::io::stdin().lock(), std::io::stdout().lock())
+}
+
+fn prompt_download(
+    dir: &Path, missing: Nvidia, interactive: bool, declined: Option<&Path>,
+    mut input: impl std::io::BufRead, mut output: impl Write,
+) -> bool {
+    let what = match (missing.dlss, missing.framegen) {
+        (true, true) => "DLSS 超分及 DLSS 帧生成",
+        (true, _) => "DLSS 超分",
+        _ => "DLSS 帧生成",
+    };
+    if !interactive || declined.is_some_and(Path::is_file) {
+        let _ = writeln!(output, "{} 中缺少{what}组件。本次跳过下载，可稍后运行 victory get-dlss。", dir.display());
+        return false;
     }
-    let declined = home().ok()?.join("nvidia-sdk").join("declined");
-    if declined.is_file() || !std::io::stdin().is_terminal() {
-        println!("{} 中缺少 NVIDIA 组件，本次不启用 DLSS 和帧生成。如需安装到此目录，可将 VICTORY_STREAMLINE_DIR 指向它后运行 victory get-dlss。", dir.display());
-        return None;
+    if writeln!(output, "{} 中缺少{what}组件。安装包来自 NVIDIA 官方 GitHub；官方源失败时会通过第三方代理 gh-proxy.com 重试。文件受 NVIDIA 许可证约束。", dir.display()).is_err()
+        || write!(output, "现在下载吗？仅输入 y 表示同意 [y/N] ").is_err() || output.flush().is_err() {
+        return false;
     }
-    println!("{} 中缺少 NVIDIA 组件。可从 NVIDIA 官方 GitHub 下载（约 70 MB），文件受 NVIDIA 许可证约束。", dir.display());
-    print!("现在下载吗？[y/N] ");
-    let _ = std::io::stdout().flush();
     let mut answer = String::new();
-    if std::io::stdin().read_line(&mut answer).unwrap_or(0) == 0 {
-        return None;
+    if input.read_line(&mut answer).unwrap_or(0) == 0 { return false; }
+    if answer.trim().eq_ignore_ascii_case("y") { return true; }
+    if let Some(path) = declined && let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+        let _ = std::fs::write(path, "已跳过下载，可运行 victory get-dlss 安装。\r\n");
     }
-    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes" | "是") {
-        if let Some(parent) = declined.parent() {
-            let _ = std::fs::create_dir_all(parent);
-            let _ = std::fs::write(declined, "已跳过下载，可运行 victory get-dlss 安装。\r\n");
-        }
-        println!("已跳过下载，本次使用游戏自身的升频。");
-        return None;
+    false
+}
+
+fn ensure_plugins(
+    request: Nvidia, dir: &Path,
+    confirm: impl FnOnce(&Path, Nvidia) -> bool, install: impl FnOnce(&Path) -> Result<()>,
+) -> Nvidia {
+    let mut found = request.installed_in(dir);
+    let missing = request.missing(found);
+    if missing.any() && confirm(dir, missing) {
+        if let Err(e) = install(dir) { println!("{e:#}"); }
+        // The installer can fail partway, or exit successfully without the
+        // requested DLLs. Trust only a fresh per-feature check in this folder.
+        found = request.installed_in(dir);
     }
-    if let Err(e) = fetch(&dir) {
-        println!("{e:#}。本次不启用 DLSS 和帧生成。");
-        None
-    } else {
-        Some(dir)
+    if request != found {
+        println!("本次未使用缺少组件的 NVIDIA 功能；不影响另一项已就绪的功能。");
     }
+    found
+}
+
+fn locate_dlss(request: Nvidia, named: Option<&Path>) -> Option<(PathBuf, Nvidia)> {
+    let dir = configured_plugin_dir(named)?;
+    let found = ensure_plugins(request, &dir, confirm_download, fetch);
+    found.any().then_some((dir, found))
 }
 
 /// One resolver for explicit play, double-clicking the EXE, and the CMD
@@ -350,7 +271,7 @@ pub(crate) fn prepare(
     let menu_file = home.join("victory-settings.txt");
     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
     let model = console_model(console, &menu);
-    let mut s = resolve_settings(o, &menu, locate_dlss)?;
+    let mut s = resolve_settings(o, &menu, adapter::probe, locate_dlss)?;
     s.insert("VICTORY_MENU_CONSOLE".to_owned(), model.arg().to_owned());
     // Where the menu saves, and how it starts the title again (`--set` is not carried over).
     let quoted = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
@@ -407,6 +328,7 @@ pub(crate) fn hold_window() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn title_resolution_honours_explicit_selection_and_rejects_wrong_roots() {
@@ -422,7 +344,7 @@ mod tests {
     }
 
     fn settings(o: &LaunchOptions, menu: &[(String, String)], dir: Option<&Path>) -> BTreeMap<String, String> {
-        resolve_settings(o, menu, |_, _| dir.map(Path::to_path_buf)).unwrap()
+        resolve_settings(o, menu, || Nvidia::ALL, |wanted, _| dir.map(|d| (d.to_path_buf(), wanted))).unwrap()
     }
 
     fn options() -> LaunchOptions {
@@ -430,93 +352,52 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_start_keeps_the_renderer_defaults_even_with_the_sdk_present() {
-        let s = settings(&options(), &[], Some(Path::new("sdk")));
-        assert_eq!(s, parse_menu("VICTORY_MENU_DLSS=off\nVICTORY_MENU_FRAMEGEN=0\nVICTORY_MENU_FPS=30")
-            .into_iter().collect());
-    }
-
-    #[test]
-    fn disabled_requests_never_resolve_probe_or_offer_an_sdk() {
-        let mut o = options();
-        let never = |_: Nvidia, _: Option<&Path>| -> Option<PathBuf> { panic!("unexpected SDK lookup") };
-        for modifiers in [
-            vec![],
-            vec!["VICTORY_DLSS=0", "VICTORY_FRAMEGEN=0"],
-            vec!["VICTORY_DLSS=1", "victory_dlss=0", "VICTORY_DLSS_MODE=quality", "VICTORY_DLSS_PRESET=k"],
-            vec!["VICTORY_STREAMLINE_DIR=unused", "VICTORY_FRAMEGEN_X=4", "VICTORY_FSR_PATH=1"],
-            vec!["VICTORY_DLSS=yes", "VICTORY_FRAMEGEN="],
-        ] {
-            o.more = modifiers.into_iter().map(str::to_owned).collect();
-            resolve_settings(&o, &[], never).unwrap();
-        }
-        let saved = parse_menu("VICTORY_MENU_DLSS=quality\nVICTORY_MENU_FRAMEGEN=3");
-        o.more = vec!["VICTORY_DLSS=0".into(), "VICTORY_FRAMEGEN=0".into()];
-        resolve_settings(&o, &saved, never).unwrap();
-        o.more.clear();
-        o.dlss = Some("off".into());
-        resolve_settings(&o, &saved, never).unwrap();
-        o.dlss = Some("balanced".into());
-        o.more = vec!["VICTORY_DLSS_MODE=bogus".into()];
-        assert!(resolve_settings(&o, &[], never).is_err());
-    }
-
-    #[test]
-    fn only_the_final_requested_directory_is_probed_and_used() {
-        let menu = parse_menu("VICTORY_STREAMLINE_DIR=old\nVICTORY_MENU_FRAMEGEN=5");
-        let mut o = options();
-        o.dlss = Some("quality".into());
-        o.framegen = Some(3);
-        o.more = vec!["VICTORY_STREAMLINE_DIR=first".into(), "victory_streamline_dir=selected".into()];
-        let s = resolve_settings(&o, &menu, |request, named| {
-            assert_eq!(request, Nvidia::ALL);
-            assert_eq!(named, Some(Path::new("selected")));
-            named.map(Path::to_path_buf)
-        }).unwrap();
-        assert_eq!(s["VICTORY_STREAMLINE_DIR"], "selected");
-        assert_eq!(s["VICTORY_FRAMEGEN_X"], "3"); // CLI overrides saved 5.
-        o.more.extend(["VICTORY_DLSS=1".into(), "VICTORY_FRAMEGEN=1".into()]);
-        let missing = resolve_settings(&o, &menu, |_, named| {
-            assert_eq!(named, Some(Path::new("selected")));
-            None // offline decline/missing files
-        }).unwrap();
-        assert!(!missing.contains_key("VICTORY_DLSS") && !missing.contains_key("VICTORY_FRAMEGEN"));
-        assert!(!missing.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
-    }
-
-    #[test]
-    fn frame_generation_alone_and_standby_are_distinct_requests() {
-        let mut o = options();
-        let only_fg = |request: Nvidia, _: Option<&Path>| {
-            assert_eq!(request, Nvidia { dlss: false, framegen: true });
-            Some(PathBuf::from("sdk"))
+    fn download_prompt_requires_a_terminal_and_an_explicit_y() {
+        let ask = |tty, input: &[u8]| {
+            let mut message = Vec::new();
+            let ok = prompt_download(Path::new("sdk"), Nvidia::ALL, tty, None, input, &mut message);
+            let text = String::from_utf8(message).unwrap();
+            assert_eq!(text.contains("gh-proxy.com") && text.contains("[y/N]"), tty);
+            ok
         };
-        o.framegen = Some(3);
-        assert_eq!(resolve_settings(&o, &[], only_fg).unwrap()["VICTORY_FRAMEGEN_X"], "3");
-        o.framegen = None;
-        let menu = parse_menu("VICTORY_MENU_DLSS=off\nVICTORY_MENU_FRAMEGEN=2");
-        assert_eq!(resolve_settings(&o, &menu, only_fg).unwrap()["VICTORY_FRAMEGEN_X"], "2");
-        o.more = vec!["VICTORY_FRAMEGEN=1".into(), "VICTORY_FRAMEGEN_X=0".into()];
-        let standby = resolve_settings(&o, &[], only_fg).unwrap();
-        assert_eq!(standby["VICTORY_FRAMEGEN_X"], "0");
-        assert_eq!(standby["VICTORY_TEXTURE_ROOM_PERCENT"], "86");
+        for answer in ["", "\n", "n\r\n", "maybe", "yes"] { assert!(!ask(true, answer.as_bytes())); }
+        assert!(ask(true, b" Y\r\n"));
+        assert!(!ask(false, b"y\n")); // a pipe is never consent
+    }
 
-        o.more = vec!["VICTORY_DLSS=1".into()];
-        let raw = resolve_settings(&o, &[], |request, _| {
-            assert_eq!(request, Nvidia { dlss: true, framegen: false });
-            Some(PathBuf::from("sdk"))
-        }).unwrap();
-        assert!(!raw.contains_key("VICTORY_FRAMEGEN"));
-
-        o.more.clear();
-        o.dlss = Some("quality".into());
-        o.no_framegen_ready = true;
-        let dlss_only = resolve_settings(&o, &[], |request, _| {
-            assert_eq!(request, Nvidia { dlss: true, framegen: false });
-            Some(PathBuf::from("sdk"))
-        }).unwrap();
-        assert!(!dlss_only.contains_key("VICTORY_FRAMEGEN"));
-        assert!(!dlss_only.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
+    #[test]
+    fn installation_failure_or_partial_success_never_loses_the_other_plugin() {
+        let root = std::env::temp_dir().join(format!("victory-sdk-feature-test-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let sr = Nvidia { dlss: true, framegen: false };
+        let fg = Nvidia { dlss: false, framegen: true };
+        for p in ["sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "nvngx_dlss.dll"] {
+            std::fs::write(root.join(p), b"fixture").unwrap();
+        }
+        let no_fetch = |_: &Path| panic!("unexpected download");
+        assert_eq!(ensure_plugins(sr, &root, |_, _| panic!("already installed"), no_fetch), sr);
+        assert_eq!(ensure_plugins(Nvidia::ALL, &root, |_, missing| { assert_eq!(missing, fg); false }, no_fetch), sr);
+        for failed in [true, false] {
+            let found = ensure_plugins(Nvidia::ALL, &root, |_, missing| missing == fg, |_| {
+                anyhow::ensure!(!failed, "both sources failed");
+                Ok(()) // no files actually arrived
+            });
+            assert_eq!(found, sr);
+        }
+        let found = ensure_plugins(Nvidia::ALL, &root, |_, missing| missing == fg, |dir| {
+            for p in ["sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll", "nvngx_dlssg.dll"] {
+                std::fs::write(dir.join(p), b"fixture")?;
+            }
+            Ok(())
+        });
+        assert_eq!(found, Nvidia::ALL);
+        std::fs::remove_file(root.join("sl.dlss.dll")).unwrap();
+        assert_eq!(ensure_plugins(Nvidia::ALL, &root, |_, missing| { assert_eq!(missing, sr); false }, no_fetch), fg);
     }
 
     #[test]
@@ -554,7 +435,7 @@ mod tests {
                      "sl.pcl.dll", "nvngx_dlss.dll", "nvngx_dlssg.dll"] {
             std::fs::write(default.join(file), b"fixture").unwrap();
         }
-        assert!(Nvidia::ALL.installed(&default) && probe(None, None));
+        assert!(Nvidia::ALL.installed_in(&default) == Nvidia::ALL && probe(None, None));
         assert!(!probe(Some(&custom), None)); // don't fall back past an explicit directory
         assert!(probe(Some(&custom), Some(&root.join(r"victory\nvidia-sdk")))); // explicit -To wins
         std::fs::rename(&default, &custom).unwrap();
@@ -571,35 +452,6 @@ mod tests {
             .env("LOCALAPPDATA", &root).env("VICTORY_STREAMLINE_DIR", dir).output().unwrap().status.success();
         assert!(wrapper(&custom));
         assert!(!wrapper(&default));
-    }
-
-    #[test]
-    fn dlss_quality_must_be_requested() {
-        let dir = Path::new(r"C:\nvidia");
-        let mut o = options();
-        o.dlss = Some("quality".to_owned());
-        let s = settings(&o, &[], Some(dir));
-        let get = |k: &str| s.get(k).map(String::as_str);
-        assert_eq!((get("VICTORY_DLSS"), get("VICTORY_DLSS_MODE")), (Some("1"), Some("quality")));
-        assert_eq!(get("VICTORY_STREAMLINE_DIR"), Some(r"C:\nvidia"));
-        // frame generation ready, off, with a little memory held back for it
-        assert_eq!((get("VICTORY_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("0")));
-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("86"));
-        assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), None);
-        assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
-        assert_eq!(get("VICTORY_MENU_FPS"), Some("30"));
-        assert_eq!(get("VICTORY_CARD_BUFFERS_MIN_KB"), None);
-        assert_eq!(get("VICTORY_CARD_BUFFERS_MIN_MB"), None);
-    }
-
-    #[test]
-    fn without_nvidias_files_there_is_no_dlss() {
-        let mut o = options();
-        o.dlss = Some("quality".to_owned());
-        let s = settings(&o, &[], None);
-        assert!(!s.contains_key("VICTORY_DLSS") && !s.contains_key("VICTORY_FRAMEGEN"));
-        assert!(!s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
-        assert_eq!(s.get("VICTORY_MENU_DLSS").map(String::as_str), Some("off"));
     }
 
     #[test]
@@ -661,6 +513,7 @@ mod tests {
             &[][..],
             &["--dlss", "off", "--no-framegen-ready", "--fps", "30", "--set", "VICTORY_BVH_BUILDER=0"][..],
             &["--dlss", "performance", "--framegen", "3"][..],
+            &["--upscaler", "off", "--fg-type", "fsr", "--framegen", "6"][..],
         ] {
             let play = Cli::try_parse_from(["victory", "play", "my game.exe"].into_iter().chain(flags.iter().copied())).unwrap();
             let run = Cli::try_parse_from(["victory", "run", "my game.exe", "--execute", "--console", "series-s"].into_iter().chain(flags.iter().copied())).unwrap();
@@ -670,6 +523,9 @@ mod tests {
             assert_eq!(settings(&play.graphics, &menu, Some(Path::new("sdk"))), settings(&graphics, &menu, Some(Path::new("sdk"))));
         }
         assert!(Cli::try_parse_from(["victory", "run", "game.exe", "--engine-defaults"]).is_err());
+        for bad in [["--upscaler", "xyz"], ["--fg-type", "off"], ["--framegen", "7"]] {
+            assert!(Cli::try_parse_from(["victory", "play"].into_iter().chain(bad)).is_err());
+        }
     }
 
     #[test]
