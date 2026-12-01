@@ -4,10 +4,9 @@
 //! shown the title sees no keyboard (`crate::SETTINGS_MENU_OPEN`, read by the
 //! input module); a pad still works.
 //!
-//! The settings are read once at start, so a change is saved to the file
-//! `VICTORY_MENU_FILE` names (`scripts\play-foxhound.ps1` sets it to
-//! `victory-settings.txt` in the repository's folder and applies it at every
-//! start) and takes effect at the next start; "SAVE AND RESTART" starts the
+//! `play` loads the settings file named by `VICTORY_MENU_FILE` at startup.
+//! Language and other live controls also take effect immediately. Save writes
+//! changed tokens back to the same file; "SAVE AND RESTART" starts the
 //! launcher again (`VICTORY_MENU_PLAY`, with `VICTORY_MENU_ARGS`) and ends
 //! this run. The `VICTORY_MENU_...` settings are the launcher's own choices
 //! (DLSS mode, frame generation, frame rate, console, picture size), which it
@@ -28,65 +27,21 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
+mod raster;
+mod text;
+
+use self::raster::Layout;
+use self::text::{ACTIONS, ITEMS, Item, LANGUAGE_KEY, Language, Text};
 use super::font::{colours, glyph};
 use super::{Host, HostList, transition};
+use windows::core::Interface;
 
 const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
-const COLUMNS: u32 = 60;
-/// Lines of the box: a title, a help line, a blank, the settings shown, a
-/// blank and a note.
+const FPS_COLUMNS: u32 = 32;
 const ROWS: usize = 20;
-const LINES: u32 = ROWS as u32 + 5;
 const RIM: u32 = 4;
 const UPLOADS: usize = 4;
-
-/// A setting: the variable, its name in the menu, the values it takes
-/// (`""`: not set, the build's own default), and whether a change applies at once.
-struct Item {
-    var: &'static str,
-    label: &'static str,
-    values: &'static [(&'static str, &'static str)],
-    live: bool,
-}
-
-const ON_UNSET: &[(&str, &str)] = &[("1", "ON"), ("", "OFF")];
-const UNSET_ON: &[(&str, &str)] = &[("", "OFF"), ("1", "ON")];
-const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
-
-/// The first value of each is what the launcher starts with.
-#[rustfmt::skip]
-const ITEMS: &[Item] = &[
-    // The launcher's own choices.
-    Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE PROFILE", values: &[("series-s", "SERIES S"), ("series-x", "SERIES X")], live: false },
-    Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
-    Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
-    Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
-    Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
-    Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
-    Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
-    // The layer's switches.
-    Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
-    Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
-    Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
-    Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "NONE")], live: false },
-    Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING (SLOW, BROKEN)", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: &[("", "OFF (NO DARK BLOCKS)"), ("1", "ON (GREEN, DARK BLOCKS)")], live: false },
-    Item { var: "VICTORY_LEAVE_OUT", label: "HEAT HAZE AND DECAL DEFRAG", values: &[("02384a60fda6f2d0,731a39171b568298", "LEFT OUT"), ("", "RUN (SLOWER, SMEARS)")], live: false },
-    Item { var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST", values: ON_UNSET, live: false },
-    Item { var: "VICTORY_WC_NO_BACK", label: "SKIP BIG COPY-BACKS", values: ON_UNSET, live: false },
-    Item { var: "VICTORY_SOFT_VIEWS", label: "SOFT VIEWS (NO CUT FREEZES)", values: &[("copies", "ON"), ("", "OFF")], live: false },
-    Item { var: "VICTORY_TEXTURE_NO_WAIT", label: "TEXTURE NO WAIT", values: ON_UNSET, live: false },
-    Item { var: "VICTORY_RELAY", label: "RELAY (SPEED, TRIANGLES)", values: STAGES, live: false },
-    Item { var: "VICTORY_CARD_STEPS", label: "CARD STEPS", values: STAGES, live: false },
-    Item { var: "VICTORY_INDIRECT_BATCH", label: "INDIRECT BATCH", values: STAGES, live: false },
-    Item { var: "VICTORY_CARD_BUFFERS_MIN_KB", label: "CARD COMPARES FROM (KB)", values: &[("", "DEFAULT"), ("64", "64"), ("1024", "1024")], live: false },
-    Item { var: "VICTORY_PORT_CONSTANTS", label: "CONSTANTS HEAP IN PLACE", values: UNSET_ON, live: false },
-];
-/// The lines after the settings.
-const ACTIONS: [&str; 4] = ["SAVE AND RESTART NOW", "SAVE FOR NEXT START", "RESET ALL TO PLAY DEFAULTS", "CLOSE"];
 
 fn get(var: &str) -> String {
     std::env::var(var).unwrap_or_default()
@@ -102,7 +57,9 @@ fn live(item: &Item) -> bool {
 /// (`VICTORY_FPS_LINE=0`: not; the menu changes it).
 fn fps_line_on() -> &'static AtomicBool {
     static ON: OnceLock<AtomicBool> = OnceLock::new();
-    ON.get_or_init(|| AtomicBool::new(std::env::var_os("VICTORY_FPS_LINE").is_none_or(|v| v != "0")))
+    ON.get_or_init(|| {
+        AtomicBool::new(std::env::var_os("VICTORY_FPS_LINE").is_none_or(|v| v != "0"))
+    })
 }
 
 /// That line: the frames rendered a second and, while frame generation shows more, those shown.
@@ -135,55 +92,67 @@ fn index_of(item: &Item, value: &str) -> Option<usize> {
 fn keys() -> &'static Mutex<Vec<u16>> {
     static KEYS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
     KEYS.get_or_init(|| {
-        let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
-            const WATCHED: [u16; 7] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE];
-            let mut was = [false; WATCHED.len()];
-            loop {
-                std::thread::sleep(Duration::from_millis(10));
-                let mut process = 0;
-                // SAFETY: plain queries; room for the answer.
-                unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
-                let ours = process == std::process::id();
-                for (i, &vk) in WATCHED.iter().enumerate() {
-                    // SAFETY: a plain query.
-                    let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
-                    if down && !was[i] {
-                        keys().lock().unwrap_or_else(|e| e.into_inner()).push(vk);
+        let _ = std::thread::Builder::new()
+            .name("settings menu keys".into())
+            .spawn(|| {
+                const WATCHED: [u16; 7] = [
+                    VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE,
+                ];
+                let mut was = [false; WATCHED.len()];
+                loop {
+                    std::thread::sleep(Duration::from_millis(10));
+                    let mut process = 0;
+                    // SAFETY: plain queries; room for the answer.
+                    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+                    let ours = process == std::process::id();
+                    for (i, &vk) in WATCHED.iter().enumerate() {
+                        // SAFETY: a plain query.
+                        let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
+                        if down && !was[i] {
+                            keys().lock().unwrap_or_else(|e| e.into_inner()).push(vk);
+                        }
+                        was[i] = down;
                     }
-                    was[i] = down;
                 }
-            }
-        });
+            });
         Mutex::new(Vec::new())
     })
 }
 
-/// The box's size in pixels.
-const fn size(scale: u32) -> (u32, u32) {
-    ((COLUMNS * CELL.0 + 2 * RIM) * scale, (LINES * CELL.1 + 2 * RIM) * scale)
+/// The FPS strip keeps its original ASCII glyphs, size and corner placement.
+/// Its upload footprint is one line, never the full Unicode menu.
+const fn fps_size(scale: u32) -> (u32, u32) {
+    (
+        (FPS_COLUMNS * CELL.0 + 2 * RIM) * scale,
+        (CELL.1 + 2 * RIM) * scale,
+    )
 }
 
-fn lit(lines: &[String], x: u32, y: u32) -> bool {
+fn lit(line: &str, x: u32, y: u32) -> bool {
     let (Some(x), Some(y)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else {
         return false;
     };
-    if x % CELL.0 >= GLYPH.0 || y % CELL.1 >= GLYPH.1 || x / CELL.0 >= COLUMNS {
+    if x % CELL.0 >= GLYPH.0
+        || y % CELL.1 >= GLYPH.1
+        || y / CELL.1 != 0
+        || x / CELL.0 >= FPS_COLUMNS
+    {
         return false;
     }
-    let Some(&c) = lines.get((y / CELL.1) as usize).and_then(|l| l.as_bytes().get((x / CELL.0) as usize)) else {
+    let Some(&c) = line.as_bytes().get((x / CELL.0) as usize) else {
         return false;
     };
     (glyph(c.to_ascii_uppercase())[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
 }
 
-fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
-    let (width, height) = size(scale);
+fn painted_fps(line: &str, scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
+    let (width, height) = fps_size(scale);
     let bytes = colours[0].len();
     let mut out = vec![0; pitch * height as usize];
     for y in 0..height / scale {
         let top = pitch * (y * scale) as usize;
         for x in 0..width / scale {
-            let colour = colours[usize::from(lit(lines, x, y))];
+            let colour = colours[usize::from(lit(line, x, y))];
             for i in 0..scale {
                 let at = top + (x * scale + i) as usize * bytes;
                 out[at..at + bytes].copy_from_slice(colour);
@@ -198,12 +167,12 @@ fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> V
 
 struct Buffers {
     format: DXGI_FORMAT,
-    scale: u32,
+    size: (u32, u32),
     pitch: u32,
-    uploads: Vec<(ID3D12Resource, *mut u8)>,
+    // Present lists are reset only after their previous flight has completed.
+    // Cache staging by list identity, not an assumed number of frames in flight.
+    uploads: Vec<(usize, ID3D12Resource, *mut u8)>,
     card: ID3D12Resource,
-    turn: usize,
-    fresh: bool,
     /// The card's buffer was copied into before (it is in the copy-source state;
     /// at first it is in the common state, promoted by the first copy).
     used: bool,
@@ -213,19 +182,24 @@ struct Buffers {
 unsafe impl Send for Buffers {}
 
 impl Buffers {
-    fn new(host: &Host, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
-        let (width, height) = size(scale);
+    fn new(host: &Host, format: DXGI_FORMAT, size: (u32, u32)) -> Option<Buffers> {
+        let (width, height) = size;
         let pitch = (width * colours(format)?[0].len() as u32).next_multiple_of(256);
         let bytes = u64::from(pitch) * u64::from(height);
-        let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: bytes,
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             ..Default::default()
         };
@@ -233,19 +207,69 @@ impl Buffers {
         // SAFETY: plain creation of a buffer.
         unsafe {
             host.device
-                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut card,
+                )
                 .ok()?;
         }
-        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, used: false })
+        Some(Buffers {
+            format,
+            size,
+            pitch,
+            uploads: Vec::new(),
+            card: card?,
+            used: false,
+        })
     }
 
-    fn write(&mut self, lines: &[String]) {
-        let Some(colours) = colours(self.format) else { return };
-        let picture = painted(lines, self.scale, colours, self.pitch as usize);
-        self.turn = (self.turn + 1) % UPLOADS;
-        // SAFETY: a mapped upload buffer of the picture's size, which the card read frames ago.
-        unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
-        self.fresh = true;
+    fn write(
+        &mut self,
+        host: &Host,
+        list: &HostList,
+        picture: &[u8],
+        cache_limit: usize,
+    ) -> Option<()> {
+        let bytes = self.pitch as usize * self.size.1 as usize;
+        assert_eq!(picture.len(), bytes);
+        let owner = list.list.as_raw() as usize;
+        let idx = match self.uploads.iter().position(|(id, _, _)| *id == owner) {
+            Some(i) => i,
+            None => {
+                let (res, mapped) = host.upload_buffer(bytes as u64)?;
+                if self.uploads.len() == cache_limit {
+                    // An evicted upload is still held by its recording list.
+                    self.uploads.remove(0);
+                }
+                self.uploads.push((owner, res, mapped));
+                self.uploads.len() - 1
+            }
+        };
+        let (_, upload, mapped) = &self.uploads[idx];
+        list.keep(upload);
+        // SAFETY: a mapped upload of exactly this size. No other present list
+        // has written or can still read this staging slot.
+        unsafe {
+            std::ptr::copy_nonoverlapping(picture.as_ptr(), *mapped, bytes);
+            if std::mem::replace(&mut self.used, true) {
+                list.list.ResourceBarrier(&[transition(
+                    &self.card,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+            }
+            list.list.CopyResource(&self.card, upload);
+            list.list.ResourceBarrier(&[transition(
+                &self.card,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+        }
+        Some(())
     }
 }
 
@@ -257,12 +281,12 @@ pub(super) struct Menu {
     started: Vec<String>,
     /// The line picked: an item, or an action after them.
     at: usize,
-    note: String,
+    note: Option<Text>,
     changed: bool,
-    /// What the buffer holds: the frame-rate line, or (none) the menu's lines.
+    /// Last FPS text (if any). Menu and FPS buffers are allocated lazily and independently.
     painted: Option<String>,
-    buffers: Option<Buffers>,
-    failed: bool,
+    buffers: [Option<Buffers>; 2],
+    failed: [bool; 2],
 }
 
 impl Menu {
@@ -273,39 +297,79 @@ impl Menu {
         if std::env::var_os("VICTORY_MENU_OPEN").is_some_and(|v| v == "1") {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
-        let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false }
+        Self::from_settings(get)
+    }
+
+    fn from_settings(read: impl Fn(&str) -> String) -> Self {
+        let values: Vec<_> = ITEMS
+            .iter()
+            .map(|item| {
+                let value = read(item.var);
+                if item.var == LANGUAGE_KEY {
+                    Language::parse(&value).token().to_owned()
+                } else {
+                    value
+                }
+            })
+            .collect();
+        Self {
+            started: values.clone(),
+            values,
+            at: 0,
+            note: None,
+            changed: true,
+            painted: None,
+            buffers: [None, None],
+            failed: [false; 2],
+        }
     }
 
     fn open() -> bool {
         crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
     }
 
-    fn lines(&self) -> Vec<String> {
+    fn lines(&self, rows: usize) -> Vec<String> {
+        let lang = Language::parse(&self.values[0]);
         let total = ITEMS.len() + ACTIONS.len();
-        let first = self.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
+        let first = self
+            .at
+            .saturating_sub(rows / 2)
+            .min(total.saturating_sub(rows));
         let mut out = vec![
-            "SETTINGS                       F1 OR ESC CLOSES".to_owned(),
-            "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT".to_owned(),
+            lang.show(text::TITLE).into(),
+            lang.show(text::HELP).into(),
             String::new(),
         ];
-        for row in first..(first + ROWS).min(total) {
+        for row in first..(first + rows).min(total) {
             let cursor = if row == self.at { '>' } else { ' ' };
             let line = if let Some(item) = ITEMS.get(row) {
                 let value = &self.values[row];
-                let shown = index_of(item, value).map_or(value.to_ascii_uppercase(), |i| item.values[i].1.to_owned());
-                let mark = if *value != self.started[row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
-                format!("{cursor} {:<27} < {shown} >{mark}", item.label)
+                let shown = match index_of(item, value) {
+                    Some(i) => lang.show(item.values[i].1),
+                    None if value.is_empty() => lang.show(text::DEFAULT),
+                    None => value, // Unknown/custom tokens are never translated or saved as labels.
+                };
+                let mark = if *value != self.started[row] {
+                    " *"
+                } else {
+                    ""
+                };
+                let live = if live(item) {
+                    lang.show(text::LIVE)
+                } else {
+                    ""
+                };
+                format!(
+                    "{cursor} {}   < {shown:.64} >{mark} {live}",
+                    lang.show(item.label)
+                )
             } else {
-                format!("{cursor} {}", ACTIONS[row - ITEMS.len()])
+                format!("{cursor} {}", lang.show(ACTIONS[row - ITEMS.len()]))
             };
-            out.push(line.chars().take(COLUMNS as usize).collect());
-        }
-        while out.len() < 3 + ROWS {
-            out.push(String::new());
+            out.push(line);
         }
         out.push(String::new());
-        out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
+        out.push(lang.show(self.note.unwrap_or(text::LEGEND)).into());
         out
     }
 
@@ -314,12 +378,21 @@ impl Menu {
         let item = &ITEMS[i];
         let n = item.values.len() as isize;
         let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
-        let next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
+        let next = if now < 0 {
+            if step > 0 { 0 } else { n - 1 }
+        } else {
+            (now + step).rem_euclid(n)
+        };
         self.values[i] = item.values[next as usize].0.to_owned();
-        if live(item) {
-            self.apply_live(i);
-        }
-        self.note.clear();
+        // Language is sampled directly from this menu at each repaint.
+        self.note = if item.var == LANGUAGE_KEY {
+            Some(text::LANGUAGE_CHANGED)
+        } else {
+            if live(item) {
+                self.apply_live(i);
+            }
+            None
+        };
     }
 
     /// A setting the build reads at each use: changed in this run's environment at once.
@@ -346,14 +419,22 @@ impl Menu {
 
     /// Writes the changed values over those in the settings file.
     fn save(&mut self) -> bool {
-        let Some(path) = std::env::var_os("VICTORY_MENU_FILE") else {
-            self.note = "NO SETTINGS FILE: START WITH VICTORY PLAY".to_owned();
+        let path = std::env::var_os("VICTORY_MENU_FILE");
+        self.save_to(path.as_deref().map(std::path::Path::new))
+    }
+
+    fn save_to(&mut self, path: Option<&std::path::Path>) -> bool {
+        let Some(path) = path else {
+            self.note = Some(text::NO_FILE);
             return false;
         };
-        let mut kept: Vec<(String, String)> = std::fs::read_to_string(&path)
+        let mut kept: Vec<(String, String)> = std::fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
-            .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())))
+            .filter_map(|l| {
+                l.split_once('=')
+                    .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+            })
             .filter(|(k, _)| k.starts_with("VICTORY_"))
             .collect();
         for (i, item) in ITEMS.iter().enumerate() {
@@ -363,20 +444,22 @@ impl Menu {
             kept.retain(|(k, _)| k != item.var);
             kept.push((item.var.to_owned(), self.values[i].clone()));
         }
-        let mut text = String::from("# Saved by the F1 menu; applied over the play settings at every start (an empty value: unset).\r\n");
+        let mut text = String::from(
+            "# Saved by the F1 menu; applied over the play settings at every start (an empty value: unset).\r\n",
+        );
         for (k, v) in &kept {
             text.push_str(&format!("{k}={v}\r\n"));
         }
-        match std::fs::write(&path, text) {
+        match std::fs::write(path, text) {
             Ok(()) => {
-                tracing::info!(path = %std::path::Path::new(&path).display(), "settings menu: saved");
+                tracing::info!(path = %path.display(), "settings menu: saved");
                 self.started = self.values.clone();
-                self.note = "SAVED. APPLIES AT THE NEXT START".to_owned();
+                self.note = Some(text::SAVED);
                 true
             }
             Err(e) => {
                 tracing::warn!(error = %e, "settings menu: not saved");
-                self.note = "COULD NOT SAVE THE SETTINGS FILE".to_owned();
+                self.note = Some(text::SAVE_FAILED);
                 false
             }
         }
@@ -386,7 +469,7 @@ impl Menu {
     fn restart(&mut self) {
         use std::os::windows::process::CommandExt;
         let Some(play) = std::env::var_os("VICTORY_MENU_PLAY") else {
-            self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
+            self.note = Some(text::MANUAL_RESTART);
             return;
         };
         let play = play.to_string_lossy().replace('\'', "''");
@@ -394,7 +477,13 @@ impl Menu {
         let command = format!("Start-Sleep 3; & '{play}' {args}");
         const CREATE_NEW_CONSOLE: u32 = 0x10;
         match std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &command])
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &command,
+            ])
             .creation_flags(CREATE_NEW_CONSOLE)
             .spawn()
         {
@@ -404,24 +493,30 @@ impl Menu {
                 // Streamline loaded did not come back (a windowless leftover process).
                 // SAFETY: this process, with nothing of its own left to save.
                 unsafe {
-                    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentProcess, TerminateProcess,
+                    };
                     TerminateProcess(GetCurrentProcess(), 0);
                 }
                 std::process::exit(0);
             }
             Err(e) => {
                 tracing::warn!(error = %e, "settings menu: restart failed");
-                self.note = "SAVED, BUT THE RESTART FAILED".to_owned();
+                self.note = Some(text::RESTART_FAILED);
             }
         }
     }
 
     /// Removes the settings file: the launcher's own settings at the next start.
     fn reset(&mut self) {
-        if let Some(path) = std::env::var_os("VICTORY_MENU_FILE") {
-            let _ = std::fs::remove_file(path);
-        }
-        self.note = "RESET. PLAY DEFAULTS AT THE NEXT START".to_owned();
+        self.note = Some(
+            match std::env::var_os("VICTORY_MENU_FILE").map(std::fs::remove_file) {
+                Some(Ok(())) => text::RESET,
+                Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => text::RESET,
+                Some(Err(_)) => text::RESET_FAILED,
+                None => text::NO_FILE,
+            },
+        );
     }
 
     /// A frame was presented: the keys pressed since the last one.
@@ -435,7 +530,7 @@ impl Menu {
             let open = Self::open();
             if vk == VK_F1 || (open && vk == VK_ESCAPE) {
                 crate::SETTINGS_MENU_OPEN.store(!open && vk == VK_F1, Ordering::Relaxed);
-                self.note.clear();
+                self.note = None;
                 self.changed = true;
                 continue;
             }
@@ -467,12 +562,20 @@ impl Menu {
     }
 
     /// Records the copy of the box onto `back` (in the copy-destination state).
-    pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
-        if self.failed {
+    pub(super) fn draw(
+        &mut self,
+        host: &Host,
+        list: &HostList,
+        back: &ID3D12Resource,
+        (width, height): (u32, u32),
+        format: DXGI_FORMAT,
+    ) {
+        // Closed: the frame-rate line in the top left corner, if there is a rate.
+        let open = Self::open();
+        let slot = usize::from(open);
+        if self.failed[slot] {
             return;
         }
-        // Closed: the frame-rate line in the top left corner, if it is wanted and there is a rate.
-        let open = Self::open();
         let line = if open { None } else { fps_line() };
         if !open && line.is_none() {
             return;
@@ -480,56 +583,90 @@ impl Menu {
         // Our own copies are not part of a recorded frame (the recorder is in diagnostics builds).
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        let scale = (height / 540).max(1);
-        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
-            std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, format, scale);
-            self.failed = self.buffers.is_none();
+        let scale = (height / 540).clamp(1, 4);
+        let layout = Layout::fit(width, height);
+        let size = if open { layout.size() } else { fps_size(scale) };
+        if self.buffers[slot]
+            .as_ref()
+            .is_none_or(|b| (b.format, b.size) != (format, size))
+        {
+            // The presenter settles previous flights before changing its swap-chain size/format.
+            self.buffers[slot] = Buffers::new(host, format, size);
+            if self.buffers[slot].is_none() {
+                self.failed[slot] = true;
+                return;
+            }
             self.changed = true;
         }
-        if self.painted != line {
-            self.painted = line.clone();
-            self.changed = true;
-        }
-        let lines = if self.changed { Some(line.as_ref().map_or_else(|| self.lines(), |l| vec![l.clone()])) } else { None };
-        let Some(buffers) = &mut self.buffers else { return };
-        if let Some(lines) = lines {
+        if self.changed || self.painted != line {
+            let buffers = self.buffers[slot].as_ref().unwrap();
+            let colours = colours(format).unwrap(); // validated by Buffers::new
+            let pitch = buffers.pitch as usize;
+            let picture = match &line {
+                Some(l) => Some(painted_fps(l, scale, colours, pitch)),
+                None => raster::paint(layout, &self.lines(layout.rows), colours, pitch),
+            };
+            // F1 edits are infrequent: retain at most one menu-sized staging buffer.
+            let cache = if open { 1 } else { UPLOADS };
+            if picture
+                .and_then(|p| self.buffers[slot].as_mut()?.write(host, list, &p, cache))
+                .is_none()
+            {
+                tracing::warn!(open, "could not paint the settings overlay");
+                self.failed[slot] = true;
+                return;
+            }
             self.changed = false;
-            buffers.write(&lines);
+            self.painted.clone_from(&line);
         }
-        // The whole box in the middle, or of it the first line's part in the corner.
+        let buffers = self.buffers[slot].as_ref().unwrap();
         let (w, h) = match &line {
-            Some(l) => ((l.len() as u32 * CELL.0 + 2 * RIM) * scale, (CELL.1 + 2 * RIM) * scale),
-            None => size(scale),
+            Some(l) => (
+                ((l.len() as u32).min(FPS_COLUMNS) * CELL.0 + 2 * RIM) * scale,
+                size.1,
+            ),
+            None => size,
         };
         let (w, h) = (w.min(width), h.min(height));
-        let (x, y) = if line.is_some() { (0, 0) } else { ((width - w) / 2, (height - h) / 2) };
+        let (x, y) = if line.is_some() {
+            (0, 0)
+        } else {
+            ((width - w) / 2, (height - h) / 2)
+        };
         let list = &list.list;
         // SAFETY: an open list and live resources; the box lies within both.
         unsafe {
-            if std::mem::take(&mut buffers.fresh) {
-                if std::mem::replace(&mut buffers.used, true) {
-                    list.ResourceBarrier(&[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                }
-                list.CopyResource(&buffers.card, &buffers.uploads[buffers.turn].0);
-                list.ResourceBarrier(&[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            }
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&buffers.card),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                         Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: size(scale).0, Height: size(scale).1, Depth: 1, RowPitch: buffers.pitch },
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: format,
+                            Width: size.0,
+                            Height: size.1,
+                            Depth: 1,
+                            RowPitch: buffers.pitch,
+                        },
                     },
                 },
             };
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(back),
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: 0,
+                },
             };
-            let part = D3D12_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
+            let part = D3D12_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: w,
+                bottom: h,
+                back: 1,
+            };
             list.CopyTextureRegion(&to, x, y, 0, &from, Some(&part));
         }
     }
@@ -539,31 +676,94 @@ impl Menu {
 mod tests {
     use super::*;
 
-    #[test]
-    fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false };
-        menu.started = menu.values.clone();
-        for at in 0..ITEMS.len() + ACTIONS.len() {
-            menu.at = at;
-            for line in menu.lines() {
-                assert!(line.len() <= COLUMNS as usize, "{line}");
-                for c in line.bytes() {
-                    assert_ne!(glyph(c.to_ascii_uppercase()), glyph(b'#'), "{line}: {}", c as char);
-                }
+    // No present, keyboard thread, process environment mutation or real save files.
+    fn menu(language: &str) -> Menu {
+        Menu::from_settings(|key| {
+            match key {
+                LANGUAGE_KEY => language,
+                "VICTORY_MENU_DLSS" => "quality",
+                _ => "",
             }
-        }
+            .into()
+        })
     }
 
     #[test]
-    fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false };
-        menu.started = menu.values.clone();
-        let n = ITEMS[0].values.len();
-        for _ in 0..n {
-            menu.change(0, 1);
-        }
-        assert_eq!(menu.values[0], ITEMS[0].values[0].0);
-        menu.change(0, -1);
-        assert_eq!(menu.values[0], ITEMS[0].values[n - 1].0);
+    fn switch_on_first_row_localizes_current_page_actions_and_feedback() {
+        let mut m = menu("");
+        assert_eq!(ITEMS[m.at].var, LANGUAGE_KEY);
+        let zh = m.lines(ROWS);
+        assert!(zh[0].contains("设置") && zh[1].contains("上下键"));
+        assert!(zh[3].starts_with("> 语言 / Language") && zh[3].contains("简体中文"));
+        assert!(
+            zh.iter()
+                .any(|s| s.contains("DLSS 超分辨率") && s.contains("质量"))
+        );
+        assert_eq!(m.values[0], "zh-CN");
+
+        let unchanged = m.values[1..].to_vec();
+        m.change(0, 1);
+        let en = m.lines(ROWS);
+        assert!(en[0].contains("SETTINGS") && en[1].contains("UP/DOWN"));
+        assert!(en[3].contains("English") && en[3].contains("* LIVE"));
+        assert!(
+            en.iter()
+                .any(|s| s.contains("DLSS") && s.contains("QUALITY"))
+        );
+        assert!(en.last().unwrap().contains("SAVE"));
+        m.at = ITEMS.len();
+        assert!(m.lines(ROWS).iter().any(|s| s == "> SAVE AND RESTART NOW"));
+        m.change(0, -1);
+        assert!(m.lines(ROWS).iter().any(|s| s == "> 保存并立即重启"));
+        assert!(m.lines(ROWS).last().unwrap().contains("语言已切换"));
+        assert_eq!(m.values[1..], unchanged);
+        assert_eq!(menu("invalid").values[0], "zh-CN");
+    }
+
+    #[test]
+    fn save_persists_language_token_without_translating_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("victory-settings.txt");
+        std::fs::write(
+            &path,
+            "VICTORY_MENU_DLSS=quality\nVICTORY_CUSTOM=unchanged\n",
+        )
+        .unwrap();
+        let mut m = menu("zh-CN");
+        m.change(0, 1);
+        assert!(m.save_to(Some(&path)));
+        assert!(m.lines(ROWS).last().unwrap().contains("SAVED"));
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.lines().any(|l| l == "VICTORY_F1_LANGUAGE=en"));
+        assert!(saved.lines().any(|l| l == "VICTORY_MENU_DLSS=quality"));
+        assert!(saved.lines().any(|l| l == "VICTORY_CUSTOM=unchanged"));
+        // play forwards non-VICTORY_MENU_* pairs as ordinary environment keys.
+        let mut restarted = Menu::from_settings(|key| {
+            saved
+                .lines()
+                .filter_map(|l| l.split_once('='))
+                .find_map(|(k, v)| (k == key).then(|| v.to_owned()))
+                .unwrap_or_default()
+        });
+        assert!(restarted.lines(ROWS)[0].contains("SETTINGS"));
+        restarted.change(0, 1);
+        assert!(!restarted.save_to(None));
+        assert!(
+            restarted
+                .lines(ROWS)
+                .last()
+                .unwrap()
+                .contains("未指定设置文件")
+        );
+        assert!(restarted.save_to(Some(&path)));
+        assert!(restarted.lines(ROWS).last().unwrap().contains("设置已保存"));
+        let saved = std::fs::read_to_string(path).unwrap();
+        assert_eq!(
+            saved
+                .lines()
+                .filter(|l| l.starts_with(LANGUAGE_KEY))
+                .collect::<Vec<_>>(),
+            ["VICTORY_F1_LANGUAGE=zh-CN"]
+        );
     }
 }
