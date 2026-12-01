@@ -633,6 +633,9 @@ impl Menu {
         } else {
             ((width - w) / 2, (height - h) / 2)
         };
+        // The UI may replace this surface on resize. A closed but not yet
+        // retired list must still own its copy source, even on a cache hit.
+        list.keep(&buffers.card);
         let list = &list.list;
         // SAFETY: an open list and live resources; the box lies within both.
         unsafe {
