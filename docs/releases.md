@@ -2,7 +2,12 @@
 
 普通发布包和诊断包分开。公开附件与构建目录不是同一回事：发布只用指定版本的普通构建，不从包含存档、缓存和日志的运行目录打包。未经用户授权不发布、替换或下架。
 
-## 当前下载：beta.0.1.27
+## 当前下载：beta.0.1.28
+
+- [GitHub 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.28-beta) · [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.28-beta/Victory-AISpeed-XSS-beta.0.1.28-windows-x64.zip) · [ZIP 校验文件](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.28-beta/SHA256SUMS.txt)。
+- 默认开启原 Xbox BVH 构建与配套缓冲改进；保持质量档自动超分、帧生成默认关闭。保留显式覆盖和已保存的 F1 偏好。见[本版使用说明及限制](release-0.1.28.md)。标签和包内 `build-info.txt` 对应相同的主线提交，不替换旧包。
+
+## 上一预发布：beta.0.1.27
 
 - [GitHub 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.27-beta) · [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.27-beta/Victory-AISpeed-XSS-beta.0.1.27-windows-x64.zip) · [ZIP 校验文件](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.27-beta/SHA256SUMS.txt)。
 - 构建来源为合并后的主线，按 `v0.1.27-beta` 与包内 `build-info.txt` 追溯精确提交。普通 Windows x64 release；不覆盖旧版或设为 Latest。见[本版改动与限制](release-0.1.27.md)。
