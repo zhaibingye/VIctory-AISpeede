@@ -40,6 +40,61 @@ fn check_cpu_features() -> Result<()> {
 }
 
 #[cfg(windows)]
+fn pc_if_needed(requested: bool, dlss_supported: bool, init: impl FnOnce() -> Result<(), String>) -> Result<bool, String> {
+    if requested && !dlss_supported { init().map(|()| true) } else { Ok(false) }
+}
+
+/// A renderer-7 patch on Series X is safe only with a validated host SR. The stock
+/// Series S renderer already supplies 1280x720 → 1920x1080 when no host SR exists.
+#[cfg(windows)]
+fn scale(host_sr: bool, needs_inputs: bool, console: ConsoleModel, mode: victory_hle::streamline::Mode) -> Option<victory_hle::streamline::Mode> {
+    if host_sr { Some(mode) } else if needs_inputs && console == ConsoleModel::SeriesS {
+        Some(victory_hle::streamline::Mode::Quality)
+    } else { None }
+}
+
+#[cfg(windows)]
+fn prepare_graphics(console: ConsoleModel, native_1440p: bool) -> Result<Option<victory_hle::streamline::Mode>> {
+    use victory_hle::streamline::{self, Asked, Mode};
+    let mut asked = Asked::from_env().map_err(anyhow::Error::msg).context("升频或帧生成的启动设置无效")?;
+    let on = |name| std::env::var_os(name).is_some_and(|v| v == "1");
+    // High-level off clears both SR (and legacy FG) requests in play::prepare.
+    // Do not infer an AMD request from missing/disabled Streamline alone.
+    let pc_requested = on("VICTORY_PC_FSR");
+    if pc_requested && let Ok(name) = std::env::var("VICTORY_DLSS_MODE") {
+        asked.mode = Mode::from_name(&name).with_context(|| format!("无效的升频模式：{name}"))?;
+    }
+    if asked.mode == Mode::Dlaa && (console == ConsoleModel::SeriesS || !native_1440p) {
+        println!("升频           此档位没有足够的全分辨率场景空间，改用质量模式");
+        asked.mode = Mode::Quality;
+    }
+    let available = streamline::init(&asked);
+    let pc = pc_if_needed(pc_requested, available.dlss, || {
+        let output = if console == ConsoleModel::SeriesS { [1920, 1080] } else if native_1440p { [2560, 1440] } else { [3840, 2160] };
+        let dir = streamline::fidelityfx_dir().ok_or("无法确定 FidelityFX SDK 目录")?;
+        victory_hle::modules::fidelityfx::init_pc(&dir, asked.mode.render_size(output), output)
+    }).unwrap_or_else(|e| {
+        println!("升频           PC FidelityFX 不可用：{e}；保留游戏自身的升频路径");
+        false
+    });
+    let inputs = available.framegen || available.fsr_framegen || on("VICTORY_FSR_PATH");
+    let mode = scale(available.dlss || pc, inputs, console, asked.mode);
+    if inputs && !available.dlss && !pc {
+        if console == ConsoleModel::SeriesX {
+            println!("升频           Series X 保留原渲染路径：没有可用的宿主升频，不能让游戏自带 FidelityFX 处理此尺寸；没有输入时不插帧");
+        } else {
+            println!("升频           Series S 使用游戏自带 FidelityFX 的 1280×720 → 1920×1080 路径");
+        }
+    }
+    if asked.any() || pc_requested || inputs {
+        println!("图形           超分：{}；帧生成：{}",
+            if available.dlss { "DLSS" } else if pc { "PC FidelityFX（已验证提供程序）" } else { "游戏自身" },
+            if available.framegen { "DLSS（待实际提交）" } else if available.fsr_framegen { "FidelityFX（待实际提交）" } else { "关闭" });
+    }
+    Ok(mode)
+}
+
+#[cfg(windows)]
 pub fn run(exe: &Path, unimplemented: Unimplemented, strict: bool, execute: bool, console: ConsoleModel) -> Result<()> {
     use std::sync::Arc;
     use victory_hle::{HleResolver, HostPolicy};
@@ -65,29 +120,10 @@ pub fn run(exe: &Path, unimplemented: Unimplemented, strict: bool, execute: bool
         cfg.data_subdir(sub)
             .with_context(|| format!("无法准备游戏数据目录：{}", cfg.data_dir.join(sub).display()))
     };
-    // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`): Streamline
-    // is loaded before anything of the title or the host GPU, and fails soft;
-    // only if it offers one of them does the title render through its
-    // FidelityFX path, which DLSS takes over (`native_1440p::prepare_upscaler`).
-    let asked = victory_hle::streamline::Asked::from_env()
-        .map_err(anyhow::Error::msg)
-        .context("DLSS 或帧生成的启动设置无效")?;
-    let available = victory_hle::streamline::init(&asked);
-    // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
-    // scale with its own FidelityFX upscaling (no Streamline), for DLSS comparisons.
-    let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
-    let upscaler = (available.dlss || available.framegen || fsr_path).then_some(asked.mode);
-    if fsr_path && !asked.any() {
-        println!("upscaling      the title's own FidelityFX at the {} scale (VICTORY_FSR_PATH=1)", asked.mode.name());
-    }
-    if asked.any() {
-        println!(
-            "upscaling      DLSS {}, frame generation {}{}",
-            if available.dlss { "on" } else if asked.dlss { "已请求但不可用" } else { "off" },
-            if available.framegen { "on" } else if asked.framegen { "已请求但不可用" } else { "off" },
-            upscaler.map(|m| format!(", scene at the {} scale ({})", m.name(), m.scale())).unwrap_or_default()
-        );
-    }
+    victory_hle::console::set(console.into()); // also applies to any SDK-triggered first device creation
+    // Bind-only run never initializes either SDK or creates a render device, even with
+    // inherited graphics settings. During execution use only the real feature results.
+    let upscaler = if execute { prepare_graphics(console, native_1440p)? } else { None };
     let original = std::fs::read(exe).with_context(|| format!("无法读取游戏入口文件：{}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)
         .with_context(|| format!("无法解析或准备游戏映像，请确认这是 Xbox Series 版游戏入口：{}", exe.display()))?;
@@ -183,7 +219,6 @@ pub fn run(exe: &Path, unimplemented: Unimplemented, strict: bool, execute: bool
     let temp = data_dir(&format!("{:08X}/temp", title.id))?;
     victory_hle::modules::files::mount_at('T', &temp);
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
-    victory_hle::console::set(console.into());
     println!("console        {}", victory_hle::console::current().name());
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)
         .with_context(|| format!("无法加载游戏目录中的依赖 DLL：{}", title_dir.display()))?;
@@ -628,6 +663,27 @@ mod absent_tests {
 #[cfg(all(test, windows))]
 mod tests {
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn pc_fsr_probes_only_when_requested_and_dlss_did_not_pass_runtime_check() {
+        for (requested, dlss) in [(false, false), (true, true), (false, true)] {
+            assert!(!super::pc_if_needed(requested, dlss, || panic!("must not touch the PC SDK")).unwrap());
+        }
+        assert!(super::pc_if_needed(true, false, || Ok(())).unwrap());
+        assert!(super::pc_if_needed(true, false, || Err("无可用提供程序".into())).is_err());
+    }
+
+    #[test]
+    fn guest_tables_are_never_selected_at_series_x_dimensions() {
+        use victory_hle::streamline::Mode::*;
+        use super::ConsoleModel::{SeriesS, SeriesX};
+        for requested in [Dlaa, Quality, Balanced, Performance, UltraPerformance] {
+            assert_eq!(super::scale(false, true, SeriesX, requested), None);
+            assert_eq!(super::scale(false, true, SeriesS, requested), Some(Quality));
+            assert_eq!(super::scale(true, false, SeriesX, requested), Some(requested));
+            assert_eq!(super::scale(false, false, SeriesS, requested), None);
+        }
+    }
 
     #[test]
     fn loader_lock_is_reentrant_and_exclusive() {
