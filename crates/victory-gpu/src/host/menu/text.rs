@@ -86,7 +86,7 @@ pub(super) const ITEMS: &[Item] = &[
     Item { var: "VICTORY_AMBIENT", label: t("LIGHT ESTIMATE", "光照估算"), values: &[("0.8", same("0.8")), ("1", same("1")), ("0.5", same("0.5")), ("", t("OFF", "关"))], live: false },
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: t("REFLECTION ESTIMATE", "反射估算"), values: ON_UNSET, live: false },
     Item { var: "VICTORY_AMBIENT_AIR", label: t("FOG CAP", "雾效上限"), values: &[("1.5", same("1.5")), ("1", same("1")), ("2", same("2")), ("", t("NONE", "不限"))], live: false },
-    Item { var: "VICTORY_BVH_BUILDER", label: t("RAY TRACING (SLOW, BROKEN)", "光线追踪（较慢，有缺陷）"), values: UNSET_ON, live: false },
+    Item { var: "VICTORY_BVH_BUILDER", label: t("RAY TRACING (BVH, RESTART)", "光线追踪（BVH，需重启）"), values: UNSET_ON, live: false },
     Item { var: "VICTORY_WATER_LIGHT", label: t("WATER LIGHT", "水体光照"), values: &[("", t("OFF (NO DARK BLOCKS)", "关（无暗块）")), ("1", t("ON (GREEN, DARK BLOCKS)", "开（可能出现绿块、暗块）"))], live: false },
     Item { var: "VICTORY_LEAVE_OUT", label: t("HEAT HAZE AND DECAL DEFRAG", "热浪与贴花整理"), values: &[("02384a60fda6f2d0,731a39171b568298", t("LEFT OUT", "跳过")), ("", t("RUN (SLOWER, SMEARS)", "运行（较慢，可能出现拖影）"))], live: false },
     Item { var: "VICTORY_EARLY_DEPTH", label: t("EARLY DEPTH TEST", "提前深度测试"), values: ON_UNSET, live: false },

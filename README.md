@@ -11,9 +11,9 @@
    .\victory.exe play "D:\你的游戏目录\game_scarlett_master.exe"
    ```
 
-3. 出现账户提示后按画面提示确认。也可以把解压后的 `victory.exe`、`Play-VIctory.cmd` 和整个 `fidelityfx` 目录放在游戏入口旁，双击 `Play-VIctory.cmd`。自选 BVH 完整组合见[本版使用说明](docs/release-0.1.27.md#bvh-实验与默认路线分开)。
+3. 出现账户提示后按画面提示确认。也可以把解压后的 `victory.exe`、`Play-VIctory.cmd` 和整个 `fidelityfx` 目录放在游戏入口旁，双击 `Play-VIctory.cmd`。如使用已发布的 `.27`，显式启用 BVH 完整组合的命令见[该版说明](docs/release-0.1.27.md#bvh-实验与默认路线分开)。
 
-**旧 `.26` 发布包仍是 Series S。** 当前开发版 `play`、普通 `run --execute` 和双击默认 Series S；可用 `--console series-x` 或 F1 的主机档位选择 Series X。已有 F1 选择保留，显式参数优先。新的开发版在没有旧设置时，超分默认为自动（质量档），帧生成和 BVH 光追仍关闭。已发布的 `.26` 不变。开启 BVH 后加载仍可能内存不足。包中不含游戏或存档；更新前建议备份 `%LOCALAPPDATA%\victory`，不必删除旧缓存或存档。
+**旧 `.26` 发布包仍是 Series S。** 当前开发版 `play`、普通 `run --execute` 和双击默认 Series S；可用 `--console series-x` 或 F1 的主机档位选择 Series X。已有 F1 选择保留，显式参数优先。**当前开发版的正常启动默认开启 BVH 光追和配套缓冲改进，超分自动（质量档），帧生成关闭。** 两种主机档位、所有场景共用这套启动设置，不需要另外传参。要关闭光追，可在 F1 中关闭并保存后重启，或本次传 `--set VICTORY_BVH_BUILDER=0`。已发布的 `.27` 默认仍关闭 BVH，旧包不会被改写。开启 BVH 后加载仍可能内存不足。包中不含游戏或存档；更新前建议备份 `%LOCALAPPDATA%\victory`，不必删除旧缓存或存档。
 
 **开发版超分和帧生成独立选择。** 超分替代游戏把内部渲染分辨率重建到输出分辨率的那一次调用，不再放大最终画面。`--upscaler auto|dlss|fsr|off` 可指定超分后端；要插帧，使用 `--framegen 2 --fg-type auto|dlss|fsr`（示例只选一个后端）。自动优先用实际渲染卡支持的 DLSS 功能，不支持就分别尝试 FSR；例如 RTX 3060 Laptop 可用 DLSS 超分搭配 FSR 2× 帧生成。生成帧不是游戏多渲染了一帧，二者的帧率分别统计。
 
@@ -35,9 +35,9 @@
 
 先取一个真实可操作帧，追踪 GPU 写过的大缓冲：谁写了哪些字节，下一位消费者是谁，最迟何时需要看到新值？若后续只由 GPU 使用，应让数据留在 GPU；若 CPU 或别名要读，必须在读取前同步。先量出可安全省掉的成本，再决定是否替换；收益上限不足就改查 GPU 执行或提交架构。详见[架构路线与交付条件](docs/development.md#架构路线与交付条件)。
 
-**正常入口：** `play`、普通 `run <游戏入口> --execute` 和双击都使用旧 `run` 的渲染默认，再应用已保存的 F1 设置和显式参数；不会自动跑开发测试或启用诊断采集。游戏不在 EXE 旁或当前目录时，可设 `VICTORY_GAME_DIR` 或给 `play` 传入游戏路径。排查时可用 `run --execute --engine-defaults` 绕过 F1、直接继承环境；不带 `--execute` 的 `run` 只检查加载。详见[入口设置与排查](docs/development.md#入口设置与排查)。
+**正常入口：** `play`、普通 `run <游戏入口> --execute` 和双击共用上述启动默认，再应用已保存的 F1 设置和显式参数；不会自动跑开发测试或启用诊断采集。游戏不在 EXE 旁或当前目录时，可设 `VICTORY_GAME_DIR` 或给 `play` 传入游戏路径。排查时可用 `run --execute --engine-defaults` 绕过 F1、直接继承环境；不带 `--execute` 的 `run` 只检查加载。详见[入口设置与排查](docs/development.md#入口设置与排查)。
 
-**默认缓冲设置：** 常规显存准入门槛为 1 MiB；从 `.25` 起，允许着色器写入的较小缓冲也可竞争原有预算。二者均不提高显存总预算；`--set VICTORY_PLACE_WRITABLE=0` 可回到只按大小准入。从 `.26` 起，非 BVH 兼容路线也默认[按需分块不可变上传](docs/stream-upload-study.md)，减少取整和空闲块滞留；`--set VICTORY_STREAM_SEND=0` 回到连续包。
+**默认缓冲设置：** 常规显存准入门槛为 1 MiB；从 `.25` 起，允许着色器写入的较小缓冲也可竞争原有预算。二者均不提高显存总预算；`--set VICTORY_PLACE_WRITABLE=0` 可回到只按大小准入。开发版正常启动默认使用合并的 BVH arena、CPU 私有来源、不可变分块上传和独立比较列表。仍检查真实 Fence、提交顺序和上传资格；`--set VICTORY_STREAM_SEND=0` 可回到连续包。`.26` 的[按需分块实测](docs/stream-upload-study.md)是旧默认的历史记录。
 
 ## 当前证据与验收
 

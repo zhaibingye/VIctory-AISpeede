@@ -490,18 +490,27 @@ mod tests {
     }
 
     #[test]
-    fn ray_tracing_is_opt_in_and_water_uses_the_engine_default() {
+    fn normal_bvh_profile_is_default_but_saved_and_explicit_opt_outs_win() {
+        let keys = ["VICTORY_BVH_BUILDER", "VICTORY_BVH_JOINED_ARENA", "VICTORY_BVH_CPU_IMAGE",
+                    "VICTORY_STREAM_SEND", "VICTORY_COMPARE_OWN_EXECUTE"];
+        let defaults = settings(&options(), &[], None);
+        for key in keys { assert_eq!(defaults[key], "1"); }
+        assert_eq!(defaults["VICTORY_MENU_UPSCALER"], "auto");
+        assert_eq!(defaults["VICTORY_MENU_FRAMEGEN"], "0");
+        for key in ["VICTORY_FRAMEGEN", "VICTORY_FSR_FRAMEGEN", "VICTORY_WATER_LIGHT",
+                    "VICTORY_PRELUDE_VALIDATE", "VICTORY_BVH_BUDGET_PROBE"] {
+            assert!(!defaults.contains_key(key));
+        }
+
+        let menu = parse_menu("VICTORY_BVH_BUILDER=\nVICTORY_STREAM_SEND=0");
+        let saved = settings(&options(), &menu, None);
+        assert!(!saved.contains_key("VICTORY_BVH_BUILDER")); // F1's historical OFF token
+        assert_eq!(saved["VICTORY_STREAM_SEND"], "0");
         let mut o = options();
-        let value = |s: &BTreeMap<String, String>| s.get("VICTORY_BVH_BUILDER").cloned();
-        let defaults = settings(&o, &[], None);
-        assert_eq!(value(&defaults), None);
-        assert_eq!(defaults.get("VICTORY_WATER_LIGHT"), None);
-        let enabled = parse_menu("VICTORY_BVH_BUILDER=1\r\n");
-        assert_eq!(value(&settings(&o, &enabled, None)).as_deref(), Some("1"));
-        o.more = vec!["VICTORY_BVH_BUILDER=0".to_owned()];
-        assert_eq!(value(&settings(&o, &enabled, None)).as_deref(), Some("0"));
-        o.more = vec!["VICTORY_BVH_BUILDER=1".to_owned()];
-        assert_eq!(value(&settings(&o, &[], None)).as_deref(), Some("1"));
+        o.more = vec!["VICTORY_BVH_BUILDER=1".into(), "VICTORY_STREAM_SEND=1".into(),
+                      "VICTORY_BVH_CPU_IMAGE=0".into()];
+        let explicit = settings(&o, &menu, None);
+        for key in keys { assert_eq!(explicit[key], if key == "VICTORY_BVH_CPU_IMAGE" { "0" } else { "1" }); }
     }
 
     #[test]

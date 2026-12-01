@@ -332,6 +332,7 @@ impl Menu {
                     (UPSCALER | FG_TYPE, "") => "auto".into(),
                     (QUALITY, "") => "quality".into(),
                     (FG_TIMES, "") => "0".into(),
+                    ("VICTORY_BVH_BUILDER", "0") => String::new(), // same OFF choice as older F1 files
                     _ => value,
                 }
             })

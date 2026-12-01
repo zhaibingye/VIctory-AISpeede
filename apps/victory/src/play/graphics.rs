@@ -203,7 +203,19 @@ fn preferences(o: &LaunchOptions, menu: &[(String, String)]) -> Result<(Preferen
         .or_else(|| saved("VICTORY_MENU_FRAMEGEN").and_then(menu_times))
         .unwrap_or(0);
 
-    let mut s = Settings::new();
+    // Normal launch profile, independent of title scene, console model and
+    // SR/FG backend. Apply BEFORE F1 (including an empty saved OFF) and --set.
+    // Engine-only diagnostic launches intentionally bypass this layer.
+    let mut s: Settings = [
+        "VICTORY_BVH_BUILDER",
+        "VICTORY_BVH_JOINED_ARENA",
+        "VICTORY_BVH_CPU_IMAGE",
+        "VICTORY_STREAM_SEND",
+        "VICTORY_COMPARE_OWN_EXECUTE",
+    ]
+    .into_iter()
+    .map(|key| (key.to_owned(), "1".to_owned()))
+    .collect();
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
         if v.is_empty() {
             s.remove(k);

@@ -43,11 +43,11 @@
 
 | 入口 | 配置来源 | 用途 |
 |---|---|---|
-| `play`、双击 EXE／CMD、普通 `run --execute` | 引擎默认 → F1 保存设置和显式图形参数；共用 `play::prepare` | 正常运行，不自动跑测试或开开发采集。保留普通日志。 |
+| `play`、双击 EXE／CMD、普通 `run --execute` | 正常启动默认 → F1 已保存选择 → 显式覆盖；共用 `play::prepare` | 正常运行，不自动跑测试或开开发采集。保留普通日志。 |
 | `run --execute --engine-defaults` | 直接继承环境，不加载 F1；不能同时用 `--set` 或图形参数 | 对照旧 `run`。结果仍取决于继承的 `VICTORY_*` 环境。 |
 | `run` 不带 `--execute` | 不加载 F1 或启动设置 | 只检查加载，不执行游戏。 |
 
-当前开发版无配置时默认 Series S；`--console series-x` 可选择 Series X，`--console series-s` 或 `--series-s` 可覆盖旧的 Series X 偏好。裸 EXE／CMD 可在 F1 保存所选档位。已发布 `.26` 仍是 Series S。正常入口清理大部分继承的 `VICTORY_*`；存档、缓存等路径白名单保留。`--set KEY=VALUE` 最后覆盖，只对本次启动有效，F1 重启不保留。显式 `--dlss off` 优先于 F1 的 DLSS 选择；`--no-framegen-ready` 只禁待命，不清掉已保存的帧生成开关，排查可同时关闭 DLSS 并核对实际日志。旧 F1 的 FPS 可覆盖 `--fps`。没有旧设置时，超分后端自动（质量档），BVH 和帧生成默认关闭；`--upscaler off` 只关闭宿主超分，`--fg-type` 只选后端、不单独启用帧生成。不指定 FPS 就让游戏请求帧间隔；水体光照依引擎默认（32-lane GPU 默认不跑两个特定水体光照 pass，并非关闭水面）。`.23` 曾强制快速预设，`.24` 撤掉的是预设，不是入口统一。`run` 的自定义 loader 或游戏参数仍可用，此时不让 F1 自动重启丢失参数。
+当前开发版无配置时默认 Series S；`--console series-x` 可选择 Series X，`--console series-s` 或 `--series-s` 可覆盖旧的 Series X 偏好。裸 EXE／CMD 可在 F1 保存所选档位。已发布 `.26` 仍是 Series S。正常入口清理大部分继承的 `VICTORY_*`；存档、缓存等路径白名单保留。`--set KEY=VALUE` 最后覆盖，只对本次启动有效，F1 重启不保留。显式 `--dlss off` 优先于 F1 的 DLSS 选择；`--no-framegen-ready` 只禁待命，不清掉已保存的帧生成开关，排查可同时关闭 DLSS 并核对实际日志。旧 F1 的 FPS 可覆盖 `--fps`。没有旧设置时，超分后端自动（质量档），帧生成默认关闭。正常启动为所有场景和两种主机档位设置 `VICTORY_BVH_BUILDER=1`、`VICTORY_BVH_JOINED_ARENA=1`、`VICTORY_BVH_CPU_IMAGE=1`、`VICTORY_STREAM_SEND=1` 和 `VICTORY_COMPARE_OWN_EXECUTE=1`；旧 F1 明确保存的关闭仍有效。`--engine-defaults` 绕过这套启动设置；`--upscaler off` 只关闭宿主超分，`--fg-type` 只选后端、不单独启用帧生成。不指定 FPS 就让游戏请求帧间隔；水体光照依引擎默认（32-lane GPU 默认不跑两个特定水体光照 pass，并非关闭水面）。`.23` 曾强制快速预设，`.24` 撤掉的是预设，不是入口统一。`run` 的自定义 loader 或游戏参数仍可用，此时不让 F1 自动重启丢失参数。
 
 ## 实机对照
 
