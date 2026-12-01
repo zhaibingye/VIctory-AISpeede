@@ -93,6 +93,7 @@ pub fn verify_amd_signature(path: &Path) -> Result<(), String> {
 
 fn amd_organization(name: &str) -> bool {
     [
+        "Advanced Micro Devices", // signer organization on the official SDK 2.4.0 DX12 DLLs
         "Advanced Micro Devices, Inc.",
         "Advanced Micro Devices Inc.",
         "Advanced Micro Devices, Inc",
@@ -105,17 +106,6 @@ fn amd_organization(name: &str) -> bool {
 /// Borrowed from the process-lifetime renderer. Only call on an actual execution request.
 pub fn host_upscale_device() -> Option<*mut c_void> {
     Some(crate::host::host()?.device.as_raw())
-}
-
-/// Note inputs after a PC or compatible guest dispatch was accepted. Each FG backend
-/// attaches its note to the guest list and publishes it only on actual submission.
-pub fn note_pc_inputs(up: &Upscale) {
-    if !upscaling() && FG_READY.load(Acquire) {
-        // DLSS-G without DLSS-SR: upscale only records a note in this configuration.
-        let _ = super::upscale(up);
-    } else {
-        super::note_fsr_inputs(up);
-    }
 }
 
 /// A native resource, valid only inside the synchronous SDK recording callback. `description`
@@ -338,6 +328,7 @@ mod tests {
     use super::*;
     #[test]
     fn checks_publisher_exactly_and_rejects_unknown_texture_formats() {
+        assert!(amd_organization("Advanced Micro Devices"));
         assert!(amd_organization("Advanced Micro Devices, Inc."));
         assert!(!amd_organization("Advanced Micro Devices Inc. Service LLC"));
         assert!(!amd_organization("Microsoft Corporation"));

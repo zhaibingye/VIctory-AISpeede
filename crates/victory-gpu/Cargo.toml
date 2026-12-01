@@ -27,6 +27,8 @@ tempfile.workspace = true
 diagnostics = []
 # Bounded, local one-shot observation. Absent in ordinary release builds.
 consumer-audit = []
+# Read-only FG observations for victory-hle's opt-in native integration test.
+sr-smoke = []
 
 [lints]
 workspace = true
