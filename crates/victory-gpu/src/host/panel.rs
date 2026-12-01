@@ -163,11 +163,12 @@ fn process_memory() -> (u64, u64) {
     (c.WorkingSetSize as u64, c.PagefileUsage as u64)
 }
 
-/// The frame generation line: `per` frames shown for each one rendered.
+/// The last reported present ratio times windowed render FPS: an estimate, not
+/// the requested setting or a measurement of the display's refresh rate.
 fn generated(fps: f64, per: u32) -> String {
     match per {
-        0 | 1 => "FRAME GEN OFF".to_owned(),
-        per => format!("FRAME GEN {per}X  SHOWN {:.1} FPS", fps * f64::from(per)),
+        0 | 1 => "FRAME GEN: NO EXTRA FRAME REPORTED".to_owned(),
+        per => format!("FRAME GEN {per}X  EST SHOWN {:.1} FPS", fps * f64::from(per)),
     }
 }
 
@@ -417,8 +418,9 @@ mod tests {
     /// The frame generation line fits the box and says what is shown.
     #[test]
     fn generated_frames_are_told() {
-        assert_eq!(generated(27.5, 1), "FRAME GEN OFF");
-        assert_eq!(generated(27.5, 6), "FRAME GEN 6X  SHOWN 165.0 FPS");
+        assert_eq!(generated(27.5, 1), "FRAME GEN: NO EXTRA FRAME REPORTED");
+        assert_eq!(generated(27.5, 2), "FRAME GEN 2X  EST SHOWN 55.0 FPS");
+        assert_eq!(generated(27.5, 6), "FRAME GEN 6X  EST SHOWN 165.0 FPS");
         assert!(generated(999.9, 6).len() <= COLUMNS as usize);
     }
 

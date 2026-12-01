@@ -25,7 +25,7 @@ impl Layout {
             width: width.clamp(1, 41 * font),
             rows: 0,
         };
-        // Two header lines, two spacer lines and a footer; scroll the items on small windows.
+        // Title, keys, FG hint, spacer and footer; scroll the items on small windows.
         let lines = height.saturating_sub(2 * layout.rim()) / layout.step();
         layout.rows = (lines.saturating_sub(5) as usize).clamp(1, super::ROWS);
         layout
@@ -258,10 +258,16 @@ mod tests {
                     Menu::from_settings(|k| if k == LANGUAGE_KEY { lang } else { "" }.into());
                 for (row, item) in ITEMS.iter().enumerate().skip(1) {
                     menu.at = row;
+                    let before = menu.values[row].clone();
                     for (token, _) in item.values {
                         menu.values[row] = (*token).into();
-                        menu.lines(layout.rows).iter().for_each(|line| fits(line));
+                        for proxy in [None, Some("dlss"), Some("fsr")] {
+                            menu.lines_for(layout.rows, proxy)
+                                .iter()
+                                .for_each(|line| fits(line));
+                        }
                     }
+                    menu.values[row] = before;
                 }
                 menu.at = ITEMS.len() + ACTIONS.len() - 1;
                 menu.lines(layout.rows).iter().for_each(|line| fits(line));
