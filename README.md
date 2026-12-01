@@ -15,6 +15,10 @@
 
 **旧 `.26` 发布包仍是 Series S。** 当前开发版 `play`、普通 `run --execute` 和双击默认 Series S；可用 `--console series-x` 或 F1 的主机档位选择 Series X。已有 F1 选择保留，显式参数优先。没有旧设置时，DLSS、帧生成和 BVH 光追仍默认关闭。开启 BVH 后加载仍可能内存不足。包中不含游戏或存档；更新前建议备份 `%LOCALAPPDATA%\victory`，不必删除旧缓存或存档。
 
+开发版的正常启动不会为了未启用的 DLSS 或帧生成检查 DLL、连接网络或弹出下载提示。启用后才检查；也可主动运行 `victory.exe get-dlss`。安装和运行默认使用同一目录：`%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64`，自定义 DLL 目录可用 `VICTORY_STREAMLINE_DIR` 指定。
+
+**F1 设置菜单默认简体中文。** 在首行“语言 / Language”用左右键即时切换到 English；选择“保存设置供下次启动使用”即可记住选择。这只影响 F1 界面，不改变游戏语言或输入法。
+
 ## 开发目标
 
 **最低准入配置是 Windows PC、16 GB RAM + 6 GB 独立显存。目标是在同等正确画面、同一可操作场景下，相对 [VIctory-NVIDIA 的最新正式发布](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/latest) 明显提高实际渲染帧率，并降低内存、显存与带宽开销。** 每轮固定发布标签、完整源码提交和官方 EXE 校验值；对照统一主机模式（Series X 与 Series S 分开）、关闭 BVH，不用上游分支 HEAD 代替发布包。保留 BVH 的验收另做。优化的是通用路径，不为本机单做低配版，也不能让更高配置更慢或更卡。优先消除通用的内存、显存和搬运浪费，不靠降画质、删渲染工作或给所有机器套固定资源上限达标。

@@ -18,11 +18,11 @@ own upscaling and our plain present run as before.
 
 ## Setup
 
-1. Download NVIDIA's Streamline SDK release (NVIDIA RTX SDK license) from
-   <https://github.com/NVIDIA-RTX/Streamline/releases> and unpack it outside the
-   repository. Tested: `streamline-sdk-v2.14.16.zip`, unpacked to
-   `C:\dev\sdk\streamline-sdk-v2.14.16`. Its `bin\x64` folder holds what is
-   loaded:
+1. A normal launch with both features off skips SDK discovery entirely. For
+   explicit installation use `victory get-dlss` (or `Get-NVIDIA-DLSS.cmd` from
+   source). Alternatively unpack the NVIDIA Streamline SDK v2.14.16 from
+   <https://github.com/NVIDIA-RTX/Streamline/releases> outside the repository.
+   Its `bin\x64` folder holds the DLLs:
    - `sl.interposer.dll` (loaded by us; its Authenticode signature is checked),
    - `sl.common.dll`, `sl.dlss.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`,
      `sl.pcl.dll` (Streamline's plugins; it checks their NVIDIA signatures),
@@ -30,8 +30,11 @@ own upscaling and our plain present run as before.
      Frame Generation).
    A newer `nvngx_dlss.dll` (the DLSS SDK, <https://github.com/NVIDIA/DLSS>,
    `lib\Windows_x86_64\rel`) can replace the one in that folder.
-2. `VICTORY_STREAMLINE_DIR=<that bin\x64 folder>`; the default is
-   `C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64`.
+2. The installer, launcher and runtime check all default to
+   `%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64`. For a manual SDK
+   or a custom installation set `VICTORY_STREAMLINE_DIR` to the actual DLL
+   directory (not its parent). On a normal launch only a requested feature
+   can prompt for missing components; declining continues without them.
 3. Check the PC without the title (a few seconds):
    - `victory upscaler-check`: Streamline loads, and what this GPU supports.
    - `victory upscaler-check --device`: the host device is made and handed over
