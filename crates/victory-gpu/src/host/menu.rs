@@ -89,15 +89,17 @@ fn fps_line() -> Option<String> {
     if fps <= 0.0 {
         return None;
     }
-    Some(fps_text(fps, crate::streamline::shown_per_frame()))
+    Some(fps_text(fps, crate::streamline::fg_feedback()))
 }
 
-// The render meter covers a time window. The FG ratio is feedback for one present,
-// so their product is an estimate of shown FPS, not a separately measured rate.
-fn fps_text(fps: f64, shown_per_frame: u32) -> String {
-    match shown_per_frame {
-        0 | 1 => format!("FPS: {fps:.1}"),
-        per => format!("FPS: {fps:.1}  EST SHOWN: {:.1}", fps * f64::from(per)),
+fn fps_text(fps: f64, feedback: crate::streamline::FgFeedback) -> String {
+    use crate::streamline::FgFeedback::*;
+    match feedback {
+        Last(0 | 1) => format!("FPS: {fps:.1}"),
+        Last(per) => format!("FPS: {fps:.1}  EST SHOWN: {:.1}", fps * f64::from(per)),
+        FsrEstimated(shown) => format!("FPS: {fps:.1}  FSR EST: {shown:.1}"),
+        FsrNoExtra => format!("FPS: {fps:.1}  FSR: 0 EXTRA"),
+        FsrOff => format!("FPS: {fps:.1}  FSR: OFF"),
     }
 }
 
@@ -882,10 +884,14 @@ mod tests {
     fn fps_strip_distinguishes_render_rate_and_backend_feedback() {
         // The last reported ratio is the only FG input: even with a 6× preference a
         // plain present reports 1, and a confirmed FSR present reports at most 2.
-        assert_eq!(fps_text(27.5, 1), "FPS: 27.5");
-        assert_eq!(fps_text(27.5, 2), "FPS: 27.5  EST SHOWN: 55.0");
-        assert_eq!(fps_text(27.5, 6), "FPS: 27.5  EST SHOWN: 165.0");
-        assert!(fps_text(1000.0, 6).len() <= FPS_COLUMNS as usize);
+        use crate::streamline::FgFeedback::*;
+        assert_eq!(fps_text(27.5, FsrEstimated(40.2)), "FPS: 27.5  FSR EST: 40.2");
+        assert_eq!(fps_text(27.5, FsrNoExtra), "FPS: 27.5  FSR: 0 EXTRA");
+        assert_eq!(fps_text(27.5, FsrOff), "FPS: 27.5  FSR: OFF");
+        assert_eq!(fps_text(27.5, Last(1)), "FPS: 27.5");
+        assert_eq!(fps_text(27.5, Last(2)), "FPS: 27.5  EST SHOWN: 55.0");
+        assert_eq!(fps_text(27.5, Last(6)), "FPS: 27.5  EST SHOWN: 165.0");
+        assert!(fps_text(1000.0, Last(6)).len() <= FPS_COLUMNS as usize);
     }
 
     #[test]

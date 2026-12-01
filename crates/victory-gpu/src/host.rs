@@ -10371,7 +10371,7 @@ impl Meter {
             tracing::info!("direct packets per frame: {logical:.1} logical slices, {copies:.1} GPU copies, {requested:.0} logical bytes, {moved:.0} physical copy bytes");
         }
         crate::queue::behind_line(frames);
-        crate::streamline::line(frames);
+        crate::streamline::line(frames, elapsed);
         card_clock_line(frames, ms);
         two_queues::line(frames);
         #[cfg(feature = "diagnostics")]

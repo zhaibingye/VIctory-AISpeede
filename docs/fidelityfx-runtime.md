@@ -8,6 +8,12 @@
 
 Windows / RTX 3060 Laptop / Series S、BVH 关闭的两次隔离实游戏 `play` 均到宿舍画面。手选 FSR 超分及 FSR 插帧时，游戏实际请求 1280×720 → 1920×1080，PC provider 3.1.6 在游戏命令列表执行；各周期日志合计 **364** 次成功的 FSR 生成回调与对应代理 Present。相同设置改为两个后端自动，且 NVIDIA 组件在场时，实际是 **DLSS 质量超分 + FSR 插帧**，相同的内外分辨率；合计 **474** 次确认。两轮均有界结束。计数不代表显示器实际扫描输出次数、原生渲染帧率翻倍或画质等价，未覆盖 Series X、AMD 显卡或全流程稳定性。
 
+### DLSS 显存预算告警与 FSR 插帧连续性（.28 之后的主线）
+
+在 .28 的 BVH 开启样本中，`slEvaluateFeature` 先成功，随后 600 次返回 39。固定版本 [v2.14.16 的 sl.common](https://github.com/NVIDIA-RTX/Streamline/blob/625db07d4bca5abc67d781c42af7e7fb0761f1b6/source/plugins/sl.common/commonInterface.cpp#L549-L565) 只在派发成功**之后**，才可能把成功改报为“超出显存预算”。旧代码将其当失败，漏记输出、没有恢复宿主命令列表状态，也不再给 FSR 新一帧的深度和运动矢量。现在仅对这项调用区分“成功并告警”和真正错误（参照 VIctory-NVIDIA `374806ca`）。不会重做一次超分，不把 SDK 分配失败算作成功。
+
+本机 RTX 3060 Laptop 6 GiB、XSS、BVH 开、自动质量超分实际选中 DLSS、显式 FSR 2× 的有界测试：首个预算告警后约 182 秒，随后报告的 152 个统计周期均有确认生成，合计 623 次（首个周期跨越告警时刻）。按下账户确认后约 +291 秒，左上角仍显示渲染 4.4 FPS、FSR 估算显示 8.8 FPS。窗口估算只加同一统计周期内成功回调并成功代理 Present 的额外帧；没有确认额外帧显示 `FSR: 0 EXTRA`，主动关闭显示 `FSR: OFF`（已有 FSR 交换链时）。不是物理显示刷新率、显存不足已解决或长时间运行保证。
+
 ## 三件 DLL 的授权依据
 
 该提交的 [`docs/license.md`](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/7539ae8b6568ad29ed78a753404351daf3b5cca7/docs/license.md#L625-L635) 和 [`Kits/FidelityFX/docs/license.md`](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/docs/license.md#L649-L658) 开头对**未另列**文件给出附条件的二进制再分发许可。两份的例外清单都**逐名列出这三个 signedbin DLL**；它们适用[清单末尾的授权](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/docs/license.md#L983-L992)（MIT 式，允许分发，副本须保留 AMD 版权及许可声明）。不是用旧 SDK v1.1.4 的 MIT 文件代替，也不是把整个 v2.4.0 一律当作 MIT。

@@ -33,8 +33,32 @@ static LAST_DOUBLE: AtomicBool = AtomicBool::new(false);
 static PREPARES: AtomicU64 = AtomicU64::new(0);
 static CONFIRMED: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn take_counts() -> (u64, u64) {
-    (PREPARES.swap(0, Relaxed), CONFIRMED.swap(0, Relaxed))
+// Updated only at the present meter boundary; the log and both overlays
+// use the same confirmed count. LAST_DOUBLE remains per-frame history for FFX.
+static SHOWN_TENTHS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn shown_tenths(frames: f64, extra: u64, elapsed: std::time::Duration) -> u32 {
+    if extra == 0 || elapsed.is_zero() { return 0; }
+    ((frames + extra as f64) * 10.0 / elapsed.as_secs_f64()).round() as u32
+}
+
+pub(super) fn sample_window(frames: f64, elapsed: std::time::Duration) -> (u64, u64) {
+    let counts = (PREPARES.swap(0, Relaxed), CONFIRMED.swap(0, Relaxed));
+    SHOWN_TENTHS.store(shown_tenths(frames, counts.1, elapsed), Release);
+    counts
+}
+
+pub(super) fn estimated_shown() -> Option<f64> {
+    let n = SHOWN_TENTHS.load(Acquire);
+    (n != 0).then_some(f64::from(n) / 10.0)
+}
+
+#[test]
+fn meter_uses_only_extras_confirmed_in_its_interval() {
+    let elapsed = std::time::Duration::from_secs(2);
+    assert_eq!(shown_tenths(10., 0, elapsed), 0);
+    assert_eq!(shown_tenths(10., 3, elapsed), 65); // 5 rendered FPS, 6.5 estimated shown
+    assert_eq!(shown_tenths(10., 10, elapsed), 100);
 }
 
 fn live() -> MutexGuard<'static, Option<Live>> {
@@ -281,6 +305,9 @@ pub(crate) fn swap_chain(
         flight: VecDeque::new(),
     });
     LAST_DOUBLE.store(false, Release);
+    PREPARES.store(0, Relaxed);
+    CONFIRMED.store(0, Relaxed);
+    SHOWN_TENTHS.store(0, Release);
     PROXY_LIVE.store(true, Release);
     let hudless = super::PLAN.get().map_or_else(
         || !std::env::var("VICTORY_FRAMEGEN_HUDLESS").is_ok_and(|v| v.trim() == "0"),
@@ -434,6 +461,7 @@ fn configure(api: &Ffx, g: &Generator, live: &Live, on: bool, hudless: Resource)
 // Keep all potentially in-flight objects alive if any step cannot prove retirement.
 fn retire(api: &Ffx, live: &mut Live) -> bool {
     live.disarm();
+    SHOWN_TENTHS.store(0, Release);
     live.blocked = true;
     // Independently fence prior host prepares (including ones whose Present failed),
     // even on an in-place render-size change where host did not call resizing().

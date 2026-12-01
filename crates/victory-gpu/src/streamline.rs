@@ -1116,6 +1116,9 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
+    if recorded.over_budget {
+        once!(warn, "DLSS 升频命令已记录，但已超出显存预算；可能卡顿。保留本帧有效的插帧输入");
+    }
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
@@ -1160,8 +1163,28 @@ fn formats(textures: &Textures) -> Vec<i32> {
         .collect()
 }
 
+/// Streamline v2.14.16 sl.common/commonInterface.cpp: after a successful
+/// evaluation only, a zero available budget changes eOk to eWarnOutOfVRAM.
+/// The dispatch is already in the list in either case. Do not apply this
+/// interpretation to arbitrary API calls or treat allocation errors as OK.
+fn dlss_evaluation(code: i32) -> Result<bool, String> {
+    match code {
+        0 => Ok(false),
+        39 => Ok(true),
+        _ => Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code))),
+    }
+}
+
+#[test]
+fn only_recorded_dlss_evaluations_can_supply_framegen() {
+    assert_eq!(dlss_evaluation(0), Ok(false));
+    assert_eq!(dlss_evaluation(39), Ok(true));
+    for error in [1, 17, 38, 40, -1] { assert!(dlss_evaluation(error).is_err()); }
+}
+
 /// What [`record`] recorded.
 struct Recorded {
+    over_budget: bool,
     mode: u32,
     optimal: Option<[u32; 2]>,
     /// Another mode or size than the last time.
@@ -1247,13 +1270,11 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
     // SAFETY: an open command list; inputs that live through the call.
     let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
-    if code != 0 {
-        return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
-    }
+    let over_budget = dlss_evaluation(code)?;
     if let Some(began) = began {
         spent(T_UPSCALE, began);
     }
-    Ok(Recorded { mode, optimal: optimal_of_mode(mode), changed, jitter: constants.jitter_offset, mvec_scale: constants.mvec_scale })
+    Ok(Recorded { over_budget, mode, optimal: optimal_of_mode(mode), changed, jitter: constants.jitter_offset, mvec_scale: constants.mvec_scale })
 }
 
 /// The title's FidelityFX upscaler `context` is destroyed: what DLSS made
@@ -1784,6 +1805,25 @@ pub(crate) fn shown_per_frame() -> u32 {
     if fsr::live_swap_chain() { fsr::shown_per_frame().unwrap_or(1) } else { FG_PER.load(Relaxed).max(1) }
 }
 
+/// FSR's UI uses the *whole* meter interval, not the previous callback.
+#[derive(Clone, Copy)]
+pub(crate) enum FgFeedback {
+    Last(u32), // non-FSR: last ratio reported by Streamline
+    FsrOff,
+    FsrNoExtra,
+    FsrEstimated(f64),
+}
+
+pub(crate) fn fg_feedback() -> FgFeedback {
+    if !fsr::live_swap_chain() {
+        FgFeedback::Last(shown_per_frame())
+    } else if framegen_wanted() == 0 {
+        FgFeedback::FsrOff
+    } else {
+        fsr::estimated_shown().map_or(FgFeedback::FsrNoExtra, FgFeedback::FsrEstimated)
+    }
+}
+
 /// After our swap chain's Present: the frame's last marker, the next
 /// frame's first, and what frame generation reports.
 pub(crate) fn present_ends(presenting: Option<Presenting>) {
@@ -2097,9 +2137,9 @@ fn texture(
 }
 
 /// For the frame-rate line.
-pub(crate) fn line(frames: f64) {
+pub(crate) fn line(frames: f64, elapsed: std::time::Duration) {
     if fsr::live_swap_chain() {
-        let (prepares, confirmed) = fsr::take_counts();
+        let (prepares, confirmed) = fsr::sample_window(frames, elapsed);
         tracing::info!(fsr_prepares = prepares, fsr_generated_presents = confirmed,
             "FSR 3：本统计周期实际成功的预处理，以及生成回调与代理 Present 均成功的帧");
     }
