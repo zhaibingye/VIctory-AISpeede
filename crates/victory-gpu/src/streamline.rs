@@ -37,7 +37,7 @@
 pub(crate) mod abi;
 pub mod plan;
 mod pc_host;
-pub use pc_host::{PcTexture, host_upscale_device, note_pc_inputs, record_host_upscale, verify_amd_signature};
+pub use pc_host::{PcTexture, host_upscale_device, record_host_upscale, verify_amd_signature};
 
 pub use plan::Mode;
 
@@ -993,6 +993,13 @@ pub fn note_fsr_inputs_with_units(up: &Upscale, meters: f32) -> bool {
 
 fn record_note(host: &crate::host::HostList, n: Noted) {
     host.mark_upscale(n);
+}
+
+/// Read-only observations for the cross-crate HLE smoke test. No simulated FG readiness,
+/// direct submission, or synthetic notes. The optional multiplicity requires an actual AMD proxy.
+#[cfg(feature = "sr-smoke")]
+pub fn sr_smoke_observations() -> (u64, Option<f32>, Option<u32>) {
+    (NEXT_ID.load(Acquire), lock(&SUBMITTED).as_ref().map(|n| n.meters), fsr::live_swap_chain().then(shown_per_frame))
 }
 
 /// The inputs of an upscaling for frame generation.

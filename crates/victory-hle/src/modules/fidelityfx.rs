@@ -324,13 +324,13 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
             Ok(()) => {
                 // Queue the FG note on the *same guest command list*, never at
                 // context creation or by treating a recorded list as submitted.
-                streamline::note_pc_inputs(&up);
+                streamline::note_fsr_inputs_with_units(&up, d.view_space_to_meters_factor);
                 return OK;
             }
             Err(why) => why,
         }
     } else {
-        match streamline::upscale(&up) {
+        match streamline::upscale_with_units(&up, d.view_space_to_meters_factor) {
             Taken::Dlss => return OK,
             Taken::Noted => "仅记录了插帧输入",
             Taken::No(why) => why,
@@ -354,7 +354,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         unsafe { reset.write(d.reset) };
         code
     } else { own() };
-    if pc && code == OK { streamline::note_pc_inputs(&up); }
+    if pc && code == OK { streamline::note_fsr_inputs_with_units(&up, d.view_space_to_meters_factor); }
     code
 }
 
