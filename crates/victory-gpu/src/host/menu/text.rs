@@ -1,6 +1,10 @@
 //! Display strings only: persisted keys and choice tokens never depend on language.
 
 pub(super) const LANGUAGE_KEY: &str = "VICTORY_F1_LANGUAGE";
+pub(super) const UPSCALER: &str = "VICTORY_MENU_UPSCALER";
+pub(super) const QUALITY: &str = "VICTORY_MENU_DLSS"; // Existing file token, now shared by both upscalers.
+pub(super) const FG_TYPE: &str = "VICTORY_MENU_FG_TYPE";
+pub(super) const FG_TIMES: &str = "VICTORY_MENU_FRAMEGEN";
 
 #[derive(Clone, Copy)]
 pub(super) enum Language {
@@ -67,8 +71,10 @@ pub(super) const ITEMS: &[Item] = &[
     Item { var: LANGUAGE_KEY, label: t("Language / 语言", "语言 / Language"), values: &[("zh-CN", same("简体中文")), ("en", same("English"))], live: true },
     // The launcher's own choices.
     Item { var: "VICTORY_MENU_CONSOLE", label: t("CONSOLE PROFILE", "主机档位"), values: &[("series-s", t("SERIES S", "Series S")), ("series-x", t("SERIES X", "Series X"))], live: false },
-    Item { var: "VICTORY_MENU_DLSS", label: t("DLSS", "DLSS 超分辨率"), values: &[("quality", t("QUALITY", "质量")), ("balanced", t("BALANCED", "均衡")), ("performance", t("PERFORMANCE", "性能")), ("dlaa", t("DLAA (NATIVE)", "DLAA（原生）")), ("off", t("OFF", "关"))], live: false },
-    Item { var: "VICTORY_MENU_FRAMEGEN", label: t("FRAME GENERATION", "帧生成"), values: &[("0", t("OFF", "关")), ("2", t("2X", "2 倍")), ("3", t("3X", "3 倍")), ("4", t("4X", "4 倍")), ("5", t("5X", "5 倍")), ("6", t("6X (MOST)", "6 倍（最高）"))], live: false },
+    Item { var: UPSCALER, label: t("UPSCALER BACKEND (RESTART)", "超分后端（需重启）"), values: &[("auto", t("AUTO", "自动")), ("dlss", same("DLSS")), ("fsr", same("FSR")), ("off", t("OFF", "关"))], live: false },
+    Item { var: QUALITY, label: t("UPSCALE QUALITY / MODE", "超分质量 / 模式"), values: &[("quality", t("QUALITY", "质量")), ("balanced", t("BALANCED", "均衡")), ("performance", t("PERFORMANCE", "性能")), ("dlaa", t("NATIVE AA", "原生抗锯齿"))], live: false },
+    Item { var: FG_TYPE, label: t("FRAME GEN BACKEND (RESTART)", "帧生成后端（需重启）"), values: &[("auto", t("AUTO", "自动")), ("dlss", same("DLSS")), ("fsr", same("FSR"))], live: false },
+    Item { var: FG_TIMES, label: t("REQUESTED FG MULTIPLIER", "帧生成请求倍数"), values: &[("0", t("OFF", "关")), ("2", same("2×")), ("3", same("3×")), ("4", same("4×")), ("5", same("5×")), ("6", same("6×"))], live: false },
     Item { var: "VICTORY_MENU_FPS", label: t("FRAME RATE CAP", "帧率上限"), values: &[("1000", t("NONE", "不限")), ("120", same("120")), ("60", same("60")), ("30", t("30 (THE GAME)", "30（游戏默认）"))], live: false },
     Item { var: "VICTORY_FPS_LINE", label: t("FPS AT THE TOP", "顶部帧率显示"), values: &[("1", t("ON", "开")), ("0", t("OFF", "关"))], live: true },
     Item { var: "VICTORY_PANEL", label: t("STATS PANEL (F3)", "性能面板（F3）"), values: &[("0", t("OFF", "关")), ("1", t("ON", "开"))], live: true },
@@ -109,9 +115,15 @@ pub(super) const HELP: Text = t(
     "UP/DOWN: SELECT    LEFT/RIGHT: CHANGE    ENTER: ACTIVATE",
     "上下键：选择　左右键：切换　回车：执行",
 );
+pub(super) const FG_INFO: Text = t(
+    "FG adds display frames, not rendered FPS. FSR FG: 2× max.",
+    "帧生成仅增加显示帧，不提高实际渲染 FPS。FSR 帧生成最高 2×。",
+);
+pub(super) const LIVE_REQUEST: Text = t("LIVE REQUEST", "即时请求");
+pub(super) const AFTER_RESTART: Text = t("AFTER RESTART", "需重启");
 pub(super) const LEGEND: Text = t(
-    "* = CHANGED. SAVE FOR NEXT START; LIVE = APPLIED NOW.",
-    "* 表示已修改。请保存以便下次启动使用；“即时”表示当前已生效。",
+    "* = UNSAVED. SAVE FOR NEXT START; LIVE = NO RESTART.",
+    "* 表示尚未保存。保存后下次启动沿用；“即时”表示无需重启。",
 );
 pub(super) const DEFAULT: Text = t("DEFAULT", "默认");
 pub(super) const LIVE: Text = t("LIVE", "即时");

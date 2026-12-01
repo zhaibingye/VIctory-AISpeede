@@ -9,7 +9,7 @@
 //! changed tokens back to the same file; "SAVE AND RESTART" starts the
 //! launcher again (`VICTORY_MENU_PLAY`, with `VICTORY_MENU_ARGS`) and ends
 //! this run. The `VICTORY_MENU_...` settings are the launcher's own choices
-//! (DLSS mode, frame generation, frame rate, console, picture size), which it
+//! (upscaler, quality, frame generation, frame rate, console), which it
 //! turns into the layer's switches; the others are the switches themselves.
 //!
 //! In every build, as the stats panel is. Drawn as
@@ -31,7 +31,9 @@ mod raster;
 mod text;
 
 use self::raster::Layout;
-use self::text::{ACTIONS, ITEMS, Item, LANGUAGE_KEY, Language, Text};
+use self::text::{
+    ACTIONS, FG_TIMES, FG_TYPE, ITEMS, Item, LANGUAGE_KEY, Language, QUALITY, Text, UPSCALER,
+};
 use super::font::{colours, glyph};
 use super::{Host, HostList, transition};
 use windows::core::Interface;
@@ -47,10 +49,22 @@ fn get(var: &str) -> String {
     std::env::var(var).unwrap_or_default()
 }
 
-/// Whether a change of `item` shows at once. Frame generation does when this run started with
-/// it ready (the launcher asks for that whenever Streamline is there).
-fn live(item: &Item) -> bool {
-    item.live || (item.var == "VICTORY_MENU_FRAMEGEN" && crate::streamline::framegen_live())
+/// Sampled under the presenter's lock: the proxy in this run, not a preference.
+fn live_fg_backend() -> Option<&'static str> {
+    if crate::streamline::fsr::live_swap_chain() {
+        Some("fsr")
+    } else if crate::streamline::framegen_live() {
+        Some("dlss")
+    } else {
+        None
+    }
+}
+
+fn row(key: &str) -> usize {
+    ITEMS
+        .iter()
+        .position(|item| item.var == key)
+        .expect("menu item")
 }
 
 /// Whether the frame-rate line is shown at the top while the menu is closed
@@ -75,10 +89,16 @@ fn fps_line() -> Option<String> {
     if fps <= 0.0 {
         return None;
     }
-    Some(match crate::streamline::shown_per_frame() {
-        1 => format!("FPS: {fps:.1}"),
-        per => format!("FPS: {fps:.1}  FG: {:.1}", fps * f64::from(per)),
-    })
+    Some(fps_text(fps, crate::streamline::shown_per_frame()))
+}
+
+// The render meter covers a time window. The FG ratio is feedback for one present,
+// so their product is an estimate of shown FPS, not a separately measured rate.
+fn fps_text(fps: f64, shown_per_frame: u32) -> String {
+    match shown_per_frame {
+        0 | 1 => format!("FPS: {fps:.1}"),
+        per => format!("FPS: {fps:.1}  EST SHOWN: {:.1}", fps * f64::from(per)),
+    }
 }
 
 /// The index of `value` among the item's values (an unknown value: shown as
@@ -277,8 +297,10 @@ impl Buffers {
 pub(super) struct Menu {
     /// The values chosen, by item (as at start until changed).
     values: Vec<String>,
-    /// The values at start.
-    started: Vec<String>,
+    /// Dirty-check baseline: launch values until the first save, then last saved values.
+    baseline: Vec<String>,
+    /// Saving doesn't replace the running proxy. Keep its original preference for live edits.
+    launch_fg_type: String,
     /// The line picked: an item, or an action after them.
     at: usize,
     note: Option<Text>,
@@ -305,15 +327,18 @@ impl Menu {
             .iter()
             .map(|item| {
                 let value = read(item.var);
-                if item.var == LANGUAGE_KEY {
-                    Language::parse(&value).token().to_owned()
-                } else {
-                    value
+                match (item.var, value.as_str()) {
+                    (LANGUAGE_KEY, v) => Language::parse(v).token().to_owned(),
+                    (UPSCALER | FG_TYPE, "") => "auto".into(),
+                    (QUALITY, "") => "quality".into(),
+                    (FG_TIMES, "") => "0".into(),
+                    _ => value,
                 }
             })
             .collect();
         Self {
-            started: values.clone(),
+            launch_fg_type: values[row(FG_TYPE)].clone(),
+            baseline: values.clone(),
             values,
             at: 0,
             note: None,
@@ -328,7 +353,30 @@ impl Menu {
         crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
     }
 
+    fn live(&self, i: usize, fg_backend: Option<&str>) -> bool {
+        let item = &ITEMS[i];
+        if item.var != FG_TIMES {
+            return item.live;
+        }
+        let selected = self.values[row(FG_TYPE)].as_str();
+        // A backend edit targets the next launch, even after "save". Don't send its
+        // multiplier to the old proxy, or claim a high multiplier is live on FSR.
+        selected == self.launch_fg_type
+            && match fg_backend {
+                Some("dlss") => matches!(selected, "auto" | "dlss"),
+                Some("fsr") => {
+                    matches!(selected, "auto" | "fsr")
+                        && matches!(self.values[i].as_str(), "0" | "2")
+                }
+                _ => false,
+            }
+    }
+
     fn lines(&self, rows: usize) -> Vec<String> {
+        self.lines_for(rows, live_fg_backend())
+    }
+
+    fn lines_for(&self, rows: usize, fg_backend: Option<&str>) -> Vec<String> {
         let lang = Language::parse(&self.values[0]);
         let total = ITEMS.len() + ACTIONS.len();
         let first = self
@@ -338,7 +386,7 @@ impl Menu {
         let mut out = vec![
             lang.show(text::TITLE).into(),
             lang.show(text::HELP).into(),
-            String::new(),
+            lang.show(text::FG_INFO).into(),
         ];
         for row in first..(first + rows).min(total) {
             let cursor = if row == self.at { '>' } else { ' ' };
@@ -349,15 +397,16 @@ impl Menu {
                     None if value.is_empty() => lang.show(text::DEFAULT),
                     None => value, // Unknown/custom tokens are never translated or saved as labels.
                 };
-                let mark = if *value != self.started[row] {
+                let mark = if *value != self.baseline[row] {
                     " *"
                 } else {
                     ""
                 };
-                let live = if live(item) {
-                    lang.show(text::LIVE)
-                } else {
-                    ""
+                let live = match (item.var, self.live(row, fg_backend)) {
+                    (FG_TIMES, true) => lang.show(text::LIVE_REQUEST),
+                    (FG_TIMES, false) => lang.show(text::AFTER_RESTART),
+                    (_, true) => lang.show(text::LIVE),
+                    (_, false) => "",
                 };
                 format!(
                     "{cursor} {}   < {shown:.64} >{mark} {live}",
@@ -388,7 +437,7 @@ impl Menu {
         self.note = if item.var == LANGUAGE_KEY {
             Some(text::LANGUAGE_CHANGED)
         } else {
-            if live(item) {
+            if self.live(i, live_fg_backend()) {
                 self.apply_live(i);
             }
             None
@@ -409,8 +458,8 @@ impl Menu {
             }
         }
         match var {
-            // Off (0) or the frames shown for each one rendered, from the next present on.
-            "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
+            // A request only. The overlays count only backend-confirmed extra frames.
+            FG_TIMES => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
             _ => {}
@@ -437,8 +486,19 @@ impl Menu {
             })
             .filter(|(k, _)| k.starts_with("VICTORY_"))
             .collect();
+        // In an old file a lone MENU_DLSS quality explicitly selected NVIDIA. Pair
+        // the first quality edit with our backend unless the file already has one.
+        // Don't overwrite an independent saved preference with a CLI override.
+        let quality = row(QUALITY);
+        let bootstrap_backend = self.values[quality] != self.baseline[quality]
+            && kept
+                .iter()
+                .rev()
+                .find(|(k, _)| k == UPSCALER)
+                .and_then(|(_, v)| index_of(&ITEMS[row(UPSCALER)], v))
+                .is_none();
         for (i, item) in ITEMS.iter().enumerate() {
-            if self.values[i] == self.started[i] {
+            if self.values[i] == self.baseline[i] && !(item.var == UPSCALER && bootstrap_backend) {
                 continue;
             }
             kept.retain(|(k, _)| k != item.var);
@@ -453,7 +513,7 @@ impl Menu {
         match std::fs::write(path, text) {
             Ok(()) => {
                 tracing::info!(path = %path.display(), "settings menu: saved");
-                self.started = self.values.clone();
+                self.baseline.clone_from(&self.values);
                 self.note = Some(text::SAVED);
                 true
             }
@@ -681,14 +741,7 @@ mod tests {
 
     // No present, keyboard thread, process environment mutation or real save files.
     fn menu(language: &str) -> Menu {
-        Menu::from_settings(|key| {
-            match key {
-                LANGUAGE_KEY => language,
-                "VICTORY_MENU_DLSS" => "quality",
-                _ => "",
-            }
-            .into()
-        })
+        Menu::from_settings(|key| if key == LANGUAGE_KEY { language } else { "" }.into())
     }
 
     #[test]
@@ -698,9 +751,18 @@ mod tests {
         let zh = m.lines(ROWS);
         assert!(zh[0].contains("设置") && zh[1].contains("上下键"));
         assert!(zh[3].starts_with("> 语言 / Language") && zh[3].contains("简体中文"));
+        assert!(zh[2].contains("不提高实际渲染 FPS") && zh[2].contains("FSR 帧生成最高 2×"));
         assert!(
             zh.iter()
-                .any(|s| s.contains("DLSS 超分辨率") && s.contains("质量"))
+                .any(|s| s.contains("超分后端（需重启）") && s.contains("自动"))
+        );
+        assert!(
+            zh.iter()
+                .any(|s| s.contains("超分质量 / 模式") && s.contains("< 质量 >"))
+        );
+        assert!(
+            zh.iter()
+                .any(|s| s.contains("帧生成后端（需重启）") && s.contains("自动"))
         );
         assert_eq!(m.values[0], "zh-CN");
 
@@ -709,9 +771,18 @@ mod tests {
         let en = m.lines(ROWS);
         assert!(en[0].contains("SETTINGS") && en[1].contains("UP/DOWN"));
         assert!(en[3].contains("English") && en[3].contains("* LIVE"));
+        assert!(en[2].contains("not rendered FPS") && en[2].contains("FSR FG: 2× max"));
         assert!(
             en.iter()
-                .any(|s| s.contains("DLSS") && s.contains("QUALITY"))
+                .any(|s| s.contains("UPSCALER BACKEND (RESTART)") && s.contains("AUTO"))
+        );
+        assert!(
+            en.iter()
+                .any(|s| s.contains("UPSCALE QUALITY / MODE") && s.contains("< QUALITY >"))
+        );
+        assert!(
+            en.iter()
+                .any(|s| s.contains("FRAME GEN BACKEND (RESTART)") && s.contains("AUTO"))
         );
         assert!(en.last().unwrap().contains("SAVE"));
         m.at = ITEMS.len();
@@ -721,6 +792,99 @@ mod tests {
         assert!(m.lines(ROWS).last().unwrap().contains("语言已切换"));
         assert_eq!(m.values[1..], unchanged);
         assert_eq!(menu("invalid").values[0], "zh-CN");
+    }
+
+    #[test]
+    fn sr_and_fg_backends_do_not_switch_quality_or_multiplier() {
+        let mut m = menu("");
+        for (key, expected) in [
+            (UPSCALER, &["auto", "dlss", "fsr", "off"][..]),
+            (FG_TYPE, &["auto", "dlss", "fsr"][..]),
+            (QUALITY, &["quality", "balanced", "performance", "dlaa"][..]),
+        ] {
+            let i = row(key);
+            let before = m.values.clone();
+            for token in expected {
+                assert_eq!(&m.values[i], token);
+                m.change(i, 1);
+            }
+            assert_eq!(m.values, before);
+        }
+    }
+
+    #[test]
+    fn quality_only_save_pairs_backend_without_overwriting_an_existing_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, (launch, previous, expected)) in [
+            ("auto", "", "auto"),
+            ("fsr", "", "fsr"),
+            ("off", "VICTORY_MENU_DLSS=off", "off"),
+            ("fsr", "VICTORY_MENU_UPSCALER=auto", "auto"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let path = dir.path().join(i.to_string());
+            if !previous.is_empty() {
+                std::fs::write(&path, previous).unwrap();
+            }
+            let mut m = Menu::from_settings(|k| if k == UPSCALER { *launch } else { "" }.into());
+            m.change(row(QUALITY), 1);
+            assert!(m.save_to(Some(&path)));
+            let saved = std::fs::read_to_string(&path).unwrap();
+            let pairs: Vec<_> = saved.lines().filter_map(|l| l.split_once('=')).collect();
+            assert_eq!(pairs.len(), 2);
+            assert!(
+                pairs.contains(&(UPSCALER, *expected)) && pairs.contains(&(QUALITY, "balanced"))
+            );
+        }
+    }
+
+    #[test]
+    fn fg_live_requests_respect_actual_proxy_cap_and_pending_backend_even_after_save() {
+        let mut m = menu("en");
+        let (kind, times) = (row(FG_TYPE), row(FG_TIMES));
+        for (backend, value, live) in [
+            (None, "2", false),
+            (Some("dlss"), "6", true),
+            (Some("fsr"), "0", true),
+            (Some("fsr"), "2", true),
+            (Some("fsr"), "6", false),
+        ] {
+            m.values[times] = value.into();
+            assert_eq!(m.live(times, backend), live);
+            let line = &m.lines_for(ROWS, backend)[times + 3];
+            assert!(line.contains(if live {
+                "LIVE REQUEST"
+            } else {
+                "AFTER RESTART"
+            }));
+        }
+
+        m.change(kind, -1); // Auto -> FSR: not a live switch of the running proxy.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f1.txt");
+        assert!(m.save_to(Some(&path)));
+        let saved = std::fs::read_to_string(path).unwrap();
+        assert!(saved.lines().any(|l| l == "VICTORY_MENU_FG_TYPE=fsr"));
+        assert!(saved.lines().any(|l| l == "VICTORY_MENU_FRAMEGEN=6")); // preference, not 2
+        m.values[times] = "2".into();
+        assert!(!m.live(times, Some("dlss")) && !m.live(times, Some("fsr")));
+
+        // The explicit DLSS preference may have fallen back to an AMD proxy at launch.
+        let mut fallback = Menu::from_settings(|k| if k == FG_TYPE { "dlss" } else { "" }.into());
+        fallback.values[times] = "2".into();
+        assert!(!fallback.live(times, Some("fsr")));
+    }
+
+    #[test]
+    fn fps_strip_distinguishes_render_rate_and_backend_feedback() {
+        // The last reported ratio is the only FG input: even with a 6× preference a
+        // plain present reports 1, and a confirmed FSR present reports at most 2.
+        assert_eq!(fps_text(27.5, 1), "FPS: 27.5");
+        assert_eq!(fps_text(27.5, 2), "FPS: 27.5  EST SHOWN: 55.0");
+        assert_eq!(fps_text(27.5, 6), "FPS: 27.5  EST SHOWN: 165.0");
+        assert!(fps_text(1000.0, 6).len() <= FPS_COLUMNS as usize);
     }
 
     #[test]
@@ -740,6 +904,10 @@ mod tests {
         assert!(saved.lines().any(|l| l == "VICTORY_F1_LANGUAGE=en"));
         assert!(saved.lines().any(|l| l == "VICTORY_MENU_DLSS=quality"));
         assert!(saved.lines().any(|l| l == "VICTORY_CUSTOM=unchanged"));
+        assert!(
+            !saved.contains(UPSCALER),
+            "language alone must not migrate a legacy DLSS choice"
+        );
         // play forwards non-VICTORY_MENU_* pairs as ordinary environment keys.
         let mut restarted = Menu::from_settings(|key| {
             saved
