@@ -115,7 +115,11 @@ mod waterfall_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
 mod wave;
+mod wave32_forms;
 mod water_tile_slots;
+#[cfg(all(test, windows))]
+mod water_tiles_tests;
+pub use wave32_forms::translation_host_settings;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -541,7 +545,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
     lower::host_max_wave() == 32
         && c.digest == water_tile_slots::CONTAINER
-        && water_tile_slots::on()
+        && wave32_forms::current().tile_slots
         && water_tile_slots::rewrite(native)
 }
 
@@ -749,7 +753,7 @@ pub fn emit(
                     // go round on a scalar test kept ([`ir::without_skips`], `loops_kept`),
                     // which the wave then takes together; the form of before if that one
                     // does not translate. (`VICTORY_WAVE_LOOP_SKIPS=0`: only the form of before.)
-                    let loops_on = std::env::var_os("VICTORY_WAVE_LOOP_SKIPS").is_none_or(|v| v != "0");
+                    let loops_on = wave32_forms::current().keep_loop_skips;
                     let kept = if wide_on && deep_on && loops_on {
                         form("without skips, loops kept", ir::without_skips(p, true, true))
                     } else {

@@ -109,9 +109,13 @@ fn build() -> [u8; 32] {
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         bytes
     });
+    translation_digest(fixed)
+}
+
+fn translation_digest(fixed: &[u8]) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
-    for value in victory_shader::emit::host_settings() {
+    for value in victory_shader::emit::translation_host_settings() {
         hash.update(&value.to_le_bytes());
     }
     *hash.finalize().as_bytes()
@@ -401,6 +405,44 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+        }
+    }
+
+    // Separate processes: the translator fixes these choices for the launch.
+    // Reuse a single disk directory, as a real warm restart does. Never probe
+    // a device or use a real shader here.
+    #[test]
+    fn warm_cache_separates_effective_wave32_forms() {
+        const CHILD: &str = "VICTORY_TEST_WAVE_FORM_CACHE";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let case = std::env::var("VICTORY_TEST_WAVE_CASE").unwrap();
+            let (width, hit) = case.split_once(':').unwrap();
+            victory_shader::emit::set_host_max_wave(width.parse().unwrap());
+            let key = translation_digest(b"fixture");
+            let ran = AtomicBool::new(false);
+            cached(&Cache::open(dir).unwrap(), &key, b"same container", |_| {
+                ran.store(true, Ordering::Relaxed);
+                Ok(shader())
+            }).unwrap();
+            assert_eq!(!ran.load(Ordering::Relaxed), hit == "hit");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for (tiles, loops, case) in [
+            (None, None, "32:miss"), (Some("0"), None, "32:miss"),
+            (None, Some("0"), "32:miss"), (Some("0"), Some("0"), "32:miss"),
+            (Some("1"), Some("1"), "32:hit"), (Some("0"), None, "32:hit"),
+            (None, None, "64:miss"), (Some("0"), Some("0"), "64:hit"),
+        ] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "shader_cache::tests::warm_cache_separates_effective_wave32_forms"])
+                .env(CHILD, dir.path()).env("VICTORY_TEST_WAVE_CASE", case);
+            for (key, value) in [("VICTORY_WATER_TILE_SLOTS", tiles), ("VICTORY_WAVE_LOOP_SKIPS", loops)] {
+                if let Some(v) = value { cmd.env(key, v); } else { cmd.env_remove(key); }
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                "{tiles:?}/{loops:?}/{case}: {}", String::from_utf8_lossy(&out.stdout));
         }
     }
 
