@@ -891,7 +891,7 @@ fn create() -> windows::core::Result<Host> {
     unsafe {
         // A second, isolated witness run can request validation in the same
         // binary. Keep the ordinary witness free of the D3D12 debug layer.
-        let debug = crate::switch::on("VICTORY_PRELUDE_VALIDATE")
+        let debug = validation_names()
             || (cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DEBUG"));
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
@@ -1943,6 +1943,11 @@ pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
     name_it(object, text);
 }
 
+fn validation_names() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PRELUDE_VALIDATE"))
+}
+
 fn name_it(object: &impl Interface, text: impl FnOnce() -> String) {
     #[cfg(feature = "diagnostics")]
     if crate::replay::record::on() {
@@ -1956,7 +1961,7 @@ fn name_it(object: &impl Interface, text: impl FnOnce() -> String) {
         }
         return;
     }
-    if dred_any()
+    if (dred_any() || validation_names())
         && let Ok(object) = object.cast::<ID3D12Object>()
     {
         // SAFETY: a plain call on a live object.
@@ -4389,6 +4394,7 @@ impl Host {
                 let list: ID3D12GraphicsCommandList = self.device
                     .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
                     .map_err(|e| ("prelude list creation", e))?;
+                if validation_names() { name(&list, || "VIctory internal prelude".into()); }
                 list.Close().map_err(|e| ("prelude initial list close", e))?;
                 Ok((allocator, list))
             })()
@@ -4416,6 +4422,10 @@ impl Host {
                 &allocator,
                 None,
             ).inspect_err(|e| tracing::warn!("{}", command_list_error("main list creation", e, Some(self))))?;
+            if validation_names() {
+                static NEXT: AtomicU32 = AtomicU32::new(1);
+                name(&list, || format!("VIctory host recording {}", NEXT.fetch_add(1, Ordering::Relaxed)));
+            }
             let prelude = OnceLock::new();
             if !lazy_prelude() {
                 let _ = prelude.set(self.make_prelude());
@@ -4672,8 +4682,7 @@ impl Host {
             };
             let _recording = crate::timeline::span("copies in the card's memory: the list");
             let (allocator, list) = &sync;
-            #[cfg(feature = "diagnostics")]
-            if dred_any() { name(list, || "VIctory card upload prelude".into()); }
+            if dred_any() || validation_names() { name(list, || "VIctory card upload prelude".into()); }
             // SAFETY: the list's last run finished (it ran ahead of a
             // submission that was waited for, and came back after that);
             // live buffers, and the ranges lie in them.
@@ -4844,8 +4853,7 @@ impl Host {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
             let (allocator, list) = &check;
-            #[cfg(feature = "diagnostics")]
-            if dred_any() { name(list, || "VIctory card compare prelude".into()); }
+            if dred_any() || validation_names() { name(list, || "VIctory card compare prelude".into()); }
             #[cfg(feature = "consumer-audit")]
             if flown && relay() { plan.clock = compare_clock::Pair::reserve(self); }
             // SAFETY: the list's last run finished (its submission was
@@ -7349,7 +7357,8 @@ impl HostList {
             twins: syncs.len(),
             states: states.len(),
         });
-        let owner = |ptr| {
+        let owners = witness.map(|_| {
+            let mut owners = std::collections::HashMap::with_capacity(states.len() + 2 * syncs.len() + uploads.len());
             let describe = |copy: &std::sync::Arc<crate::resource::HostTexture>, use_kind, first_last| Owner {
                 serial: copy.serial,
                 refs: std::sync::Arc::strong_count(copy),
@@ -7359,18 +7368,19 @@ impl HostList {
                 tiled: copy.tiled.is_some(),
                 use_kind,
             };
-            states.values().find(|(_, _, copy)| copy.texture.as_raw() as usize == ptr)
-                .map(|(first, last, copy)| describe(copy, "list-state", Some((*first, *last))))
-                .or_else(|| syncs.iter().find_map(|(depth, twin, _)| {
-                    if depth.texture.as_raw() as usize == ptr {
-                        Some(describe(depth, "depth-of-twin", None))
-                    } else if twin.colour.texture.as_raw() as usize == ptr {
-                        Some(describe(&twin.colour, "colour-twin", None))
-                    } else { None }
-                }))
-                .or_else(|| uploads.iter().find(|(upload, _)| upload.copy.texture.as_raw() as usize == ptr)
-                    .map(|(upload, _)| describe(&upload.copy, "upload-target", None)))
-        };
+            for (first, last, copy) in states.values() {
+                owners.insert(copy.texture.as_raw() as usize, describe(copy, "list-state", Some((*first, *last))));
+            }
+            for (depth, twin, _) in &syncs {
+                owners.entry(depth.texture.as_raw() as usize).or_insert_with(|| describe(depth, "depth-of-twin", None));
+                owners.entry(twin.colour.texture.as_raw() as usize).or_insert_with(|| describe(&twin.colour, "colour-twin", None));
+            }
+            for (upload, _) in uploads {
+                owners.entry(upload.copy.texture.as_raw() as usize).or_insert_with(|| describe(&upload.copy, "upload-target", None));
+            }
+            owners
+        });
+        let owner = |ptr| owners.as_ref()?.get(&ptr).copied();
         let emit = |phase, batch: &[D3D12_RESOURCE_BARRIER]| {
             if batch.is_empty() { return; }
             // SAFETY: the list is open, and the states, twins and upload list
