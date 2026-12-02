@@ -148,7 +148,9 @@ static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 struct Through {
     versions: [u64; 2],
     bytes: u64,
-    buffer: ID3D12Resource,
+    /// Only the per-view control owns a buffer here. A shared plan must
+    /// not pin old scratch allocations after the shared capacity grows.
+    private: Option<Arc<AliasScratch>>,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -158,8 +160,80 @@ struct Through {
 /// At most a cube of nine levels.
 const ALIAS_PARTS: u32 = 54;
 
-/// One plan per placed view, replaced when either native copy changes.
-static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+#[derive(Default)]
+struct AliasCopies {
+    /// One plan per placed view, replaced when either native copy changes.
+    plans: HashMap<usize, Arc<Through>>,
+    /// The copies and all three scratch transitions execute on the host's
+    /// one Direct queue. No scratch bytes survive one such transfer.
+    scratch: Option<Arc<AliasScratch>>,
+}
+
+static THROUGH: Mutex<Option<AliasCopies>> = Mutex::new(None);
+static ALIAS_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Count committed allocations still owned by a cache or a command list,
+/// including superseded scratch in flight. Not a measure of DXGI residency.
+pub(crate) struct AliasScratch {
+    buffer: ID3D12Resource,
+    capacity: u64,
+    allocation: u64,
+}
+
+impl AliasScratch {
+    fn new(host: &crate::host::Host, capacity: u64) -> Option<Arc<Self>> {
+        let buffer = host.uav_buffer(capacity)?;
+        // SAFETY: query the allocation size of the descriptor just created.
+        let allocation = unsafe { host.device.GetResourceAllocationInfo(0, &[buffer.GetDesc()]) }.SizeInBytes;
+        let allocation = if allocation == u64::MAX { 0 } else { allocation };
+        ALIAS_BYTES.fetch_add(allocation, std::sync::atomic::Ordering::Relaxed);
+        Some(Arc::new(Self { buffer, capacity, allocation }))
+    }
+}
+
+impl Drop for AliasScratch {
+    fn drop(&mut self) {
+        ALIAS_BYTES.fetch_sub(self.allocation, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn alias_scratch_bytes() -> u64 {
+    ALIAS_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn alias_scratch_line() {
+    let bytes = alias_scratch_bytes();
+    if bytes != 0 {
+        tracing::info!(owned_allocation_bytes = bytes, shared = share_alias_scratch(), "texture alias scratch");
+    }
+}
+
+/// Startup-only experiment, so A/B can use the same build and layouts.
+fn share_alias_scratch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_SCRATCH").is_some_and(|v| v == "1"))
+}
+
+impl AliasCopies {
+    fn scratch(&mut self, host: &crate::host::Host, bytes: u64) -> Option<Arc<AliasScratch>> {
+        let previous_bytes = match &self.scratch {
+            Some(scratch) if scratch.capacity >= bytes => return Some(scratch.clone()),
+            Some(scratch) => scratch.capacity,
+            None => 0,
+        };
+        // Geometric growth limits the number of superseded allocations.
+        // If rounding fails under pressure, try just the requested bytes.
+        let rounded = bytes.checked_next_power_of_two().unwrap_or(bytes).max(64 << 10);
+        let scratch = AliasScratch::new(host, rounded).or_else(|| {
+            if rounded == bytes { None } else { AliasScratch::new(host, bytes) }
+        })?;
+        let capacity = scratch.capacity;
+        crate::host::name(&scratch.buffer, || format!("Direct alias scratch ({capacity} bytes)"));
+        tracing::info!(previous_bytes, capacity, required_bytes = bytes, "shared alias scratch grew");
+        self.scratch = Some(scratch.clone());
+        Some(scratch)
+    }
+}
 
 impl Through {
     fn new(
@@ -202,21 +276,33 @@ impl Through {
         if bytes[0] == 0 || bytes[0] == u64::MAX || bytes[0] != bytes[1] || !alike {
             return None;
         }
-        // Both halves of each transfer are recorded together, and the buffer
-        // returns to COMMON. Same-size replans can keep the existing scratch.
-        let buffer = match spare.filter(|old| old.bytes == bytes[0]) {
-            Some(old) => old.buffer.clone(),
-            None => host.uav_buffer(bytes[0])?,
+        let shared = share_alias_scratch();
+        let kept = spare.filter(|old| old.bytes == bytes[0]).and_then(|old| old.private.as_ref());
+        let private = if shared {
+            None
+        } else {
+            let buffer = if let Some(old) = kept {
+                old.clone()
+            } else {
+                AliasScratch::new(host, bytes[0])?
+            };
+            crate::host::name(&buffer.buffer, || {
+                format!(
+                    "alias copy {}x{} f{} to f{}",
+                    descs[0].Width, descs[0].Height, descs[0].Format.0, descs[1].Format.0
+                )
+            });
+            Some(buffer)
         };
-        crate::host::name(&buffer, || {
-            format!(
-                "alias copy {}x{} f{} to f{}",
-                descs[0].Width, descs[0].Height, descs[0].Format.0, descs[1].Format.0
-            )
-        });
         tracing::info!(
             view = ?placed,
             texture = from.serial,
+            destination = to.serial,
+            source_reselected = spare.is_some_and(|old| old.versions[0] != from.serial),
+            destination_remade = spare.is_some_and(|old| old.versions[1] != to.serial),
+            scratch_reused = kept.is_some(),
+            shared_scratch = shared,
+            footprint_bytes = bytes[0],
             width = descs[0].Width,
             height = descs[0].Height,
             parts,
@@ -228,7 +314,7 @@ impl Through {
         Some(Self {
             versions: [from.serial, to.serial],
             bytes: bytes[0],
-            buffer,
+            private,
             parts: written.into_iter().zip(read).collect(),
         })
     }
@@ -246,10 +332,10 @@ pub(crate) fn alias(list: &HostList, placed: This) -> bool {
     let Some(to) = crate::resource::host_copy(placed) else { return false };
     let Some(host) = host() else { return false };
     let versions = [from.serial, to.serial];
-    let through = {
-        let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-        let map = map.get_or_insert_with(HashMap::new);
-        match map.entry(placed as usize) {
+    let (through, scratch) = {
+        let mut copies = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+        let copies = copies.get_or_insert_with(AliasCopies::default);
+        let through = match copies.plans.entry(placed as usize) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {
                 if entry.get().versions != versions {
                     let Some(next) = Through::new(host, placed, &from, &to, Some(entry.get())) else { return false };
@@ -261,7 +347,15 @@ pub(crate) fn alias(list: &HostList, placed: This) -> bool {
                 let Some(next) = Through::new(host, placed, &from, &to, None) else { return false };
                 entry.insert(Arc::new(next)).clone()
             }
-        }
+        };
+        let scratch = match &through.private {
+            Some(private) => private.clone(),
+            None => {
+                let Some(scratch) = copies.scratch(host, through.bytes) else { return false };
+                scratch
+            }
+        };
+        (through, scratch)
     };
     // Source state changes still force refresh. First use of a different
     // source need not emit a transition here, so identities matter as well.
@@ -284,9 +378,10 @@ pub(crate) fn alias(list: &HostList, placed: This) -> bool {
             SubresourceIndex: index as u32,
         },
     };
+    let buffer = &scratch.buffer;
     let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: as above.
-        pResource: unsafe { std::mem::transmute_copy(&through.buffer) },
+        pResource: unsafe { std::mem::transmute_copy(buffer) },
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
             PlacedFootprint: *row,
@@ -299,25 +394,28 @@ pub(crate) fn alias(list: &HostList, placed: This) -> bool {
     );
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of host {} into {placed:?}", from.serial));
-    // SAFETY: an open list and live resources; the buffer is as big as
-    // the footprints and rests in the common state between copies.
+    // SAFETY: an open Direct list and live resources. Every scratch use
+    // transitions the same subresource COMMON -> DEST -> SOURCE -> COMMON
+    // around the whole transfer. Distinct lists can be recorded in any
+    // order: their scratch dependencies follow execution on the same queue.
     unsafe {
         list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
+            .ResourceBarrier(&[crate::host::transition(buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(&from.texture, index), None);
         }
         list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
+            .ResourceBarrier(&[crate::host::transition(buffer, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&part(&to.texture, index), 0, 0, 0, &rows(of_read), None);
         }
         list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
+            .ResourceBarrier(&[crate::host::transition(buffer, read, common)]);
     }
-    list.keep(&through.buffer);
+    // Growth may replace the global reference before this list is submitted.
+    list.keep_alias_scratch(scratch);
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.
@@ -641,7 +739,7 @@ pub(crate) fn forget(resource: usize) {
     HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
-        through.remove(&resource);
+        through.plans.remove(&resource);
     }
 }
 

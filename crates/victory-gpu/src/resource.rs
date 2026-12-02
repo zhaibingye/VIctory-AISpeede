@@ -3816,29 +3816,38 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn alias_reads_same_format_reselected_gpu_producer() {
-        check_alias_reselection(42);
+        check_alias_reselection(42, false);
     }
 
     #[cfg(windows)]
     #[test]
     fn alias_rebuilds_footprints_after_source_format_changes() {
-        check_alias_reselection(41);
+        check_alias_reselection(41, false);
     }
 
     #[cfg(windows)]
-    fn check_alias_reselection(next_format: i32) {
+    #[test]
+    #[ignore = "requires VICTORY_ALIAS_SCRATCH=1 and its own process"]
+    fn alias_shared_scratch_survives_growth_and_reordered_lists() {
+        assert_eq!(std::env::var("VICTORY_ALIAS_SCRATCH").as_deref(), Ok("1"));
+        check_alias_reselection(41, true);
+    }
+
+    #[cfg(windows)]
+    fn check_alias_reselection(next_format: i32, separate_lists: bool) {
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 
         let host = crate::host::host().expect("a D3D12 device is required for this test");
         let title = vec![0u8; KIB_64 as usize];
-        let make = |format, flags| {
+        let make_at = |title: &[u8], size, format, flags| {
             let mut out = std::ptr::null();
-            let desc = ResourceDesc { flags, ..texture(4, 4, format, 1) };
+            let desc = ResourceDesc { flags, ..texture(size, size as u32, format, 1) };
             assert_eq!(create_at_address(std::ptr::null(), title.as_ptr() as u64,
                 &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut out), S_OK);
             out
         };
+        let make = |format, flags| make_at(&title, 4, format, flags);
         let subresource = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: the location borrows the resource during recording.
             pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -3903,28 +3912,57 @@ mod tests {
         resource(view).host.placed.store(true, std::sync::atomic::Ordering::Relaxed);
         initialize(a, 42, A);
         let list = host.new_list().unwrap();
-        let sample = |offset| {
-            assert!(crate::texture::alias(&list, view));
+        let sample = |list: &crate::host::HostList, offset| {
+            assert!(crate::texture::alias(list, view));
             let out = host_copy(view).unwrap();
-            crate::list::ensure_state(&list, view, SOURCE);
+            crate::list::ensure_state(list, view, SOURCE);
             // SAFETY: the list and both copies are live; the footprint fits.
             unsafe { list.list.CopyTextureRegion(&rows(&readback, 67, offset), 0, 0, 0, &subresource(&out.texture), None) };
         };
-        sample(0);
+        sample(&list, 0);
+        let first_allocation = crate::texture::alias_scratch_bytes();
+        let other = separate_lists.then(|| host.new_list().unwrap());
         let b = make(next_format as u32, 4);
         initialize(b, next_format, B);
         assert_eq!(resource_release(a), 0); // only the recorded host copy remains
+        let second = other.as_ref().unwrap_or(&list);
         if next_format != 42 {
             // Even when the old state heuristic would force another copy,
             // the copy must not use the previous producer's footprint format.
-            crate::list::ensure_state(&list, b, DEST);
+            crate::list::ensure_state(second, b, DEST);
         }
-        sample(SIZE);
+        sample(second, SIZE);
         assert_eq!(resource_release(b), 0);
         assert_eq!(resource_release(view), 0);
         list.close();
-        assert_eq!(host.log_messages(), None, "alias list must close without errors");
-        host.execute_sync_internal(&list);
+        if let Some(other) = other {
+            other.close();
+            assert!(first_allocation > 0);
+            assert_eq!(crate::texture::alias_scratch_bytes(), first_allocation);
+            // Both small lists use the same scratch. Grow it with a third
+            // alias before either small list is submitted. Its source only
+            // exercises the larger copy; the two small patterns are checked.
+            let big_title = vec![0u8; (16 * KIB_64) as usize];
+            let big_from = make_at(&big_title, 512, 42, 4);
+            let big_view = make_at(&big_title, 512, 67, 0);
+            resource(big_view).host.placed.store(true, std::sync::atomic::Ordering::Relaxed);
+            let big = host.new_list().unwrap();
+            assert!(crate::texture::alias(&big, big_view));
+            assert_eq!(resource_release(big_from), 0);
+            assert_eq!(resource_release(big_view), 0);
+            big.close();
+            assert_eq!(host.log_messages(), None, "alias lists must close without errors");
+            let before = crate::texture::alias_scratch_bytes();
+            assert!(before >= first_allocation + (1 << 20));
+            host.execute(&[&big, &other, &list]);
+            drop(other);
+            assert_eq!(crate::texture::alias_scratch_bytes(), before);
+            drop(list);
+            assert_eq!(crate::texture::alias_scratch_bytes(), before - first_allocation);
+        } else {
+            assert_eq!(host.log_messages(), None, "alias list must close without errors");
+            host.execute_sync_internal(&list);
+        }
         let mut mapped = std::ptr::null_mut();
         // SAFETY: the real Direct Fence is complete; both rows lie in the mapping.
         unsafe {

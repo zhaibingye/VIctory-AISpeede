@@ -2626,6 +2626,8 @@ struct Deferred {
     textures: std::collections::HashSet<usize>,
     /// The last producer version copied into each host destination version.
     alias_sources: std::collections::HashMap<u64, u64>,
+    /// Exact scratch allocations named by this recording, through reset.
+    alias_scratch: Vec<std::sync::Arc<crate::texture::AliasScratch>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -8075,6 +8077,7 @@ impl HostList {
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
+                && deferred.alias_scratch.is_empty()
                 && deferred.memory_slots.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -8537,6 +8540,13 @@ impl HostList {
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
+        }
+    }
+
+    pub(crate) fn keep_alias_scratch(&self, scratch: std::sync::Arc<crate::texture::AliasScratch>) {
+        let mut deferred = self.deferred();
+        if !deferred.alias_scratch.iter().any(|old| std::sync::Arc::ptr_eq(old, &scratch)) {
+            deferred.alias_scratch.push(scratch);
         }
     }
 
@@ -10470,6 +10480,7 @@ impl Meter {
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
             );
+            crate::texture::alias_scratch_line();
             crate::tiles::status();
             {
                 let [queued, due, away, partly, oldest, again] =
