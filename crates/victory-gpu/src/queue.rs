@@ -162,7 +162,7 @@ fn submit_cut(this: This, lists: &[This]) {
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
-        crate::host::two_queues::for_title(Some(queue(this).kind), 0, || host.execute_late(taken, order));
+        host.execute_late(taken, order, Some(queue(this).kind));
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -383,7 +383,7 @@ pub(crate) fn release_held(all: bool) {
                         {
                             // Not waited for: the host keeps the lists
                             // until they are settled.
-                            crate::host::two_queues::for_title(kind_of(q), 0, || host.execute_late(lists, order));
+                            host.execute_late(lists, order, kind_of(q));
                         } else {
                             let ran = {
                                 let runs: Vec<&crate::host::HostList> =
@@ -984,17 +984,6 @@ extern "system" fn present(
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
             tracing::info!(hits, misses, "shaders from the cache and translated so far");
-            // `VICTORY_EARLY_DEPTH`: what became of the console's early depth
-            // test in the pixel programs translated so far.
-            let [given, off, exports] = victory_shader::emit::early_depth_counts();
-            if given + off + exports > 0 {
-                tracing::info!(
-                    given,
-                    off,
-                    exports,
-                    "pixel programs translated so far whose console code tests depth before them: given the host's early test (VICTORY_EARLY_DEPTH=1), left with the late test (switch off), left with it as they write depth or stencil"
-                );
-            }
         }
     }
     #[cfg(all(windows, feature = "diagnostics"))]
