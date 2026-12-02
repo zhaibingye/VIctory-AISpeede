@@ -190,11 +190,8 @@ fn fault_bucket(page: u64, mapped_now: bool, registered: bool, fully_committed: 
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
-/// [`HostList::first_use`]'s keys: the list has come to title memory by
-/// address ([`ready`]); the host's ray guide has done its frame's work in
-/// it ([`Memory::guide_work`]).
+/// [`HostList::first_use`]'s key for the list's first access to title memory by address.
 const LIST_READ: usize = usize::MAX - 0x6d;
-const LIST_GUIDED: usize = usize::MAX - 0x6e;
 
 /// What a draw or dispatch does with title memory by address.
 #[derive(Clone, Copy, PartialEq)]
@@ -785,7 +782,7 @@ impl Memory {
         *self.room.get_or_insert_with(|| {
             host()
                 .and_then(|h| h.video_memory())
-                .is_none_or(|[budget, used, ..]| crate::resource::by_address_room(budget, used, ARENA + crate::guide::reserve()))
+                .is_none_or(|[budget, used, ..]| crate::resource::by_address_room(budget, used, ARENA))
         })
     }
 
@@ -910,20 +907,11 @@ impl Memory {
 
     /// Where the arena page `page` of title memory lies on the card: the
     /// arena's buffer and the byte in it.
+    #[cfg(test)]
     fn card_page(&self, page: u64) -> Option<(ID3D12Resource, u64)> {
         let held = self.pages.get(&page)?;
         let shadow = self.copies.get(held.slot.copy)?;
         Some((shadow.buffer.clone(), held.slot.offset as u64))
-    }
-
-    /// The host's ray guide does its frame's work in `list`
-    /// ([`crate::guide::work`]), once a list: the copies back of static
-    /// structures need the arenas as every list finds them, before the list
-    /// uses them itself.
-    fn guide_work(&self, list: &HostList) {
-        if crate::guide::level() >= 2 && list.first_use(LIST_GUIDED) {
-            crate::guide::work(list, crate::frame::current(), &|page| self.card_page(page));
-        }
     }
 
     /// `heap`'s run of slots with a view of each numbered copy, made or
@@ -972,7 +960,6 @@ impl Memory {
     fn gone(&mut self, index: usize) {
         let address = self.packed_order.swap_remove(index);
         let packed = self.packed.remove(&address).expect("packed order contains only live addresses");
-        crate::guide::went(address);
         for page in packed.owned {
             self.release_packed(page);
         }
@@ -1171,7 +1158,6 @@ impl Memory {
                 debug_assert_eq!(known.len, len);
                 let soon = known.frame + AGAIN >= self.frame;
                 known.frame = self.frame;
-                crate::guide::came(address, len, header, self.frame);
                 if soon {
                     return;
                 }
@@ -1195,13 +1181,11 @@ impl Memory {
         // list is LIFO), so the builder would unpack into the wrong places.
         let before = if let Some(old) = self.packed.remove(&address) {
             self.stats.gone += 1;
-            crate::guide::went(address);
             old.owned
         } else {
             self.packed_order.push(address);
             Vec::new()
         };
-        crate::guide::came(address, len, header, self.frame);
         let pages = packed_pages(address, len);
         let mut owned = Vec::new();
         let mut before = before.into_iter().peekable();
@@ -1774,60 +1758,6 @@ fn mark(bits: &mut [u64], page: u64) -> bool {
     new
 }
 
-/// Before a program that walks with the host's ray-tracing hardware for a
-/// guide is bound in `list` (`VICTORY_RAY_GUIDE=2` and up): the host's own
-/// top levels of the title's at `addresses` are made there
-/// ([`crate::guide::tops`]), with what a walking program is bound for its
-/// looks: the directory, the walking programs' half of the fault notes, and
-/// `heap`'s run of the copies' views. The first answer: the list's compute
-/// bindings were replaced. The second: every one of the top levels was made
-/// in this list, and the program may be bound the host's guide table (else:
-/// the table of no top level).
-pub(crate) fn guide_tops(list: &HostList, heap: &HostHeap, addresses: &[u64]) -> (bool, bool) {
-    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.is_none() {
-        *guard = Memory::new();
-    }
-    let Some(m) = guard.as_mut() else { return (false, false) };
-    let Some(base) = m.run(list, heap) else { return (false, false) };
-    // A list that has not come to title memory yet: the guide's copies back
-    // and builds first, while the list has not touched the arenas.
-    if !list.used(LIST_READ) {
-        m.guide_work(list);
-    }
-    list.keep(&m.faults.0);
-    let directory = &m.directory.1;
-    crate::guide::tops(list, heap, base, directory.gpu(directory.span().0), m.faults.2, addresses, crate::frame::current())
-}
-
-/// The guide table (`victory_shader::emit::SLOT_GUIDE`) that guides no top
-/// level, for the programs that walk the title's structures with the host's
-/// ray-tracing hardware for a guide (`VICTORY_RAY_GUIDE=1`) while the host
-/// has no structures of the title's: their node test finds no top level of
-/// its table and walks as the console does. Its address on the card; made
-/// once and kept for the process.
-///
-/// The host's own structures (`victory_shader::rays`: bottom levels from the
-/// title's unpacked ones, a top level a frame from the title's instance
-/// nodes by the pass `rays::TOP_PASS`, the table that names them) are not
-/// built here yet.
-pub(crate) fn no_guide() -> Option<u64> {
-    static TABLE: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
-    TABLE
-        .get_or_init(|| {
-            let (words, _) = victory_shader::rays::guide_table(&[], &[]);
-            let (buffer, data) = host()?.shared_buffer(4 * words.len() as u64)?;
-            crate::host::name(&buffer, || "title memory by address: the guide table of no top level".into());
-            // SAFETY: a fresh mapping of at least that many bytes.
-            unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), data.cast::<u32>(), words.len()) };
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            Some((buffer, gpu))
-        })
-        .as_ref()
-        .map(|table| table.1)
-}
-
 /// The directory pages intersecting a nonempty packed range.
 fn packed_pages(address: u64, len: u64) -> Range<u64> {
     address / PAGE..(address + len).div_ceil(PAGE)
@@ -1984,10 +1914,6 @@ pub(crate) fn ready(
                 let before = held(m);
                 m.ready(at, BUILT);
                 came[1] += held(m).saturating_sub(before);
-                // (The host's ray guide builds its own of what the title
-                // builds at run time, `VICTORY_RAY_GUIDE=4`: it looks on
-                // the card whether a bottom level is there.)
-                crate::guide::built(at, frame);
             }
         }
         if packed || !named(2, at) {
@@ -2022,7 +1948,6 @@ pub(crate) fn ready(
     }
     if first_read {
         list.keep(&m.faults.0);
-        m.guide_work(list);
         #[cfg(feature = "diagnostics")]
         m.dump(list, addresses);
     }

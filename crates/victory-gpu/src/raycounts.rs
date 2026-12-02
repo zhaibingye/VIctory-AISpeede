@@ -38,19 +38,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-/// An instance description with the console's pull-up flags was seen.
-static PULLED: AtomicBool = AtomicBool::new(false);
-
-/// Whether the title was seen to pull instances up into a top level (as 4
-/// or 16 instance nodes each). The ray guide's top-level pass takes one
-/// node per instance, so from then on the guide gives no walk its table
-/// (`crate::guide::table`): the walking programs walk as without it.
-/// Never true with `VICTORY_RAY_COUNTS=0`: nothing is looked at then.
-pub(crate) fn pulled_up() -> bool {
-    PULLED.load(Ordering::Relaxed)
-}
 
 /// A header's bytes.
 pub(crate) const HEADER: usize = 64;
@@ -234,11 +221,6 @@ impl Counts {
             }
             self.flags[4] += u64::from(flags & 0xC0 == 0x40);
             self.flags[5] += u64::from(flags & 0xC0 == 0xC0);
-            if flags & 0x40 != 0 && !PULLED.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
-                    "ray counts: an instance description with the pull-up flags (flags byte {flags:#04x}) was seen: a top level then has more                      instance nodes than instances, which the ray guide's pass does not know; from here on the guide gives no walk its table                      (the walking programs walk as with VICTORY_RAY_GUIDE=1)"
-                );
-            }
             self.flags[6] += u64::from(flags & 0xC0 == 0x80);
             self.flags[7] += u64::from(flags & 0x30 != 0);
             for (seen, byte) in self.bytes.iter_mut().zip([flags, mask]) {
@@ -421,8 +403,6 @@ mod tests {
         assert_eq!(c.bytes[1][&0xda], 1);
         let line = c.line().unwrap();
         assert!(line.contains("PULLED UP AS 4 NODES 1, AS 16 NODES 1, 0x80 alone 1"), "{line}");
-        // The guard's source: a pulled-up instance was seen (0x41, 0xC4), and stays seen.
-        assert!(pulled_up());
     }
 
     #[test]

@@ -234,43 +234,6 @@ pub fn builder_bounds() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
 }
 
-pub use shader::SLOT_GUIDE;
-
-/// `VICTORY_RAY_GUIDE=1`: a program that walks the title's ray-tracing
-/// structures (the 64-bit node test over title memory, console waves of 32)
-/// asks the host's ray-tracing hardware which triangles its ray can meet
-/// (`intersect.rs`, the guided node test): at the root of a top level the
-/// host has a structure of ([`SLOT_GUIDE`]) the node test runs an inline ray
-/// query and gives the title's loop the candidate's instance node and then
-/// its triangle node, in place of the boxes between. The title's own code
-/// still enters the instance, tests the triangle and judges it. Off unless
-/// asked: the host builds no such structures yet (the tests do). Part of
-/// the translation: the shader cache keys on it (`victory-gpu`'s does).
-pub fn ray_guide() -> bool {
-    #[cfg(test)]
-    if let Some(on) = lower::intersect::TEST_GUIDE.get() {
-        return on;
-    }
-    ray_guide_level() != 0
-}
-
-/// `VICTORY_RAY_GUIDE`'s value: 0 (unset, or anything else: off), or 1, 2,
-/// 3 or 4. The translation is the same for the four ([`ray_guide`]); they
-/// say how much the host builds for it (`victory-gpu` `guide.rs`): 1
-/// nothing (the guide table of no top level), 2 a top level a frame whose
-/// instances are all stand-in boxes, 3 also bottom levels of the title's
-/// static ones, 4 also of those the title builds at run time.
-pub fn ray_guide_level() -> u8 {
-    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| match std::env::var("VICTORY_RAY_GUIDE").as_deref() {
-        Ok("1") => 1,
-        Ok("2") => 2,
-        Ok("3") => 3,
-        Ok("4") => 4,
-        _ => 0,
-    })
-}
-
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
@@ -618,14 +581,9 @@ pub fn emit(
                 }
             }
         }
-        // Off unless asked for (`VICTORY_WAVE_WIDE=1`), for a console wave run as two host
-        // waves: this form puts group barriers inside branches and loops, and runs 121-124
-        // lost the card in a submission of two programs that had just moved to it
-        // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
-        // has no barrier, stays on.
-        let wide_option = std::env::var_os("VICTORY_WAVE_WIDE");
-        // Both archived kernels use one logical wave per group and have
-        // validated wave32 PSOs on RTX. Explicit policy wins.
+        // General widening can put group barriers inside branches and loops;
+        // it hung the GPU on the light-atlas sprite and trail programs. Keep
+        // it for the known scene kernels, and handle driver loops separately.
         // The volumetric light's two tiled programs (`CS_TransmissionVolumetrics_Tiled`
         // and `_Tiled_LocalLights`, the title 1.0.2.1) are of that shape too: groups of 64,
         // an LDS read and write in one lane-branch region, so no other form translates
@@ -651,12 +609,10 @@ pub fn emit(
             )
             || matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 128)
                 && c.digest == [0x50, 0xcf, 0x28, 0x32, 0x8b, 0x58, 0x05, 0x3d, 0xa8, 0x9a, 0x8d, 0xa0, 0x1a, 0xa1, 0x23, 0xc6];
-        let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions
         // for the driver compute route are checked by widen().
-        let driver_loop = wide_option.is_none()
-            && c.part(FourCC::DXIL).is_none()
+        let driver_loop = c.part(FourCC::DXIL).is_none()
             && c.part(FourCC::ACCC).is_some()
             && matches!(&original, Err(ShaderError::Unsupported { what, .. })
                 if *what == lower::DIVERGENT_MASK_EXCHANGE);
@@ -668,7 +624,6 @@ pub fn emit(
                 // Every skip left out that the code after it cannot see
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
-                // (`VICTORY_WAVE_DEEP_SKIPS=0` and `VICTORY_WAVE_WIDE=0` turn the two off.)
                 let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
                 let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true, false)) } else { None };
                 if let Some((p, st, io, res)) = &deep {
@@ -681,13 +636,13 @@ pub fn emit(
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.
-                if wide_on || driver_loop {
+                if scene_kernel || driver_loop {
                     // For the programs taken wave-wide: first with the skips around loops that
                     // go round on a scalar test kept ([`ir::without_skips`], `loops_kept`),
                     // which the wave then takes together; the form of before if that one
                     // does not translate. (`VICTORY_WAVE_LOOP_SKIPS=0`: only the form of before.)
                     let loops_on = wave32_forms::current().keep_loop_skips;
-                    let kept = if wide_on && deep_on && loops_on {
+                    let kept = if scene_kernel && deep_on && loops_on {
                         form("without skips, loops kept", ir::without_skips(p, true, true))
                     } else {
                         None
@@ -700,7 +655,7 @@ pub fn emit(
                     ];
                     let before = bases.into_iter().flatten().next();
                     for base in [kept.as_ref().map(|f| &f.0), before].into_iter().flatten() {
-                        let again = widen(c, native, base, why, driver_loop, wide_on);
+                        let again = widen(c, native, base, why, driver_loop, scene_kernel);
                         report("wave-wide branches", &again);
                         if done(&again) {
                             return again.map(|(shader, _)| shader);
@@ -758,9 +713,7 @@ pub fn emit(
     // lowering has named the skipped blocks).
     let original = match original {
         Err(ShaderError::Unsupported { what, .. })
-            if native.stage == HwStage::Cs
-                && what == lower::LANE_MASK
-                && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
+            if native.stage == HwStage::Cs && what == lower::LANE_MASK =>
         {
             let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, false);
             match again {

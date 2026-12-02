@@ -58,12 +58,8 @@ fn build() -> [u8; 32] {
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
-        // So are the switches that still change emitted code, including wave64 paths:
-        // without them here a run with `VICTORY_WAVE_WIDE=0` was
-        // served the translations an earlier run of the same
-        // executable had cached with the switch unset.
+        // So are the switches that still change emitted code, including wave64 paths.
         for name in [
-            "VICTORY_WAVE_WIDE",
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
             "VICTORY_WAVE_LOCAL",
@@ -80,16 +76,6 @@ fn build() -> [u8; 32] {
             if let Some(value) = std::env::var_os(name) {
                 bytes.extend_from_slice(value.as_encoded_bytes());
             }
-            bytes.push(0);
-        }
-        // So is the guided node test of the programs that walk the title's
-        // ray-tracing structures (`VICTORY_RAY_GUIDE=1`), likewise only
-        // while it is on.
-        if victory_shader::emit::ray_guide() {
-            tracing::info!(
-                "VICTORY_RAY_GUIDE=1: programs that walk the title's ray-tracing structures ask the host's ray-tracing hardware for their candidates"
-            );
-            bytes.extend_from_slice(b"VICTORY_RAY_GUIDE=1");
             bytes.push(0);
         }
         // And which clean-up passes ran over the translated code.

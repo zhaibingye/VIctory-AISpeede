@@ -153,11 +153,6 @@ thread_local! {
     /// and whether a view its shaders read is of that same texture.
     static TESTED_DEPTH: std::cell::Cell<(usize, bool)> =
         const { std::cell::Cell::new((0, false)) };
-    /// While a draw is prepared (`State::bind`): whether every top level a
-    /// program that walks with the host's ray-tracing hardware is given was
-    /// made in this list (`crate::guide::tops`), so that it may be bound
-    /// the host's guide table.
-    static GUIDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// While a stage's tables are walked (`State::tables`): whether that
     /// stage's shader can store to buffers (`Translated::stores`).
     static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
@@ -1618,36 +1613,6 @@ impl State {
         }
     }
 
-    /// For a program that walks with the host's ray-tracing hardware for a
-    /// guide (its translation asks for the guide table): the host's top
-    /// levels of the structures whose addresses it takes are made in `list`
-    /// ([`crate::guide::tops`]). The first answer: the list's compute
-    /// bindings were replaced. The second: every one of them was made in
-    /// this list (a program whose top levels the layer does not know, or
-    /// could not all make here, is bound the table of no top level).
-    fn guide_tops(&self, list: &HostList, p: &HostPipeline) -> (bool, bool) {
-        let mut addresses: Few<u64, 4> = Few::default();
-        for stage in &p.stages {
-            let t = stage.translated();
-            if !t.host.root_srvs.contains(&victory_shader::emit::SLOT_GUIDE) {
-                continue;
-            }
-            for u in &t.host.user_data {
-                if u.root == RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS) && addresses.len() < 4 {
-                    addresses.push(self.view_address(true, u.slot, u.dword));
-                }
-            }
-        }
-        if addresses.is_empty() {
-            return (false, false);
-        }
-        let heap = match self.heaps[0] {
-            0 => None,
-            h => crate::descriptor::heap(h as This).host(),
-        };
-        heap.map_or((false, false), |heap| crate::memory::guide_tops(list, heap, &addresses))
-    }
-
     /// For a shader that reads title memory by address
     /// ([`crate::memory`]): its directory, fault notes and view slots,
     /// with the pages made ready of the root views the list has set and of
@@ -1866,20 +1831,6 @@ impl State {
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
         }
-        // The host's own top levels of the title's that a walking program
-        // is about to be given (`VICTORY_RAY_GUIDE=2` and up): made here,
-        // with the list's heaps set and before the program's own bindings,
-        // which the pass's replace.
-        let mut guided = false;
-        if compute && crate::guide::level() >= 2 {
-            let (recorded, all) = self.guide_tops(list, p);
-            guided = all;
-            if recorded {
-                self.host_pipeline = 0;
-                self.host_roots[1] = 0;
-            }
-        }
-        GUIDED.set(guided);
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read ([`readable_texture`]).
         let tested = if !compute && self.depth_state == DEPTH_READ {
@@ -2016,28 +1967,6 @@ impl State {
                                 } else {
                                     l.SetGraphicsRootShaderResourceView(param, m.directory);
                                 }
-                            }
-                        }
-                        continue;
-                    }
-                    if srv && slot == victory_shader::emit::SLOT_GUIDE {
-                        // Ours: the guide table of a program that walks
-                        // with the host's ray-tracing hardware
-                        // (`VICTORY_RAY_GUIDE`): the host's own once it
-                        // makes structures of the title's (2 and up), else
-                        // the table that guides no top level, with which
-                        // every walk is the console's own.
-                        let Some(gpu) = crate::guide::table(crate::frame::current(), GUIDED.get()) else {
-                            once!("a shader that walks with a guide and no guide table to give it: the draw is dropped");
-                            return false;
-                        };
-                        // SAFETY: an open list; the table lives as long as
-                        // the process.
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootShaderResourceView(param, gpu);
-                            } else {
-                                l.SetGraphicsRootShaderResourceView(param, gpu);
                             }
                         }
                         continue;
