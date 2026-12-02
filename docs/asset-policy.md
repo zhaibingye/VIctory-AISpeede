@@ -36,9 +36,13 @@ accepted.
 
 ## Where data lives
 
-Outside the repository, configured in `victory.toml`: `game_dir` (the
-user's dump), `test_titles`, and `cache_dir` for everything derived
-(default `%LOCALAPPDATA%\victory\cache`).
+Keep title files, persistent data and derived outputs outside the source tree.
+[`victory.example.toml`](../victory.example.toml) separates `game_dir`,
+`test_titles`, disposable `cache_dir` (default `%LOCALAPPDATA%\victory\cache`)
+and persistent `data_dir` (default `%LOCALAPPDATA%\victory\data`). Keep saves
+out of the cache, and keep capture folders, logs and crash dumps private.
+Use the [launcher's separate settings rules](development.md#入口设置与排查)
+for F1 and explicit game entry selection.
 
 ## Enforcement
 
@@ -48,8 +52,9 @@ user's dump), `test_titles`, and `cache_dir` for everything derived
    type, be under 640 KiB, contain no binary data or known binary
    signatures, and hold no long hex/base64 runs. Exceptions need an entry
    with a reason in `xtask/src/policy.rs`.
-3. At runtime, everything that writes derived data calls
-   `victory_core::ensure_outside_repo`.
+3. Runtime code that writes derived data must validate the destination with
+   `victory_core::ensure_outside_repo`. This is not permission to put
+   game files in an ignored repo subdirectory.
 4. Tests that need real files take their paths from environment variables
    and skip when unset. They assert on properties, never on snapshots.
 

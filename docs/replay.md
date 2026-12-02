@@ -3,12 +3,19 @@
 A diagnostics build can write down one frame's D3D12 work (what the host
 layer sends to the card, and the memory it reads) and run it again without
 the title, to see where the card's time goes and to try changes in seconds.
-Code: `crates/victory-gpu/src/replay`.
+Code: [`crates/victory-gpu/src/replay`](../crates/victory-gpu/src/replay).
+A complete capture, a screenshot and a shader dump are different artifacts;
+only a usable `frame.bin` plus its companion data can replay that frame.
 
 ## Recording
 
 Off unless `VICTORY_RECORD` is set. Build with
 `cargo build --locked --profile diag -p victory --features diagnostics`.
+The normal launcher clears inherited diagnostic variables, so pass them as
+`--set NAME=VALUE` to `play` / normal `run --execute`, or inherit them through
+`run --execute --engine-defaults` (which ignores F1 and other launcher defaults).
+Keep all outputs in an isolated folder outside the checkout; a capture can
+contain game-derived data and is not suitable for publishing.
 
 | variable | meaning |
 |---|---|

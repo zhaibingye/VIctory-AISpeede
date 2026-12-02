@@ -1,54 +1,48 @@
-# Xbox Series S 游戏如何在 Windows 上运行
+# Xbox Series 游戏如何在 Windows 上运行
 
-核对的是公开 `v0.1.26-beta` 的实际构建源码 `021f32b32c875a2dc126fd9fcd5faaef4168c81e`（`arch/xss-buffer-sync`），不代表当前版本。下面的源码路径相对于该标签；本机实作树在 `依赖/xss-buffer-sync`。没有分析或保存游戏原始内容。
+按产品主线 `e06daf89` 的已提交路径核对；公开 `v0.1.30-beta@e58315ea` 与开发版的差别见[项目记忆](../MEMORY.md)及[发布记录](releases.md)。本文描述代码如何连起来，不把代码分支、夹具通过或历史帧当作当前实机验收。
 
-**这是同进程兼容层，不是把整款游戏重编译成 PC 版本，也不是启动一个 Xbox 虚拟机。** CPU 执行原来的 x86-64 游戏代码；平台调用由高层兼容实现或 Windows API 接手；Xbox 图形命令重建为宿主 D3D12 命令，Xbox GPU 着色器在运行期转译成 PC 驱动能接收的 DXIL。
+**VIctory 是同进程兼容层，不是整机 Xbox 虚拟机，也不把整款游戏重编译成 PC 版本。** CPU 原生执行游戏 x86-64 代码；平台调用由项目的高层兼容实现、获准的宿主 API 或游戏 DLL 接手；Xbox 的 D3D12.X 语义由宿主 D3D12 重建，GFX10 着色器转成 PC DXIL。
 
 ```text
-用户提供的 Xbox EXE、DLL、资源
-    ├─ PE 装载 → 原始 x86-64 游戏代码在 Windows 进程内执行
-    │             ├─ 平台调用 → HLE / 允许的 Windows API / 游戏自带 DLL
-    │             └─ D3D12.X  → 来宾对象、命令列表、队列和资源同步
-    │                              ├─ Xbox GFX10 着色器 → DXIL → 宿主 PSO
-    │                              └─ 宿主 D3D12 执行 → DXGI 送显
-    └─ 流式读文件、解压 → 来宾内存 → 必要时解铺排 / 上传到 GPU
+启动与配置 → 准备／映射 PE → 绑定导入、运行 TLS 与入口 → 来宾 x86-64
+                       ├─ HLE：XMem、文件、存档、输入、音频、流式 IO
+                       └─ D3D12.X：来宾资源与命令 → 宿主描述符、DXIL 和 PSO
+                                  → 准备 / Execute / Fence / 必要的落地
+                                  → 游戏最终平面 → PresentX → DXGI
 ```
 
-## 1. CPU：加载、绑定、运行，不做整段指令转译
+超分在游戏原有重建的位置插入宿主命令，不在整帧呈现后再放大。
 
-1. [`apps/victory/src/main.rs`](https://github.com/zhaibingye/VIctory-AISpeede/blob/v0.1.26-beta/apps/victory/src/main.rs#L201) 把裸 EXE 和 `play` 引到 `play::prepare`；普通 `run --execute` 也走它。`--engine-defaults` 绕开 F1 启动设置，`run` 不带 `--execute` 只映射和绑定，不调用游戏入口。三条执行路线最终都进 `run::run`。
-2. [`victory-pe`](https://github.com/zhaibingye/VIctory-AISpeede/tree/v0.1.26-beta/crates/victory-pe) 读原 PE32+ 的节、导入、入口和 TLS。`victory-loader::prepare` 生成本地缓存副本：让 Windows 把它当 DLL 映射，但不让 Windows 提前跑游戏入口、TLS 回调或导入解析。`windows.rs::load` 通过 Windows 装载器完成映射、重定位与静态 TLS 分配；原 EXE 不被改写。
-3. `LoadedImage::bind_imports` 填写原导入地址表（普通和延迟导入均处理）。通常按 **项目实现的 HLE → `HostPolicy` 允许的宿主函数 → 游戏自带 DLL 的导出 → 未实现 stub** 查找。缺失默认在实际调用时报告并中止，`--unimplemented zero` 是诊断策略，不等于已实现。动态 `LoadLibrary` / `GetProcAddress` 也经过兼容层。
-4. [`LoadedImage::spawn_main`](https://github.com/zhaibingye/VIctory-AISpeede/blob/v0.1.26-beta/crates/victory-loader/src/windows.rs#L386) 在线程中依次初始化游戏 DLL、运行主映像的 TLS 回调，再跳到原始入口。映像从 EXE 变成 DLL 后硬编码的 TLS 槽有兼容修正；`console_insn.rs` 也处理少数宿主缺少的 CPU 指令。这些是局部适配，不是 CPU JIT 或跨架构转译。
+## 1. 启动、映射和来宾平台
 
-## 2. 平台：游戏看到的是 Xbox 接口
+1. [`main.rs`](../apps/victory/src/main.rs) 将 Windows 裸 EXE 与 CMD（[调用 `play`](../Play-VIctory.cmd)）归到正常入口；普通 `run --execute` 共用 [`play::prepare`](../apps/victory/src/play.rs)。F1、CLI 与实际适配器选择集中于 [`play/graphics.rs`](../apps/victory/src/play/graphics.rs)；目录配置另由 [`Config::load`](../crates/victory-core/src/config.rs) 处理。仅绑定的 `run` 不执行来宾或初始化图形 SDK；`--engine-defaults` 则可执行来宾但绕过启动器设置，并不是“清空环境”。
+2. [`run::run`](../apps/victory/src/run.rs) 设定主机档位，执行路线才探测图形功能。[`victory-pe`](../crates/victory-pe/src/lib.rs) 解析 PE32+。[`prepare`](../crates/victory-loader/src/prepare.rs) 在内存中生成可交给 Windows Loader 的映像数据；[`load`](../crates/victory-loader/src/windows.rs) 把缓存副本当 DLL 装载，由 Windows 处理映射、重定位和静态 TLS，不让系统先跑原入口、原 TLS 回调或原导入解析。游戏原 EXE 不改写，映射完成即释放原始与准备字节。
+3. [`bind_imports`](../crates/victory-loader/src/windows.rs) 填写普通和延迟导入槽。一般查找顺序是 **HLE／允许的宿主函数 → 游戏 DLL 导出 → 未实现 stub**；严格模式限制宿主回退，动态加载与导出查询也经过兼容层。即使导入槽都有地址，也不表示所有实现都齐全；默认未实现行为是陷阱，不是静默成功。执行时 `spawn_main` 初始化所需来宾 DLL、执行 TLS 回调并进入游戏原入口；TLS 与少数 CPU 指令有局部兼容，不是 CPU JIT。
 
-`victory-hle` 提供来宾可调用的 `extern "system"` 方法及接口对象，而不是运行 Xbox 系统固件。入口 [`apps/victory/src/run.rs`](https://github.com/zhaibingye/VIctory-AISpeede/blob/v0.1.26-beta/apps/victory/src/run.rs#L44) 选 Series S 并建立游戏文件、临时区与本地存档的映射。例如：
-
-| 调用类别 | 宿主侧做什么 |
+| 来宾接口 | 主要源码与边界 |
 |---|---|
-| `XGameRuntime`、用户、存档、文件 | 提供项目实现的接口；按已实现范围呈现本地／离线行为，把来宾驱动器路径映射到用户游戏目录或隔离的数据目录。见 HLE 的 `modules/xgameruntime.rs`、`files.rs`、`xgamesave.rs`。 |
-| `XMem` | 通过 Windows 虚拟内存和 section 实现来宾分配、地址限制、页映射和物理页别名；把分配／映射／写入信息通知 GPU 侧。代码给 Series S 标题报告 7,776 MiB，这不是 Windows 进程 RAM 上限。见 `modules/xmem.rs`、GPU `console.rs`。 |
-| GameInput、音频、DirectStorage | 输入取自 PC（包括 XInput），音频通过宿主 WASAPI；流式读文件和解压通过兼容层工人线程写进来宾地址／页，并维护请求完成顺序。见 HLE 的 `gameinput.rs`、`audio.rs`、`dstorage.rs`。 |
-| `d3d12_xs.dll` | `modules/d3d12x.rs::create_device` 给 `victory-gpu` 接入 XMem 分配和映射，再返回实现 Xbox 接口的设备对象。不是把同名调用原样交给 PC 的 D3D12。 |
+| XGameRuntime、文件、本地存档 | [`victory-hle/src/modules`](../crates/victory-hle/src/modules) 提供兼容入口。游戏目录作为 `G:`，临时区作为 `T:`，存档落在配置的数据根；不是宿主登录或完整 Xbox 系统服务。 |
+| XMem、DirectStorage | [`xmem.rs`](../crates/victory-hle/src/modules/xmem.rs) 管虚拟内存、物理页映射与别名；[`dstorage.rs`](../crates/victory-hle/src/modules/dstorage.rs) 管流式读、解压并写来宾内存。GPU 同步必须考虑这些写入与别名；来宾档位报告的容量不是 PC 进程预算。 |
+| GameInput、音频、D3D12.X | [`gameinput.rs`](../crates/victory-hle/src/modules/gameinput.rs) 接 PC 输入，[音频](../crates/victory-hle/src/modules/audio.rs) 用宿主 WASAPI；[`d3d12x.rs`](../crates/victory-hle/src/modules/d3d12x.rs) 注册 XMem 桥并返回 Xbox 接口对象，不直接转发二进制 ABI 到 Windows D3D12。 |
 
-## 3. 图形：命令转换与 Shader 转译是两条不同的工作
+## 2. 从来宾命令到宿主 GPU
 
-**命令和绑定。** 游戏可在 Xbox 的命令列表内联写包。兼容层的 `list.rs` 把这条快路径的限位保持为零，让游戏转到方法调用；`device.rs`、`resource.rs`、`descriptor/host.rs`、`draw.rs` 保留游戏看到的状态，并在真正的 draw/dispatch 前建立宿主 PSO、绑定宿主描述符和后备资源、安排状态切换。例如 `draw.rs::State::prepare_for` 先拿到宿主管线，再把来宾顶点／索引地址定位到宿主 buffer 及其偏移，最后才记录宿主 `DrawInstanced` 等命令。
+- **命令与绑定。** [`list.rs`](../crates/victory-gpu/src/list.rs) 限制来宾内联包写法，使游戏走兼容的方法调用；[`draw.rs`](../crates/victory-gpu/src/draw.rs) 的 `State::prepare_for` / `bind` 与 [`descriptor/host.rs`](../crates/victory-gpu/src/descriptor/host.rs) 选择宿主管线、资源、偏移及描述符。缓冲视图的 `BufferBinding` 保存实际 `Shadow` 与范围，不能事后只靠来宾地址重新猜 owner。
+- **转译与 PSO。** [`emit::translate`](../crates/victory-shader/src/emit/mod.rs) 从来宾容器里取出 GFX10 原生程序，经解码、控制流、寄存器／资源跟踪和 DXIL 生成，保留宿主绑定需求。Xbox wave64 到 PC wave32 有专门的改写、近似或拒绝路径，不能假定所有程序等价。[`shader_cache.rs`](../crates/victory-gpu/src/shader_cache.rs) 缓存翻译结果；[`pipeline/host.rs`](../crates/victory-gpu/src/pipeline/host.rs) 生成宿主 root signature 和 PSO，[`pipeline/make.rs`](../crates/victory-gpu/src/pipeline/make.rs) 管创建和等待策略。管线迟到、翻译拒绝、宿主创建失败及主动排除是不同原因。离线 `translate` 扫描是预热，不是游戏运行时输入的全集。
+- **数据与格式。** 普通缓冲由 [`shadow.rs`](../crates/victory-gpu/src/shadow.rs) 持有宿主后备并跟踪范围，按用途与预算放置。[`texture.rs`](../crates/victory-gpu/src/texture.rs) 单独处理纹理解铺排、暂存与上传。[`victory-formats`](../crates/victory-formats/src/lib.rs) 是格式算法；[`victory-pipeline`](../crates/victory-pipeline/src/lib.rs) 是转换／内容缓存框架，不是 GPU PSO 调度器。[`victory-game`](../crates/victory-game/src/lib.rs) 维护游戏版本识别等数据；看见通用 HLE 接口不等于兼容所有 Xbox 游戏。
 
-**着色器和 PSO。** 游戏创建管线时传入 shader container，不要求事先把游戏文件全部转好。[`victory-shader::emit::translate`](https://github.com/zhaibingye/VIctory-AISpeede/blob/v0.1.26-beta/crates/victory-shader/src/emit/mod.rs#L468) 从 DXBC 容器取 `DXIL/ACCC` 部分所携的 Xbox GFX10 原生程序；译码后构成 IR/SSA，重建控制流，追踪寄存器里的资源地址／描述符来源和输入输出，再生成 PC DXIL 及所需绑定信息。原容器叫 DXIL 不代表其中内容可直接交给 PC。64-lane Xbox 程序遇到 32-lane PC 设备也需专门处理跨 lane 行为，有拒绝或近似路径，不假定所有 shader 等价。`shader_cache.rs` 按内容、翻译器和设置缓存这个结果；`pipeline/host.rs` 用结果生成宿主 root signature 与图形/计算 PSO，`pipeline/make.rs` 管异步创建和等待预算。管线迟到、翻译拒绝、宿主拒绝和主动排除是不同原因，都可导致某条命令没有画。`victory translate` / `shaders` 的文件扫描只是预热，游戏运行仍以内存里真正交来的 shader 为准。
+## 3. 缓冲可见性与寿命
 
-## 4. 显存、同步和送显：同一帧怎样从录制跑到屏幕
+- **来宾地址不等于 PC GPU 地址。** [`memory.rs`](../crates/victory-gpu/src/memory.rs) 用 64 KiB 页目录和宿主 arena 支持按地址访问（包括 BVH）。正常启动启用 joined arena 与私有 CPU 来源，但仍有运行时准入条件。主线 `CpuSide::Private` 使用整段 CPU 私有后备；按槽提交／撤提交是实验。普通缓冲、地址 arena、实验稀疏缓冲与纹理 mip 驻留互不是同一套分配器。
+- **上传要冻结同一版本。** `PageJournal` 记页变化，`SendCut` 在同一切点固定页代次、目录及描述符可见性。`Host::card_before` 通过 [`send::take`](../crates/victory-gpu/src/host/send.rs) 将当前内容复制入拥有的上传包，再确认 cut；不能靠将来从会被覆写的 staging 读取。块包仅能交给能用真实 Direct flight Fence 退役的调用点；块申请不齐可尝试完整的连续不可变包。正常入口的 `STREAM_SEND=1` 与缺省环境下仅减少取整的策略有别。
+- **执行顺序不等于 CPU 可见。** [`queue.rs`](../crates/victory-gpu/src/queue.rs) 兑现来宾提交及等待，由 [`host.rs`](../crates/victory-gpu/src/host.rs) 的 `Host::submit` 处理依赖、延后准备、刷新及状态前导，然后送宿主队列。配套的比较列表可在同一 Direct 队列另一次 `ExecuteCommandLists`；不是改到另一条队列。允许在途时 relay 按真实 Fence 落地，必要的 GPU 写回与并发 CPU 写合并后才发布相应来宾结果。设备移除的 `u64::MAX` 不是完成。
+- **退役要看真正持有者。** 描述符、CPU 缓存、已录制及在途对象都可能保留资源。主线 loose 清扫仅在额外 `Shadow` 持有、空闲门槛与宿主资源引用检查均允许时移出目录，再交既有退役路径。移出目录不是销毁，销毁也不是立即归还系统驻留；不能从一次计数推断可安全清槽。历史消费者和等待实测另见[缓冲同步阶段记录](buffer-sync.md)。
 
-Xbox 统一内存下，游戏可把 CPU 地址交给 GPU；在独显 PC 上，这个地址**不是宿主 GPU 地址**。当前发布树的桥梁主要是 [`shadow.rs`](https://github.com/zhaibingye/VIctory-AISpeede/blob/v0.1.26-beta/crates/victory-gpu/src/shadow.rs)：普通缓冲用 `Shadow` 持有可绑定的宿主后备；跟踪已知读取、写入范围与脏数据，必要时刷新、上传或把 GPU 写回合并到游戏内存。显存放置受预算，不是每个缓冲都上显存。`.25` 的小型可写缓冲准入改的是**放置**，`.26` 的按需分块改的是**不可变上传包的分配及退役**，没有删除同步语义。
+## 4. 超分、合成与显示
 
-- **纹理**是另一条路径：`texture.rs` 把 Xbox 平铺布局按需解铺排到 staging，再上传到宿主纹理；`victory-formats` 提供布局、BCPack、XMA 等纯格式处理。`victory-pipeline` 是内容寻址缓存/转换框架，不是 GPU PSO 调度器；`victory-game` 留游戏专属格式和兼容线索，核心 GPU/HLE 并不等于支持所有 Xbox 游戏。
-- **裸 GPU 地址**有 `memory.rs` 的 64 KiB 页目录和 arena（例如 BVH）。这是现行 Shadow 路径的专用地址映射，不是统一稀疏 GPU 缓冲。`tiles.rs` 还另有 `VICTORY_LEVELS_ON_DEMAND=1` 的实验性纹理 mip 驻留（默认关）。两者都不等于本地 `main` 的 `SparseBacking` 硬件夹具，更不等于未采用的 VNME。
-- **提交和落地**：`queue.rs::execute` 接收来宾提交与等待；[`host.rs::submit`](https://github.com/zhaibingye/VIctory-AISpeede/blob/v0.1.26-beta/crates/victory-gpu/src/host.rs#L5840) 处理刷新、必要的前导命令和资源状态，再提交宿主队列。允许异步时把提交记为在途 flight；relay 按真实 Fence 判断完成，取回需要的字节、合并并按序向来宾发布结果，最后复用相应资源。CPU 录制完命令、GPU 执行完、CPU 已看到正确数据是三件事；设备移除不能当作完成。
-- **呈现**：`queue.rs::present` 接受 `PresentX`；`host.rs::present_planes` 获取宿主纹理。Series S 有效的场景和 UI 双平面由 `compose.rs` 缩放、合成到 DXGI 后台缓冲，再送显；支持的单平面可复制。应用层请求过 Present 不代表 GPU 已画出正确内容，DXGI 成功也不能证明合成前的像素正确。
+- [`fidelityfx.rs::ffxDispatch`](../crates/victory-hle/src/modules/fidelityfx.rs) 区分游戏原有超分与其他效果。DLSS 或 PC FSR 在原派发点接管同一帧的颜色、深度和运动矢量，走不通时按能力和尺寸条件回退，不对不支持的宿主尺寸盲调游戏 DLL。选择和初始化是两步：[`play/adapter.rs`](../apps/victory/src/play/adapter.rs) 用默认 D3D12 设备 LUID 提供下载前提示；运行时还要确认实际设备的 SDK 功能。
+- [`queue::present`](../crates/victory-gpu/src/queue.rs) 接 `PresentX`，[`Host::present_planes`](../crates/victory-gpu/src/host.rs) 取宿主纹理；[`compose.rs`](../crates/victory-gpu/src/compose.rs) 合成场景和 UI，适用的单平面也可复制，再交 DXGI。插帧读实际提交的新输入，不能只靠设置值或已录但未提交的输入推算显示帧数。
+- [`streamline.rs`](../crates/victory-gpu/src/streamline.rs) 自 `.30` 起，在 DLSS SR 已就绪且走原生显示链时默认建立代理以传递呈现通知，失败仍保留原生显示，不重复包裹插帧链。只把 `Present == S_OK` 当成功；成功不证明画面正确，也不等于显示器物理扫描。原版间接光／反射与 [`ambient.rs`](../crates/victory-gpu/src/ambient.rs) 的关 BVH 补偿、以及单独的水体体积光照，不是同一个功能开关。
 
-## 证据与下一步
-
-本次只读代码并跑合成验证，**未修改运行时代码，未启动游戏**。普通系统临时目录下，Loader 46 项、HLE 175 项通过（另有两项忽略）；Loader 的 `hle-probe` 真实映射了合成 PE、绑定 HLE／宿主／自带 DLL 并执行回调。两项 Shader 定向用例和实际 D3D12 双平面合成像素夹具通过。另一次用包含非 ASCII 路径的临时目录，HLE 测试末尾原样传给宿主的窄字符 `fopen` 断言失败；不把正常临时目录的通过外推成任意路径均可用。
-
-接下来适合挑一个真实宿舍帧，逐个对齐两个具体对象：**一份热可写缓冲**，追从游戏地址、描述符到宿主 Fence 和下一个消费者；**一处可见材质**，追从着色器、资源写入到合成。这样才能判断哪些页适合稀疏后备、哪笔上传或回读真的能删除、紫色第一次出现在哪个 pass。现有实机证据见[缓冲同步审计](buffer-sync.md)和[画面验收](xss-render-correctness.md)。
+[旧 `.26` 架构审计与合成验证](https://github.com/zhaibingye/VIctory-AISpeede/blob/v0.1.30-beta/docs/xss-runtime-architecture.md#证据与下一步)保留在发布标签快照中。当前已知实机结论见[项目记忆](../MEMORY.md)及[画面验收](xss-render-correctness.md)；捕获或回放按[诊断工具文档](replay.md)单独进行，不把插桩负载算入正常帧率。

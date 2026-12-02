@@ -5,7 +5,8 @@
 ## 当前下载：beta.0.1.30
 
 - [GitHub 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.30-beta) · [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.30-beta/Victory-AISpeed-XSS-beta.0.1.30-windows-x64.zip) · [ZIP 校验文件](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.30-beta/SHA256SUMS.txt)。
-- 只用 DLSS 超分时默认将呈现通知送达 Streamline，不改变插帧默认，不包含实验性的 BVH 退役策略。见[本版说明及限制](release-0.1.30.md)。
+- **源码标签** `v0.1.30-beta` → `e58315eaa483f2e1cd243a5b6e24ededc49f7307`。**ZIP SHA-256** `fa476a3bb657147004e2f34a50af0a2626ff90e33713dc437c3b38763be56f24`；**EXE SHA-256** `275799455b5146199a1ad3bce062ab1bfa95ec900b9ce30d9f2ad6cf57f2b22c`。发布时从公开地址回下载，核对 13 项包内白名单与校验清单。
+- 只用 DLSS 超分时默认将呈现通知送达 Streamline，不改变插帧默认，不包含实验性的 BVH 退役策略或后来恢复的水体光照默认。见[本版说明及限制](release-0.1.30.md)。
 
 ## 上一预发布：beta.0.1.29
 

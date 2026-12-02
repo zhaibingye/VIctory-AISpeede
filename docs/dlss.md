@@ -1,8 +1,8 @@
 # DLSS and DLSS Frame Generation (NVIDIA Streamline)
 
-This upstream technical note includes historical Series X observations. The development launcher defaults to Series S; choose Series X with `--console series-x`. The published `.26` remains Series S only. Treat the hardware results and launch examples below as historical. The published `.26` defaults both features off. In the current development launcher a clean profile selects the in-engine upscaler automatically (quality); frame generation remains off unless requested. Each backend can be selected independently. Saved choices are still read. See [launcher settings](development.md#入口设置与排查) for overrides and the F1 bypass.
+This page combines current engine entry points and historical Series X implementation notes. In release `.30` and current development, a clean normal launch defaults to Series S, automatic quality upscaling, and no frame generation. Each backend is selected independently; `--upscaler off` is not an FG switch. See [launcher settings](development.md#入口设置与排查) for overrides and the F1 bypass. Historical Series X logs below do not establish current Series X or DLSS-G support in actual play.
 
-Two engine switches, both off when unset:
+These are low-level engine switches, not the launcher's automatic selection:
 
 - `VICTORY_DLSS=1`: DLSS Super Resolution does the title's FidelityFX upscaling
   (its `ffxDispatch`), from the same colour, depth, motion vectors, exposure and
@@ -12,7 +12,7 @@ Two engine switches, both off when unset:
   and motion vectors of the last upscaling submitted before the present.
 
 Nothing NVIDIA ships is in this repository. The library is loaded at run time
-from the configured folder. In automatic mode, unavailable NVIDIA features fall back independently to the corresponding AMD provider where available. If neither can run, retain the native game path and ordinary presents rather than reporting a generated frame.
+from the configured folder. In automatic mode, unavailable NVIDIA features fall back independently to the corresponding AMD provider where available. If neither can initialize, retain the native game path and ordinary presents. During play, fallback to the game's FidelityFX dispatch still requires a supported context and size; an unsupported dispatch is not treated as success.
 
 ## Setup
 
@@ -46,9 +46,11 @@ from the configured folder. In automatic mode, unavailable NVIDIA features fall 
      generation off, letting the swap chain go and calling `slShutdown`
      (`VICTORY_CHECK_TEARDOWN=0`: not; the process then fails fast at its
      exit, code 0xC0000409, which some shells show as 9).
-   - `VICTORY_STREAMLINE_PRESENT=1` with `--present`: DLSS alone, 120
-     upscalings with a present after each through Streamline's proxy of our
-     swap chain (no "presentCommon() was not observed" may follow).
+   - `--present` with SR ready and FG not ready exercises the SR-only path:
+     120 test upscalings, each followed by a successful Present. Set
+     `VICTORY_STREAMLINE_PRESENT=1` to select this probe even on an FG-capable
+     device. The switch is not required in the game. Check the printed count
+     and that the proxy was used; exit status alone is not a pass.
 
 Windows 10 2004 or later, a GeForce RTX GPU (frame generation: RTX 40 or
 later), hardware-accelerated GPU scheduling on (frame generation needs it).
@@ -167,11 +169,11 @@ generation off across such a change. When the presented size or format
 changes, frame generation is switched off before the swap chain's buffers are
 made again, and on again at the next present with an upscaling.
 
-**Frame generation alone** (`VICTORY_FRAMEGEN=1` without `VICTORY_DLSS=1`)
-leaves the upscaling to the title's own FidelityFX, which is made for the
-Series S sizes only (1280x720 or 1920x1080 in, 1920x1080 out): at a 1440p
-output its upscaler is not made (an error in the log says so) and the title
-fails at its first upscaling. Use both switches there.
+**Frame generation without a host upscaler.** The game's FidelityFX path can
+supply Series S inputs at supported sizes. The current launcher keeps the
+original Series X renderer when no host upscaler is available; frame generation
+cannot run until fresh compatible inputs are submitted. The historical 1440p
+failure is not a recommendation to force either backend.
 
 ## Log lines
 
@@ -206,7 +208,7 @@ with one, … presents with frame generation on had none; … interface composit
 draws into a presented texture (… after a copy in their list), … draws of other
 pipelines into one`.
 
-## The first run with frame generation in the title
+## Historical first run with frame generation in the title
 
 Switches: `VICTORY_DLSS=1 VICTORY_DLSS_MODE=quality VICTORY_FRAMEGEN=1
 VICTORY_THIN=1 VICTORY_NATIVE_1440P=1`, Series X (the launcher: `-FrameGen`).
