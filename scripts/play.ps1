@@ -1,19 +1,16 @@
 ﻿# 使用 play 启动游戏：scripts\play.ps1 -Exe "自己的游戏入口路径"
-# -SeriesS 指定 Series S；-Safe 关闭四项优化；-RayTracing 为本次启动开启 BVH 光追。
+# -SeriesS 指定 Series S；-RayTracing 为本次启动开启 BVH 光追。
+# -Test 使用普通启动设置并请求 FSR 2×；正式默认不启用插帧。
 # -Build 可选 diag（默认）或 release；-More @{VICTORY_PANEL='1'} 可传入其他设置。
 param(
     [Parameter(Mandatory)][string]$Exe,
     [switch]$SeriesS,
-    [switch]$Safe,
     [switch]$RayTracing,
+    [switch]$Test,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{}
 )
 $settings = @{}
-if ($Safe) {
-    $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'
-    $settings.VICTORY_THIN = '0'; $settings.VICTORY_UPLOAD_AHEAD = '0'
-}
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
@@ -33,6 +30,7 @@ try {
     $Exe = Resolve-LaunchFile $Exe '无法访问游戏入口，请检查 -Exe 路径'
     $launch = @('play', $Exe)
     if ($SeriesS) { $launch += '--series-s' }
+    if ($Test) { $launch += @('--framegen', '2', '--fg-type', 'fsr') }
     foreach ($k in $settings.Keys) { $launch += @('--set', "$k=$($settings[$k])") }
     Push-Location -LiteralPath (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
     try {
