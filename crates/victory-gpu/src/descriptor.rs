@@ -1585,7 +1585,7 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        record(handle, View::Placed(false, resource, desc));
+        record(handle, placed_view(false, resource, desc));
     }
 }
 
@@ -1596,8 +1596,53 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        record(handle, View::Placed(true, resource, desc));
+        record(handle, placed_view(true, resource, desc));
     }
+}
+
+/// Intern only the active member of the native descriptor union. Stack
+/// padding in a placed view otherwise makes a new shape that cannot die
+/// with any resource object. The address and all Xbox extension words are
+/// outside the native descriptor (words 0..10) and never change here.
+fn clear_placed_view_padding(unordered: bool, desc: &mut [u32; 16]) {
+    // First word *after* the active D3D12 SRV or UAV member, in the
+    // title layout used by host::{srv_desc,uav_desc}. Unknown dimensions
+    // are opaque; do not interpret even their header padding.
+    let end = match (unordered, desc[1]) {
+        (false, 1) => 9, // Buffer
+        (false, 2 | 8 | 9) => 7, // Texture1D, Texture3D, TextureCube
+        (false, 3 | 10) => 9, // Texture1DArray, TextureCubeArray
+        (false, 4) => 8, // Texture2D
+        (false, 5) => 10, // Texture2DArray
+        (false, 6) => 5, // Texture2DMS (keep its reserved word)
+        (false, 7 | 11) => 6, // Texture2DMSArray, RaytracingAccelerationStructure
+        (true, 1) => 9, // Buffer (including the counter offset and flags)
+        (true, 2 | 6) => 3, // Texture1D, Texture2DMS (keep its reserved word)
+        (true, 3 | 8) => 5, // Texture1DArray, Texture3D
+        (true, 4 | 7) => 4, // Texture2D, Texture2DMSArray
+        (true, 5) => 6, // Texture2DArray
+        _ => return,
+    };
+    if !unordered {
+        // The SRV's component mapping is word 2; word 3 aligns the union.
+        desc[3] = 0;
+    }
+    desc[end..10].fill(0);
+}
+
+fn normalize_placed_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_NORMAL").is_none_or(|v| v != "0"))
+}
+
+fn placed_view(unordered: bool, resource: [u32; 14], mut desc: [u32; 16]) -> View {
+    let resource = if normalize_placed_views() {
+        clear_placed_view_padding(unordered, &mut desc);
+        crate::resource::placed_resource_key(resource)
+    } else {
+        resource
+    };
+    View::Placed(unordered, resource, desc)
 }
 
 /// Device method.
@@ -1988,7 +2033,10 @@ mod tests {
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;
         // A resource description and a view no other test uses.
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        let mut resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        // No padding in the fixture; use an opaque view dimension.
+        resource[1] = 0;
+        resource[13] = 0;
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
@@ -2027,6 +2075,57 @@ mod tests {
         assert_eq!(words(at), words(other.as_ptr() as u64));
         create_cbv(null, &[0x140, 6, 512, 0], other.as_ptr() as u64);
         assert_ne!(words(at), words(other.as_ptr() as u64));
+    }
+
+    #[test]
+    fn placed_view_padding_is_not_a_shape_but_live_words_are() {
+        if !normalize_placed_views() {
+            return;
+        }
+        let mut slots = [0u64; 8];
+        let a = slots.as_mut_ptr() as u64;
+        let b = a + 32;
+        let null = std::ptr::null();
+        let r = [3, 0, 0, 0, 782, 0, 131, 0x0006_0002, 28, 1, 0, 0x105, 0, 0];
+        let mut srv = [28, 4, 0x1688, 0, 2, 4, 1, 1, 0, 0, 0x1220_0000, 8, 5, 6, 7, 8];
+        create_placed_srv(null, &r, &srv, a);
+        assert_eq!(view(a), Some(View::Placed(false, r, srv)));
+        let words = record_at(a);
+        let mut variant = r;
+        variant[1] = 1;
+        let resource_padding_ignored = crate::resource::placed_resource_key(variant) == r;
+        for n in 1..256 {
+            if resource_padding_ignored {
+                (variant[1], variant[13]) = (n, !n);
+            } else {
+                variant = r;
+            }
+            (srv[3], srv[8], srv[9]) = (n, !n, n + 17);
+            create_placed_srv(null, &variant, &srv, b);
+            assert_eq!(record_at(b), words, "padding cannot create another record");
+        }
+        for word in [0, 1, 2, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15] {
+            let mut changed = srv;
+            changed[word] ^= 1;
+            create_placed_srv(null, &r, &changed, b);
+            assert_ne!(record_at(b), words, "live SRV word {word}");
+        }
+        let buffer = [1, 0, 0, 0, 4096, 0, 1, 0x0001_0001, 0, 1, 0, 1, 4, 0];
+        let mut uav = [0, 1, 4, 0, 24, 16, 4096, 0, 0, 0, 0x2210_0000, 8, 5, 6, 7, 8];
+        create_placed_uav(null, &buffer, &uav, a);
+        assert_eq!(view(a), Some(View::Placed(true, buffer, uav)), "no address or width folding");
+        uav[9] = u32::MAX;
+        create_placed_uav(null, &buffer, &uav, b);
+        assert_eq!(record_at(a), record_at(b));
+        uav[6] += 4096;
+        create_placed_uav(null, &buffer, &uav, b);
+        assert_ne!(record_at(a), record_at(b), "the UAV counter offset is live");
+
+        let mut opaque = [0x1234; 16];
+        let before = opaque;
+        clear_placed_view_padding(false, &mut opaque);
+        clear_placed_view_padding(true, &mut opaque);
+        assert_eq!(opaque, before);
     }
 
     /// A released resource's views go stale; the same view of a new
