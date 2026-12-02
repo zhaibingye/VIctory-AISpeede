@@ -15,9 +15,7 @@
 //! that long over one submission), and by then no list names it (the owners' rule, as for allocations of their own): a
 //! texture's piece comes back when the last reference to the host texture
 //! goes (an object of ours the texture holds says so), a staging buffer's
-//! when the last list that recorded its copy is reset. A staging piece used
-//! only by a single ahead copy can skip the time guard if that copy's fence
-//! confirmed completion. Even then it is not free until its last owner goes.
+//! when the last list that recorded its copy is reset.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
@@ -778,68 +776,26 @@ fn where_the_card_reads(heap: &ID3D12Heap, texture: &ID3D12Resource, piece: Piec
 }
 
 /// Textures made in the last second ([`fresh`]), and when.
+#[cfg(feature = "diagnostics")]
 static RECENT: Mutex<VecDeque<(usize, u64)>> = Mutex::new(VecDeque::new());
 
 /// Whether `texture` was made in a block in the last second.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn fresh(texture: &ID3D12Resource) -> bool {
     let raw = texture.as_raw() as usize;
     let since = now().saturating_sub(1000);
     RECENT.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().take_while(|r| r.1 >= since).any(|r| r.0 == raw)
 }
 
+#[cfg(feature = "diagnostics")]
 fn made_now(texture: &ID3D12Resource) {
     let now = now();
     let raw = texture.as_raw() as usize;
-    {
-        let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
-        while recent.front().is_some_and(|r| r.1 + 1000 < now) {
-            recent.pop_front();
-        }
-        recent.push_back((raw, now));
+    let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    while recent.front().is_some_and(|r| r.1 + 1000 < now) {
+        recent.pop_front();
     }
-    if !crate::descriptor::host::show_new_later() {
-        return;
-    }
-    let begun = crate::host::submissions().0;
-    NEWEST_BEGUN.fetch_max(begun, Ordering::Relaxed);
-    let mut unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let finished = crate::host::submissions().1;
-    // Those every submission begun before them has left behind are no
-    // one's concern any more (and a raw pointer may come again).
-    unseen.retain(|_, b| *b > finished);
-    unseen.insert(raw, begun);
-}
-
-/// Pooled textures made while submissions begun before them may still run:
-/// the submissions begun when each was made (with
-/// `crate::descriptor::host::show_new_later` only). Ported from
-/// Belobug/VIctory-Belobug-AMD 4cd2d13.
-static UNSEEN: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, u64>>> = std::sync::LazyLock::new(Default::default);
-/// The newest of those numbers (nothing to look up once it has finished).
-static NEWEST_BEGUN: AtomicU64 = AtomicU64::new(0);
-
-/// Whether a texture was made in a block while a submission begun before
-/// it may still run ([`begun_before`]).
-fn any_unseen() -> bool {
-    NEWEST_BEGUN.load(Ordering::Relaxed) > crate::host::submissions().1
-}
-
-/// The submissions begun when `texture` was made in a block, if one of
-/// those may still be on the card: lists already sent then must not find it
-/// in a slot they read by index (`crate::descriptor::host::show_new_later`).
-/// Every device loss with the pool in the report of
-/// Belobug/VIctory-Belobug-AMD (runs n08, n11, n15, steps-ab2, start-3 and a
-/// user's play-1125-2107) was a page fault at the first byte of a texture
-/// made that very millisecond, its title slot changed "at once" while lists
-/// sent before it read that slot by index.
-pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
-    if !any_unseen() {
-        return None;
-    }
-    let finished = crate::host::submissions().1;
-    let raw = texture.as_raw() as usize;
-    let unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
-    unseen.get(&raw).copied().filter(|&begun| begun > finished)
+    recent.push_back((raw, now));
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
@@ -944,6 +900,7 @@ pub(crate) unsafe fn texture(
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
             give_back_with(&made, piece);
+            #[cfg(feature = "diagnostics")]
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {

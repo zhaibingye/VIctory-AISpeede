@@ -68,8 +68,7 @@ struct Job {
     /// The submission that copies it.
     flown: u64,
     ms: u64,
-    causes: [u64; 4],
-    phase: usize,
+    causes: [u64; 3],
 }
 
 /// Read-back buffers not in use.
@@ -199,8 +198,6 @@ pub(crate) fn sent(taken: Taken, flown: u64, frame: u64) {
         flown,
         ms: crate::host::now_ms(),
         causes: crate::descriptor::host::pop_causes(),
-        phase: usize::from(crate::ab::pick("VICTORY_KEEP_SHOWN").unwrap_or(false))
-            + 2 * usize::from(crate::ab::pick("VICTORY_UPLOAD_AHEAD").unwrap_or(false)),
     };
     let _ = to.send(job);
 }
@@ -220,8 +217,7 @@ struct Seen {
 struct Picture {
     frame: u64,
     ms: u64,
-    causes: [u64; 4],
-    phase: usize,
+    causes: [u64; 3],
     rgb: Vec<u8>,
     half: Vec<[i16; 3]>,
     /// Per block: how much it differs from the frame before.
@@ -313,7 +309,7 @@ fn save(p: &mut Picture) {
 fn watch(from: &mpsc::Receiver<Job>) {
     let all = std::env::var_os("VICTORY_POP_ALL").is_some_and(|v| v == "1");
     let mut last: VecDeque<Picture> = VecDeque::new();
-    let mut seen: [Seen; 4] = Default::default();
+    let mut seen = Seen::default();
     let mut told = crate::host::now_ms();
     let mut sets = 0;
     while let Ok(job) = from.recv() {
@@ -341,9 +337,9 @@ fn watch(from: &mpsc::Receiver<Job>) {
             last.clear();
         }
         let changed = last.back().map(|p| differ(&p.rgb, &rgb)).unwrap_or_default();
-        let (frame, ms, causes, phase) = (job.frame, job.ms, job.causes, job.phase);
+        let (frame, ms, causes) = (job.frame, job.ms, job.causes);
         let half = half(&rgb);
-        last.push_back(Picture { frame, ms, causes, phase, rgb, half, changed, saved: false });
+        last.push_back(Picture { frame, ms, causes, rgb, half, changed, saved: false });
         if all && let Some(p) = last.back_mut() {
             save(p);
         }
@@ -352,19 +348,18 @@ fn watch(from: &mpsc::Receiver<Job>) {
         }
         if let [first, before, now, after] = last.make_contiguous() {
             let (blips, steps) = judge(&before.rgb, &now.rgb, &after.rgb, &before.changed);
-            let side = &mut seen[now.phase];
-            side.frames += 1;
-            side.blips += blips as u64;
-            side.blip_frames += u64::from(blips > 0);
-            side.still += u64::from(steps.is_some());
-            side.steps += steps.unwrap_or(0) as u64;
+            seen.frames += 1;
+            seen.blips += blips as u64;
+            seen.blip_frames += u64::from(blips > 0);
+            seen.still += u64::from(steps.is_some());
+            seen.steps += steps.unwrap_or(0) as u64;
             let lone = lone(&before.half, &now.half, &after.half);
-            side.lone += lone.len() as u64;
-            side.lone_frames += u64::from(!lone.is_empty());
+            seen.lone += lone.len() as u64;
+            seen.lone_frames += u64::from(!lone.is_empty());
             if blips > 0 || lone.len() > 1 || steps.is_some_and(|s| s > 0) {
                 let since: Vec<u64> = now.causes.iter().zip(&first.causes).map(|(a, b)| a.saturating_sub(*b)).collect();
                 tracing::info!(
-                    "pop watch: frame {} at {:.2} s: {blips} blips, {steps:?} steps, lone blocks {lone:?}; in the two frames before it [made null for another texture, kept, neutral, stale] {since:?}",
+                    "pop watch: frame {} at {:.2} s: {blips} blips, {steps:?} steps, lone blocks {lone:?}; in the two frames before it [made null for another texture, kept, stale] {since:?}",
                     now.frame,
                     now.ms as f64 / 1e3
                 );
@@ -378,18 +373,16 @@ fn watch(from: &mpsc::Receiver<Job>) {
         }
         if crate::host::now_ms().saturating_sub(told) > 5000 {
             told = crate::host::now_ms();
-            for (n, s) in seen.iter().enumerate().filter(|(_, s)| s.frames > 0) {
+            if seen.frames > 0 {
                 tracing::info!(
-                    "pop watch, since the start, A/B VICTORY_KEEP_SHOWN {} VICTORY_UPLOAD_AHEAD {}: {} frames, blips in {} of them ({} blocks of 16x16), {} frames whose picture stood still with {} blocks stepped, lone blocks in {} frames ({} blocks)",
-                    n & 1,
-                    n >> 1,
-                    s.frames,
-                    s.blip_frames,
-                    s.blips,
-                    s.still,
-                    s.steps,
-                    s.lone_frames,
-                    s.lone
+                    "pop watch, since the start: {} frames, blips in {} of them ({} blocks of 16x16), {} frames whose picture stood still with {} blocks stepped, lone blocks in {} frames ({} blocks)",
+                    seen.frames,
+                    seen.blip_frames,
+                    seen.blips,
+                    seen.still,
+                    seen.steps,
+                    seen.lone_frames,
+                    seen.lone
                 );
             }
         }

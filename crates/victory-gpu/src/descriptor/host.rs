@@ -312,25 +312,14 @@ pub(crate) fn first_viewed(start: u64) -> Option<u32> {
         .min()
 }
 
-/// Levels on demand (`crate::tiles`): where the placed textures start
-/// whose first level with memory changed since a texture pass last took
-/// them ([`HostHeap::texture_views_remade`]).
-static RESHOWN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Placed textures whose host copy grew to include more mips. Their
+/// views are remade only after the list that uploaded those mips runs.
+static GROWN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
-/// The first level with memory of the placed texture at `start` changed:
-/// its slots are made again at the next texture pass.
-pub(crate) fn levels_changed(start: u64) {
-    RESHOWN.lock().unwrap_or_else(|e| e.into_inner()).push(start);
-}
-
-/// [`levels_changed`] once the submissions begun so far (that of the list
-/// whose step calls this among them) have run.
-pub(crate) fn levels_changed_after(start: u64) {
+pub(crate) fn texture_grown_after(start: u64) {
     let after = crate::host::submissions().0;
-    RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner()).push((after, start));
+    GROWN.lock().unwrap_or_else(|e| e.into_inner()).push((after, start));
 }
-
-static RESHOWN_AFTER: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
 /// Slots that show a placed texture from another level than the title's view
 /// in them says now, and are made from that view when the upload it needs
@@ -346,8 +335,8 @@ struct Flip {
     key: u64,
 }
 
-/// What a texture slot showed before its last write: its record (0: null or
-/// the neutral texture), when (ms), and the submissions begun and finished.
+/// What a texture slot showed before its last write: its record (0: null),
+/// when (ms), and the submissions begun and finished.
 #[cfg(feature = "diagnostics")]
 static BEFORE: Mutex<std::collections::BTreeMap<u32, (u64, u64, (u64, u64), &'static str)>> =
     Mutex::new(std::collections::BTreeMap::new());
@@ -413,24 +402,6 @@ fn record_key(handle: u64) -> u64 {
     // SAFETY: the handle is a descriptor slot in title memory.
     let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
     if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(i) } else { 0 }
-}
-
-/// Levels on demand (`crate::tiles`): where the placed textures start
-/// whose last upload left a held level without tiles (the card had no
-/// room, or no heap could be had), and when (`crate::host::moment`). A
-/// texture pass makes their slots due again once the card has room
-/// ([`HostHeap::texture_slots_waiting`]).
-static WAITING: Mutex<std::collections::BTreeMap<u64, u64>> = Mutex::new(std::collections::BTreeMap::new());
-
-/// The last upload of the placed texture at `start` left a held level
-/// without tiles. A texture picked by index is uploaded once and then
-/// only when its memory is found changed, and its staging buffer goes
-/// with the upload: without this the level stayed empty (the texture
-/// blurred, or black if no level had tiles) for as long as the title left
-/// its memory alone, where a texture refused for want of room is tried
-/// again.
-pub(crate) fn levels_waiting(start: u64) {
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).insert(start, crate::host::moment());
 }
 
 /// Placed textures (by the start of their memory) filled while the runtime
@@ -685,26 +656,13 @@ impl Spans {
 /// pass last took the ranges ([`page_written`]). Kept apart from
 /// [`REMAPPED`] so that what such writes do is counted by itself.
 static PAGE_WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-/// Physical-page writes retained specifically for one-shot decoration/ped
-/// texture bakes when `VICTORY_PAGE_WRITES` bit 2 is off (the default): normal
-/// frames stay free of queue flooding while every bake still sees freshly
-/// DirectStorage-streamed texture bytes immediately instead of waiting on
-/// `RECHECK_FRAMES`.
+/// Physical-page writes retained for one-shot bakes. Ordinary frames do
+/// not requeue already uploaded textures touched by these writes.
 static BAKE_PAGE_WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
-/// Since the start: such ranges kept for a pass; ranges dropped because no
-/// pass took them; slots of placed textures that held bytes of them when a
-/// pass took them; of those, the slots whose texture had been uploaded
-/// before the write (out of the queue, or in it after an upload): they are
-/// the ones that kept the bytes from before, and the ones made due when
-/// `VICTORY_PAGE_WRITES` asks for it.
-pub(crate) static PAGE_WRITES: [std::sync::atomic::AtomicU64; 4] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-
-/// Frames from the pass that takes a written range to the look at its
-/// slots: the levels of one texture arrive in a few requests, and a look
-/// two frames on takes those of the next frame with it.
-const PAGE_WRITE_AFTER: u64 = 2;
+/// Since the start: ranges kept, ranges dropped, texture slots overlapping
+/// those ranges, and overlapping slots whose textures had been uploaded.
+pub(crate) static PAGE_WRITES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// The bytes of a write the guards do not see are in title memory `[at,
 /// at + len)`: the placed textures there changed with no descriptor
@@ -1596,7 +1554,7 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let before = BEFORE.lock().unwrap_or_else(|e| e.into_inner()).get(&index).copied();
         if let Some((was, at, (started, finished), by)) = before {
             let what = match view_at(was as u32, (was >> 32) as u32) {
-                _ if was == 0 => "nothing (or the neutral texture)".into(),
+                _ if was == 0 => "nothing".into(),
                 None => "a view that is gone".into(),
                 Some(view) => format!("{view:?}").chars().take(160).collect::<String>(),
             };
@@ -2352,38 +2310,24 @@ impl HostHeap {
         slots.len()
     }
 
-    /// Takes the ranges of title memory written behind the guards' back
-    /// since the last call ([`page_written`]) and finds the slots whose
-    /// placed texture holds bytes of them ([`Spans::slots_holding`]). A
-    /// slot whose texture was uploaded before the write shows the bytes
-    /// from before: with `VICTORY_PAGE_WRITES` (`crate::watch::page_writes`,
-    /// bit 2) it is due again [`PAGE_WRITE_AFTER`] frames on, as memory
-    /// mapped under it would make it ([`HostHeap::texture_slots_remapped`]);
-    /// its host copy exists, so the upload needs no room on the card. A
-    /// slot still waiting for its first upload is left as it is: that
-    /// upload takes the bytes that are there by then. Slots tables read
-    /// are left to their draws. Counted either way; returns how many slots
-    /// it made due.
-    fn texture_slots_page_written(&self, frame: u64) -> usize {
+    /// Retains physical-page writes for the next bake without requeuing
+    /// already uploaded textures in the regular pass.
+    fn texture_slots_page_written(&self, frame: u64) {
         let ranges = std::mem::take(&mut *PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
         if ranges.is_empty() {
-            return 0;
+            return;
         }
-        let due = crate::watch::page_writes() & 2 != 0;
-        let made_due = self.slots_written_under(&ranges, frame, due)[2];
-        if !due {
-            let mut kept = BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-            kept.extend(ranges);
-            if kept.len() > 256 {
-                join(&mut kept);
-                const MOST: usize = 1 << 14;
-                if kept.len() > MOST {
-                    let drop_n = kept.len() - MOST;
-                    kept.drain(..drop_n);
-                }
+        self.slots_written_under(&ranges, frame, false);
+        let mut kept = BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        kept.extend(ranges);
+        if kept.len() > 256 {
+            join(&mut kept);
+            const MOST: usize = 1 << 14;
+            if kept.len() > MOST {
+                let drop_n = kept.len() - MOST;
+                kept.drain(..drop_n);
             }
         }
-        made_due
     }
 
     /// Wakes uploaded placed-texture slots touched by recent physical-page
@@ -2395,28 +2339,12 @@ impl HostHeap {
             return 0;
         }
         join(&mut ranges);
-        let mut slots: Vec<u32> = {
-            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            ranges.iter().flat_map(|&(start, end)| placed.slots_holding(start, end)).collect()
-        };
-        if slots.is_empty() {
-            return 0;
-        }
-        slots.sort_unstable();
-        slots.dedup();
-        slots.retain(|&slot| !self.tabled_lately(slot, frame));
-        let mut textures = self.queue(super::queue_site::MADE_DUE);
-        slots.retain(|slot| textures.slots.get(slot).is_none_or(|w| w.mapped > 0 || w.checked.2 != 0));
-        for &slot in &slots {
-            textures.changed(slot, frame, frame);
-        }
-        slots.len()
+        self.slots_written_under(&ranges, frame, true)[1]
     }
 
-    /// [`HostHeap::texture_slots_page_written`] for `ranges` (start, end):
-    /// the slots that held bytes of them, those of them uploaded before,
-    /// and those made due (the latter, if `due`).
-    fn slots_written_under(&self, ranges: &[(u64, u64)], frame: u64, due: bool) -> [usize; 3] {
+    /// Counts affected slots and previous uploads. Only a bake needs the
+    /// uploaded slots back in the queue, due immediately.
+    fn slots_written_under(&self, ranges: &[(u64, u64)], frame: u64, bake: bool) -> [usize; 2] {
         use std::sync::atomic::Ordering::Relaxed;
         let mut slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
@@ -2430,15 +2358,15 @@ impl HostHeap {
         // Uploaded before: out of the queue, or in it after an upload (in
         // part, or whole and being looked at again).
         slots.retain(|slot| textures.slots.get(slot).is_none_or(|w| w.mapped > 0 || w.checked.2 != 0));
-        PAGE_WRITES[2].fetch_add(held as u64, Relaxed);
-        PAGE_WRITES[3].fetch_add(slots.len() as u64, Relaxed);
-        if !due {
-            return [held, slots.len(), 0];
+        if bake {
+            for &slot in &slots {
+                textures.changed(slot, frame, frame);
+            }
+        } else {
+            PAGE_WRITES[2].fetch_add(held as u64, Relaxed);
+            PAGE_WRITES[3].fetch_add(slots.len() as u64, Relaxed);
         }
-        for &slot in &slots {
-            textures.changed(slot, frame, frame + PAGE_WRITE_AFTER);
-        }
-        [held, slots.len(), slots.len()]
+        [held, slots.len()]
     }
 
     /// Whether host slot `index` is made from the very record the title
@@ -2467,87 +2395,27 @@ impl HostHeap {
         self.made.get(index) == Some(key) && self.kept_in(index).is_some()
     }
 
-    /// Levels on demand (`crate::tiles`): makes again the host slots of the
-    /// placed textures whose first level with memory changed since the
-    /// last call ([`levels_changed`]), each from the view it was made
-    /// from, so that it shows the texture from that level ([`make`]). Only
-    /// slots that are made; a slot draws read through a table is made by
-    /// its draw. Returns how many it made.
-    /// shortcut: the starts are kept in one place for all heaps; the heap
-    /// whose pass runs first takes them (a title has one view heap).
-    /// Levels on demand (`crate::tiles`): the card has room, so the slots
-    /// of up to [`Self::WAITING_A_PASS`] placed textures whose upload left
-    /// a held level without tiles at least a second ago
-    /// ([`levels_waiting`]) are due again from the next frame, as memory
-    /// mapped under them would make them
-    /// ([`HostHeap::texture_slots_remapped`]): the upload then gives the
-    /// level its tiles. To be called only while the card has room: without
-    /// it the upload would give nothing again. Slots tables read are left
-    /// to their draws (`texture.rs` `upload` asks again for those). Returns
-    /// how many slots it made due.
-    /// shortcut: kept in one place for all heaps, as the starts below.
-    pub(crate) fn texture_slots_waiting(&self, frame: u64) -> usize {
-        if self.sampler {
-            return 0;
-        }
-        let starts: Vec<u64> = {
-            let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-            if waiting.is_empty() {
-                return 0;
-            }
-            let starts: Vec<u64> = waiting
-                .iter()
-                .filter(|&(_, &since)| crate::host::long_ago(since, 1000, 2))
-                .map(|(&start, _)| start)
-                .take(Self::WAITING_A_PASS)
-                .collect();
-            for start in &starts {
-                waiting.remove(start);
-            }
-            starts
-        };
-        if starts.is_empty() {
-            return 0;
-        }
-        let mut slots: Vec<u32> = {
-            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
-        };
-        slots.sort_unstable();
-        slots.dedup();
-        slots.retain(|&slot| !self.tabled_lately(slot, frame));
-        let mut textures = self.queue(super::queue_site::MADE_DUE);
-        for &slot in &slots {
-            textures.changed(slot, frame, frame + 1);
-        }
-        crate::tiles::STATS[10].fetch_add(slots.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        slots.len()
-    }
-
-    /// Textures a pass asks again for their levels
-    /// ([`HostHeap::texture_slots_waiting`]): the first ones given tiles
-    /// may take the room the others were asked for, and an upload that
-    /// gives nothing is a whole texture staged and copied for nothing.
-    const WAITING_A_PASS: usize = 128;
-
+    /// Remakes published views of grown host copies after the upload runs.
+    /// The first pass to drain the entries owns them (the title uses one view heap).
     pub(crate) fn texture_views_remade(&self) -> usize {
         if self.sampler {
             return 0;
         }
-        {
-            let mut after = RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner());
-            if !after.is_empty() {
-                let finished = crate::host::submissions().1;
-                let mut now = RESHOWN.lock().unwrap_or_else(|e| e.into_inner());
-                after.retain(|&(at, start)| {
-                    if at <= finished {
-                        now.push(start);
-                    }
-                    at > finished
-                });
+        let starts = {
+            let mut grown = GROWN.lock().unwrap_or_else(|e| e.into_inner());
+            if grown.is_empty() {
+                return 0;
             }
-        }
-        let starts = std::mem::take(&mut *RESHOWN.lock().unwrap_or_else(|e| e.into_inner()));
+            let finished = crate::host::submissions().1;
+            let mut starts = Vec::new();
+            grown.retain(|&(after, start)| {
+                if after <= finished {
+                    starts.push(start);
+                }
+                after > finished
+            });
+            starts
+        };
         if starts.is_empty() {
             return 0;
         }
@@ -2688,8 +2556,8 @@ impl HostHeap {
                 return true;
             }
         }
-        let after = RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner());
-        after.iter().any(|&(at, _)| at > finished)
+        let grown = GROWN.lock().unwrap_or_else(|e| e.into_inner());
+        grown.iter().any(|&(at, _)| at > finished)
     }
 
     /// Drains deferred flips still sitting in unsubmitted command lists for
@@ -4744,32 +4612,6 @@ fn make_twinned(
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
-                // Levels on demand (`crate::tiles`): a texture made level by
-                // level is shown from the first level that is the title's
-                // and has memory, if the title's view starts before it (a
-                // level without memory reads zeros: a black texture). The
-                // title's own view mostly starts there already.
-                if let Some(first) = crate::resource::first_shown(resource)
-                    && first > 0
-                {
-                    // SAFETY: a live resource.
-                    let own = unsafe { texture.GetDesc() };
-                    // The texture's own view (the title gave none): all of it.
-                    let whole = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                        Format: own.Format,
-                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                        Shader4ComponentMapping: 5768,
-                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                            Texture2D: D3D12_TEX2D_SRV {
-                                MostDetailedMip: 0,
-                                MipLevels: u32::MAX,
-                                PlaneSlice: 0,
-                                ResourceMinLODClamp: 0.0,
-                            },
-                        },
-                    };
-                    crate::tiles::show_from(desc.get_or_insert(whole), first, u32::from(own.MipLevels));
-                }
                 if copy.base > 0
                     && let Some(desc) = &mut desc
                 {
@@ -5015,8 +4857,8 @@ fn kin(old: &View, new: &View) -> Kin {
 
 /// Whether a slot that is written with a view of another texture goes on
 /// showing the one it shows until the new one is made and its upload has run
-/// (`VICTORY_KEEP_SHOWN`): 0: never, it reads as zeros, then as the neutral
-/// texture; 1: one of the same kind in another place or size; 2: any of the
+/// (`VICTORY_KEEP_SHOWN`): 0: never; 1: one of the same kind in another
+/// place or size; 2: any of the
 /// same dimension.
 fn keep_shown() -> u8 {
     #[cfg(feature = "diagnostics")]
@@ -5056,15 +4898,14 @@ fn rewritten(kin: Kin, kept: bool) {
 }
 
 /// For `crate::popwatch`, since the start: slots made null as they were
-/// written with another texture, such that kept the old one, slots given the
-/// retired neutral stand-in (always zero), slots made null as their memory
-/// was another's.
+/// written with another texture, slots that kept the old one, and slots
+/// made null as their memory was another's.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn pop_causes() -> [u64; 4] {
+pub(crate) fn pop_causes() -> [u64; 3] {
     use std::sync::atomic::Ordering::Relaxed;
     let all: u64 = REWRITTEN[..4].iter().map(|n| n.load(Relaxed)).sum();
     let kept = REWRITTEN[4].load(Relaxed);
-    [all.saturating_sub(kept), kept, 0, STALE[0].load(Relaxed)]
+    [all.saturating_sub(kept), kept, STALE[0].load(Relaxed)]
 }
 
 /// Whether a slot already made from its record is told so without the lock
@@ -5569,7 +5410,7 @@ mod tests {
         assert_eq!(dimension(Some(6)), D3D12_UAV_DIMENSION_TEXTURE2D);
     }
 
-    /// What the texture code asks of the spans (levels on demand): where
+    /// What the texture code asks of the spans: where
     /// the next texture starts inside a span, the lowest level a view of a
     /// texture shows, and a texture's slots.
     #[test]
@@ -6228,11 +6069,10 @@ mod tests {
     }
 
     /// A write behind the guards' back under a placed texture: a slot
-    /// waiting for its first upload is left alone, one uploaded before is
-    /// counted, and made due two frames on when that is asked for. (The
-    /// ranges are handed over here, not through the list all heaps share.)
+    /// waiting for its first upload is left alone; an uploaded one is
+    /// counted in the regular pass and made due immediately for a bake.
     #[test]
-    fn a_page_write_makes_an_uploaded_texture_slot_due_when_asked() {
+    fn a_page_write_makes_an_uploaded_texture_slot_due_for_a_bake() {
         let Some(heap) = HostHeap::new(false, 8) else {
             return; // no host GPU
         };
@@ -6245,20 +6085,20 @@ mod tests {
         assert!(heap.note_buffer(1, Some(&view), false).is_empty());
         let written = [(at, at + 0x1000)];
         // Waiting for its first upload: held, not uploaded, nothing done.
-        assert_eq!(heap.slots_written_under(&written, 50, true), [1, 0, 0]);
+        assert_eq!(heap.slots_written_under(&written, 50, true), [1, 0]);
         let (queued, write) = heap.texture_slots_due(u64::MAX, 8).0[0];
         assert_eq!(queued, 1);
         heap.texture_slot_done(1, write, None);
         assert_eq!(slots(u64::MAX), []);
         // Uploaded and out of the queue. Memory elsewhere: nothing.
-        assert_eq!(heap.slots_written_under(&[(at + 0x10_0000, at + 0x10_1000)], 60, true), [0, 0, 0]);
+        assert_eq!(heap.slots_written_under(&[(at + 0x10_0000, at + 0x10_1000)], 60, true), [0, 0]);
         // Under it, counted only: it stays out of the queue.
-        assert_eq!(heap.slots_written_under(&written, 60, false), [1, 1, 0]);
+        assert_eq!(heap.slots_written_under(&written, 60, false), [1, 1]);
         assert_eq!(slots(u64::MAX), []);
-        // Under it, asked for: due two frames on, not before.
-        assert_eq!(heap.slots_written_under(&written, 60, true), [1, 1, 1]);
-        assert_eq!(slots(61), []);
-        assert_eq!(slots(62), [1]);
+        // A bake needs the uploaded slot in this frame.
+        assert_eq!(heap.slots_written_under(&written, 60, true), [1, 1]);
+        assert_eq!(slots(59), []);
+        assert_eq!(slots(60), [1]);
     }
 
     /// `VICTORY_STALE_TEXTURES=0`: nothing is ever stale, and a view that

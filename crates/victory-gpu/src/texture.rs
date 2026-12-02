@@ -15,7 +15,6 @@
 //! (directly indexed views are not known per draw); plane 0 is uploaded
 //! (every mip and array slice), depth and stencil planes are not.
 
-pub(crate) mod ahead;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -364,10 +363,6 @@ pub(crate) fn alias(list: &HostList, placed: This) -> bool {
     }
     true
 }
-
-// Caller-only counter for the retired non-bake unlock experiment; remove
-// with its diagnostic reader in host.rs.
-pub(crate) static UNLOCKED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Since the last frame-rate line, exact refreshes (for a bake) that found
 /// the runtime remapping title memory ([`exact_unlocked`]): read whole
@@ -812,35 +807,13 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // that show that one are made again once this upload has run.
     if staging.first == staging.level0 && copy.grown.swap(false, Relaxed) {
         let start = staging.memory as u64;
-        list.defer_host(move || crate::descriptor::host::levels_changed_after(start));
+        list.defer_host(move || crate::descriptor::host::texture_grown_after(start));
     }
     let noted = staging.clone();
     // Once per submission however many of its lists sample the texture.
     list.defer_texture(staging);
     // Then what the list's copy puts in the host copy is known.
     list.defer_host(move || noted.note_held());
-}
-
-// Uninhabited bridge until the host drops its optional texture prelude.
-// This does not affect the prelude for resource states or depth twins.
-#[derive(Clone)]
-pub(crate) struct PreludeUpload {
-    pub(crate) copy: Arc<crate::resource::HostTexture>,
-    removed: std::convert::Infallible,
-}
-
-impl PreludeUpload {
-    pub(crate) fn staging(&self) -> Arc<Staging> {
-        match self.removed {}
-    }
-
-    pub(crate) fn finish_refresh(&self) -> Option<bool> {
-        match self.removed {}
-    }
-
-    pub(crate) fn record(&self, _list: &ID3D12GraphicsCommandList) {
-        match self.removed {}
-    }
 }
 
 fn record_upload(
@@ -1175,26 +1148,6 @@ impl Staging {
             }
             return size;
         }
-        // (A texture with pages in views the runtime keeps in its books
-        // alone, `VICTORY_SOFT_VIEWS`, has no memory to read in place: its
-        // bytes come from the pages, through the copy. `_mapped` is held: no
-        // view becomes one of those before the read in place below is done.)
-        if !crate::watch::soft_runs(start, size).is_empty() {
-            return with_title(self.memory, size, |tiled| {
-                let hash = digest(tiled);
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-                if last.hash == Some(hash) {
-                    return size;
-                }
-                last.hash = Some(hash);
-                found_blind(last);
-                self.detile(tiled);
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
-                size
-            });
-        }
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
@@ -1405,22 +1358,15 @@ pub(crate) fn is_staged(resource: This) -> bool {
 /// count, 13 us each. Of one at a title address, the runtime's views of
 /// physical pages answer where they cover the memory ([`all_there`]: one
 /// look, under a microsecond), as they do for placed textures
-/// ([`mapped_bytes`]). `VICTORY_STAGED_ASK_ALL=1`: Windows is asked of every
-/// texture, as before.
+/// ([`mapped_bytes`]).
 pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
-    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let s = {
         let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
         // Pin the same entry while asking about title memory; neither the
         // staging buffer nor its upload mapping is used or returned here.
         map.as_ref()?.get(&(resource as usize))?.clone()
     };
-    let whole = !ask
-        || if *ALL.get_or_init(|| std::env::var_os("VICTORY_STAGED_ASK_ALL").is_some_and(|v| v == "1")) {
-            committed(s.memory, s.read)
-        } else {
-            !crate::resource::at_title_address(resource) || all_there(s.memory, s.read)
-        };
+    let whole = !ask || !crate::resource::at_title_address(resource) || all_there(s.memory, s.read);
     Some((s.read as u64, whole))
 }
 
@@ -1444,70 +1390,21 @@ fn by_views() -> bool {
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
 /// unmapped until their pages arrive).
 pub(crate) fn committed(at: *const u8, len: usize) -> bool {
-    if crate::watch::soft().is_some() {
-        // Views the runtime keeps in its books alone (`VICTORY_SOFT_VIEWS`)
-        // are committed as far as the title goes, and stay as they are;
-        // Windows is asked about what lies between them.
-        let runs = crate::watch::soft_runs(at as usize, len);
-        if runs.is_empty() {
-            return committed_there(at, len);
-        }
-        let (mut from, end) = (at as usize, at as usize + len);
-        for (run, bytes) in runs {
-            if run > from && !committed_there(from as *const u8, run - from) {
-                return false;
-            }
-            from = run + bytes;
-        }
-        return from >= end || committed_there(from as *const u8, end - from);
-    }
-    // Memory the runtime mapped lazily is committed as far as the title
-    // goes: made real before Windows is asked.
-    crate::watch::materialize(at as usize, len);
-    committed_there(at, len)
+    len == 0 || readable(at as usize, len)
 }
 
-/// [`committed`], of memory the host has mapped or has not.
-fn committed_there(at: *const u8, len: usize) -> bool {
-    if by_query() {
-        return committed_by_query(at, len);
-    }
-    if len == 0 {
-        return true;
-    }
-    let (there, of) = readable(at as usize, len, true);
-    there == of
-}
-
-/// Whether the two questions above and below are put to `VirtualQuery`, as
-/// they were (`VICTORY_COMMITTED_QUERY=1`). `VirtualQuery` answers with the
-/// length of the run of pages in the same state, which it finds by walking
-/// the page tables to the run's end: 8.8 ms for one question in the title's
-/// 1.1 GB block (round 6). The pass over the heap's views asks three or
-/// more of them for every texture slot that is due, 3,000 slots a frame
-/// when the card has no room (run 75): that pass then ran 208-264 ms, and
-/// while it ran the submitting thread's write-watch askings waited behind
-/// the walks (run 76: 8-22 askings a frame of 6-21 ms each, 46-172 ms).
-fn by_query() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_COMMITTED_QUERY").is_some_and(|v| v == "1"))
-}
-
-/// Of the kernel's pages that hold `[at, at + len)` (`len > 0`): how many
-/// can be read, and how many there are; with `all`, it stops at the first
-/// that cannot. One question to the kernel for up to 256 pages at once
+/// Checks that the kernel's pages covering `[at, at + len)` are readable
+/// (`len > 0`), stopping at the first unreadable page. One question to the kernel for up to 256 pages at once
 /// (`QueryWorkingSetEx`: the state of each page asked about, no walk); a
 /// page not in the working set may still be there (never touched, or
 /// trimmed), and a one-byte read through the kernel says.
 /// A page that is committed and may not be read counts as not there, which
 /// is what the callers ask for: they read or write the memory next.
-fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
+fn readable(at: usize, len: usize) -> bool {
     use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const KERNEL_PAGE: usize = 4096;
     let (first, last) = (at / KERNEL_PAGE, at.saturating_add(len - 1) / KERNEL_PAGE);
-    let of = last - first + 1;
-    let mut there = 0;
     // SAFETY: plain data.
     let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
     let mut page = first;
@@ -1529,30 +1426,11 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
             // SAFETY: plain data the query filled in.
             let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
             let mut byte = [0u8];
-            if valid || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
-                there += 1;
-            } else if all {
-                return (there, of);
+            if !valid && !crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
+                return false;
             }
         }
         page += n;
-    }
-    (there, of)
-}
-
-fn committed_by_query(at: *const u8, len: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
-    let mut p = at as usize;
-    let end = p + len;
-    while p < end {
-        // SAFETY: plain data filled in by the query.
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size.
-        let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
-        if n == 0 || info.State != MEM_COMMIT {
-            return false;
-        }
-        p = info.BaseAddress as usize + info.RegionSize;
     }
     true
 }
@@ -1564,7 +1442,6 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
 /// answer is none without a look at the pages between (two queries for the
 /// slots whose texture is away, which are asked again and again).
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     if len == 0 {
         return 0;
     }
@@ -1582,47 +1459,17 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
         return 0;
     }
-    if !by_query() {
-        static BY_PAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *BY_PAGE.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BY_PAGE").is_some_and(|v| v == "1")) {
-            // By page, without the walk: whole pages, cut to the range.
-            let (there, _) = readable(start, len, false);
-            return (there as u64 * 4096).min(len as u64);
+    // One page checked per 64 KiB title mapping block. This estimates
+    // how much arrived, not whether every byte can be read by a CPU load.
+    const BLOCK: usize = 64 << 10;
+    let mut there = 0;
+    let mut block = start & !(BLOCK - 1);
+    while block < end {
+        let (lo, hi) = (block.max(start), block.saturating_add(BLOCK).min(end));
+        if readable(lo, 1) {
+            there += (hi - lo) as u64;
         }
-        // By 64 KiB block, one page asked of each: the title's memory is
-        // mapped in blocks of that size (the console's page), and the
-        // answer is a measure of how much of a texture has arrived, not a
-        // promise that every byte can be read (the upload reads through the
-        // kernel). By page, a texture half there cost a failed kernel read
-        // for each of its missing pages, every frame it stayed due: 1,663
-        // textures "uploaded in part" kept the pass over the heap's views at
-        // 90-160 ms a frame (run 81). `VICTORY_MAPPED_BY_PAGE=1`: by page.
-        const BLOCK: usize = 64 << 10;
-        let mut there = 0u64;
-        let mut block = start & !(BLOCK - 1);
-        while block < end {
-            let (lo, hi) = (block.max(start), block.saturating_add(BLOCK).min(end));
-            if readable(lo, 1, true).0 == 1 {
-                there += (hi - lo) as u64;
-            }
-            block = block.saturating_add(BLOCK);
-        }
-        return there;
-    }
-    let (mut p, mut there) = (start, 0u64);
-    while p < end {
-        // SAFETY: plain data filled in by the query.
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size.
-        let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
-        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
-        if n == 0 || next <= p {
-            break;
-        }
-        if info.State == MEM_COMMIT {
-            there += (next - p) as u64;
-        }
-        p = next;
+        block = block.saturating_add(BLOCK);
     }
     there
 }
