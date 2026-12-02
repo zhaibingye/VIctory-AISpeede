@@ -32,15 +32,9 @@ pub(crate) enum What {
     Alias = 6,
     /// A fault on block `a` that someone else had opened; b: nanoseconds.
     Open = 7,
+    // Keep existing IDs for readers of old captures; 8, 10 and 11 are retired.
     /// The instruction at `a` made the fault before (block `b`).
     Site = 9,
-    /// A store (the instruction at `a`) was done beside the guard of block
-    /// `b`.
-    Stored = 10,
-    /// A write fault opened block `a` without the guards' lock
-    /// (`VICTORY_FAULT_UNLOCKED`); b: other views of its page told as
-    /// written; c: nanoseconds in it.
-    Unlocked = 11,
 }
 
 #[repr(C)]
