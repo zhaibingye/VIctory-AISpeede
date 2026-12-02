@@ -7,10 +7,10 @@
 //! 2,000 of them; which ones is known from earlier runs (`library`), and
 //! those are made during loading. One met for the first time (a place never
 //! seen, or everything after a change of the translator or of the driver) is
-//! compiled when a draw wants it. Making all of them in the running title
-//! (`VICTORY_EARLY_ALL=1`) ended it inside the driver's compiler; made here,
-//! a compiler that crashes or hangs ends a child process, costs that pipeline
-//! alone and is named in `warm-bad.txt`.
+//! compiled when a draw wants it. Warming every pipeline in the running
+//! title could crash the driver's compiler. With `victory warm`, a compiler
+//! crash or hang ends a child process, costs only that pipeline, and is
+//! recorded in `warm-bad.txt`.
 //!
 //! Two files beside the library, both only ever added to (a torn end is cut
 //! off): `known-shaders.bin` (stage, hash, length, container) and

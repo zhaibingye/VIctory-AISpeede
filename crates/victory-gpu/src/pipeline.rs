@@ -136,9 +136,6 @@ pub(crate) struct Translated {
     pub(crate) stores: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
-    /// Whether it stores through a view it picks from the heap by an index,
-    /// once asked (`crate::picked`).
-    pub(crate) picks: std::sync::atomic::AtomicU8,
     /// Whether it is one of the title's vehicle paint shaders with decals,
     /// once asked (`crate::livery::reads_decals`, the livery probe).
     pub(crate) livery: std::sync::atomic::AtomicU8,
@@ -189,17 +186,6 @@ impl Shader {
 }
 
 #[cfg(windows)]
-impl Shader {
-    /// The console programs of the container; `None` if they are not known.
-    pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
-        use victory_shader::{Container, FourCC};
-        let c = Container::parse(&self.container).ok()?;
-        let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
-        victory_shader::native_programs(part.data).ok()
-    }
-}
-
-#[cfg(windows)]
 fn translate(container: &[u8]) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
@@ -234,7 +220,6 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         tables,
         stores,
         stores_by_address,
-        picks: Default::default(),
         livery: Default::default(),
     })
 }

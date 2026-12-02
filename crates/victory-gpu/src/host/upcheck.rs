@@ -682,6 +682,11 @@ mod tests {
     }
 
     fn title_of(resource: usize, view: bool, len: usize) -> (&'static mut [u8], usize, std::sync::Arc<Shadow>) {
+        assert!(super::super::relay_exact() && super::super::relay_copy(), "set VICTORY_RELAY=2 VICTORY_RELAY_COPY=1");
+        make_title(resource, view, len)
+    }
+
+    fn make_title(resource: usize, view: bool, len: usize) -> (&'static mut [u8], usize, std::sync::Arc<Shadow>) {
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_RESERVE, MapViewOfFile, PAGE_READWRITE, VirtualAlloc,
         };
@@ -699,7 +704,6 @@ mod tests {
         assert!(!base.is_null());
         crate::shadow::register(resource, base as u64, len as u64);
         let shadow = crate::shadow::find(base as u64, 64).expect("a copy");
-        assert!(super::super::relay_exact() && super::super::relay_copy(), "set VICTORY_RELAY=2 VICTORY_RELAY_COPY=1");
         // SAFETY: `len` bytes just committed.
         (unsafe { std::slice::from_raw_parts_mut(base, len) }, base as usize, shadow)
     }
@@ -751,11 +755,13 @@ mod tests {
     /// with no transition at the end of its list. The following compare
     /// starts in another ExecuteCommandLists batch, before the same fence.
     #[test]
-    #[ignore = "a fresh process with the relay and VICTORY_COMPARE_OWN_EXECUTE=1"]
+    #[ignore = "a fresh process with the Direct relay and VICTORY_COMPARE_OWN_EXECUTE=1"]
     fn native_separate_compare_lands_exact_copy_and_leaves_neighbors_alone() {
         let host = host().expect("native D3D12 device");
         assert!(super::super::compare_own_execute());
-        let (title, start, shadow) = title(0x5c031, false);
+        assert!(super::super::relay() && !super::super::relay_copy(), "the Direct relay must land the write");
+        let (title, start, shadow) = make_title(0x5c031, false, LEN);
+        assert!(shadow.carded(), "the copy is in the card's memory");
         title[..4096].fill(0x31);
         let a = host.new_list().unwrap();
         shadow.refresh(&a, start as u64, 4096);
@@ -870,51 +876,6 @@ mod tests {
         let found = stale.get(&shadow.span()).map_or(0, |s| s.words);
         eprintln!("undone on the card: {undone}; the check found {found} words");
         assert_eq!((undone, found), (true, 16));
-    }
-
-    /// A shader that writes through views it picks: its buffer is found when
-    /// it comes to it in turn, and what it writes from then on is landed.
-    #[test]
-    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_PICKED_WRITES=1 VICTORY_PICKED_MB=1 and a process of its own"]
-    fn writes_through_picked_views_come_back() {
-        let Some(host) = host() else {
-            return;
-        };
-        assert!(crate::picked::on(), "set VICTORY_PICKED_WRITES=1");
-        let (title, start, shadow) = title(0x6666, true);
-        crate::picked::shown(vec![(shadow.clone(), start as u64, (start + LEN) as u64)], true);
-        let at = (37 << 16) + 512;
-        let mut lists = Vec::new();
-        let mut back = Vec::new();
-        for round in 0..12u8 {
-            // Turns go by frames.
-            crate::frame::test_advance();
-            title[(37 << 16) + 9000] = round + 1;
-            let list = host.new_list().unwrap();
-            shadow.refresh(&list, start as u64, LEN as u64);
-            crate::picked::runs_in(&list);
-            write(host, &list, &shadow, at, &[0x40 + round; 64]);
-            list.close();
-            host.execute_own(&list);
-            settle_now(WHY_SYNC);
-            back.push(title[at..at + 64] == [0x40 + round; 64]);
-            // The title's own write beside it is on the card, and the
-            // shader's stays, once its buffer is known.
-            let next = host.new_list().unwrap();
-            shadow.refresh(&next, start as u64, LEN as u64);
-            next.close();
-            host.execute_own(&next);
-            settle_now(WHY_SYNC);
-            if *back.last().unwrap() {
-                let holds = card(host, &shadow);
-                assert_eq!((holds[(37 << 16) + 9000], holds[at]), (round + 1, 0x40 + round));
-                assert_eq!(look(host), Some(0));
-            }
-            lists.extend([list, next]);
-        }
-        eprintln!("came back, by round: {back:?}");
-        let first = back.iter().position(|b| *b).expect("it is found");
-        assert!(first <= 6 && back[first..].iter().all(|b| *b), "{back:?}");
     }
 
     /// The title copies another value to the same bytes in each of three

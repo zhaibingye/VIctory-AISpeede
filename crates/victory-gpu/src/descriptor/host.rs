@@ -3180,17 +3180,6 @@ impl HostHeap {
     /// The actual backing and title bytes of the buffer view made in this
     /// slot. Native buffer padding has no title bytes to refresh or return.
     pub(crate) fn bound_buffer(&self, index: u32) -> Option<(Arc<Shadow>, u64, u64)> {
-        self.buffer_binding(index)?.title_range()
-    }
-
-    /// For a heap sweep, take the access kind from the same binding as its
-    /// range, not from a separate read of the title's descriptor record.
-    pub(crate) fn picked_buffer(&self, index: u32) -> Option<((Arc<Shadow>, u64, u64), bool)> {
-        let binding = self.buffer_binding(index)?;
-        Some((binding.title_range()?, matches!(binding.kind, BufferKind::Uav)))
-    }
-
-    fn buffer_binding(&self, index: u32) -> Option<Arc<BufferBinding>> {
         // Title-slot publication uses this lock for both the descriptor
         // write and its owner. Dynamic slots belong to the recording list.
         let _publishing = (index < self.count).then(|| self.made.lock(index));
@@ -3198,7 +3187,7 @@ impl HostHeap {
         let Some(SlotResource::Buffer(binding)) = slot.as_ref() else {
             return None;
         };
-        Some(binding.clone())
+        binding.title_range()
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes

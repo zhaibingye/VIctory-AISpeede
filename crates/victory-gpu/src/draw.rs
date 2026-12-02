@@ -1094,7 +1094,6 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &HostHeap, frame: u64)
     // it is named below.
     static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
-    let mut unordered = Vec::new();
     /// The title's heap, for the threads that look.
     struct Shared<'a>(&'a crate::descriptor::Heap);
     // SAFETY: a heap is free-threaded (its methods are called by any thread of
@@ -1106,18 +1105,15 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &HostHeap, frame: u64)
         }
     }
     let heap = Shared(heap);
-    // What a slot of the title's shows: its copy and range, and whether it is
-    // an unordered view.
+    // What a slot of the title's shows: its copy and range.
     let look = |index: u32| {
         // A draw's table's: the draw brings what it reads up to date.
         if host.copied_tabled(index, frame) {
             return None;
         }
         host.mirror(index, heap.handle(index)?, true)?;
-        // One binding supplies the range and owner for both refresh and
-        // picked writes. A null slot has no buffer to refresh.
-        let ((shadow, address, len), unordered) = host.picked_buffer(index)?;
-        Some(((shadow, address, address + len), unordered && crate::picked::on()))
+        let (shadow, address, len) = host.bound_buffer(index)?;
+        Some((shadow, address, address + len))
     };
     // Some slots at a time, on several threads.
     const AT_A_TIME: usize = 256;
@@ -1140,17 +1136,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &HostHeap, frame: u64)
         }
         let _ = found[n].set(looked);
     });
-    for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
-        let range = shows.map(|(range, written)| {
-            if written {
-                unordered.push(range.clone());
-            }
-            range
-        });
+    for (index, range) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
         ranges.set(index, range);
-    }
-    if crate::picked::on() {
-        crate::picked::shown(unordered, all);
     }
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
@@ -1881,9 +1868,6 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
-            if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
-                crate::picked::runs_in(list);
-            }
             let made = self.tables(list, &t.tables, compute, &reach);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
