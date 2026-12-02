@@ -51,14 +51,14 @@
 | `run --execute --engine-defaults` | 直接继承环境，不加载 F1；不能同时用 `--set` 或图形参数 | 对照旧 `run`。结果仍取决于继承的 `VICTORY_*` 环境。 |
 | `run` 不带 `--execute` | 不加载 F1 或启动设置 | 准备、映射和绑定，不执行游戏、不初始化图形 SDK；仍可写映像缓存。 |
 
-- **玩家默认。** 空 F1 时 Series S，`--console series-x` 或 F1 可选 Series X。两档都启用 `VICTORY_BVH_BUILDER`、`VICTORY_BVH_JOINED_ARENA`、`VICTORY_BVH_CPU_IMAGE`、`VICTORY_STREAM_SEND` 和 `VICTORY_COMPARE_OWN_EXECUTE`，各设为 `1`；超分自动／质量，插帧关闭。开发版另设 `VICTORY_WATER_LIGHT=1`；公开 `.30` 不含这项默认。游戏原版水体体积着色与关 BVH 才可能启用的光照／反射估算无关。
+- **玩家默认。** 空 F1 时 Series S，`--console series-x` 或 F1 可选 Series X。两档普通启动均默认关 BVH、自动质量档超分、关闭插帧；可通过 F1 或 `--set VICTORY_BVH_BUILDER=1` 启用 BVH，配套缓冲默认仍在。未请求 BVH 时自动做间接光和反射估算；请求 BVH 尚未就绪时不切到估算。水体体积光照始终走修复后的原派发，不受 BVH 和旧参数影响。公开 `.30` 沿用发布时的默认与菜单。
 - **覆盖与重启。** 配置文件 `%LOCALAPPDATA%\victory\victory-settings.txt` 存 F1 选择。历史的空值代表取消默认开关，仍能关 BVH 或水体光照。正常入口清理大部分继承的 `VICTORY_*`，保留路径等白名单；`--set KEY=VALUE` 是本次覆盖，不随 F1 重启保留。旧 F1 的 FPS 高于 `--fps`；两者都没设时不强设宿主帧间隔。自定义 loader 或游戏参数不允许 F1 自动重启，以免丢参数。
 - **关闭／选择图形功能。** `--upscaler off` 只关宿主超分；单独用旧 `--dlss off` 还取消高层插帧请求（但不能代替核对显式原始开关）。`--fg-type` 只选后端，要开启须请求倍率；`--no-framegen-ready` 是兼容旧命令的参数，不改变当前图形选择，不能用来关闭已开插帧。
 - **路径设置独立。** `VICTORY_CONFIG` 选配置文件，缺省为当前目录的 `victory.toml`。路径值的环境变量优先于配置文件；`play` 的入口搜索另走显式 EXE → `VICTORY_GAME_DIR` → 启动器目录、当前目录，不把 TOML 当入口搜索。排查与发布按不同目录和构建身份留档，避免把测试开关或缓存交给玩家。
 
 ## 实机对照
 
-本项目后续隔离真游戏测试默认在 `play` 的正常设置上加 `--framegen 2 --fg-type fsr`（BVH 开，超分仍自动、质量档）。**这是测试设置，不改玩家的启动默认或已保存 F1。** 验证全新用户的默认设置、原生渲染性能、明确要求关闭插帧的回归和历史同条件对照时单独标记，不与 FSR 2× 跑次混算。判断 FSR 是否持续运行应看后段各周期的 `fsr_generated_presents`，不能只看开头有过成功或配置里写了 2×。
+后续隔离真游戏测试使用当前 `play` 的正常配置（空 F1，BVH 关，超分仍自动／质量），只额外请求 `--framegen 2 --fg-type fsr`；`scripts/play.ps1 -Test` 透传这两项。**玩家默认仍关闭插帧。** 手开 BVH 的高压验证、原生渲染性能对照和历史复测单列；不要把生成帧算入实渲染 FPS。判断 FSR 是否持续运行看后段各周期的 `fsr_generated_presents`，不是只看配置有 2×。
 
 - **本机下限基准：Windows、16 GB RAM + 6 GB 独立显存、Series S 模式。** 历史正向基线是 `3845c25` 的 `run --execute --console series-s`；`.24` 另确认了 `play` 可控。两者都不替代等画质对照和高配检查。
 - 对比入口用同 EXE 和隔离存档，核对实际提交、内存、画质及 NVIDIA 设置。冷应用缓存、同版本已有 shader／PSO 缓存分别测，记录系统驱动缓存是否隔离，不因对照而清用户缓存。复用缓存只复制 shader／PSO，不能混入配置、进度或其他版本内容。

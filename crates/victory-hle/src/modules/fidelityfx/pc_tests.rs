@@ -437,7 +437,6 @@ fn pc_sr_replaces_one_guest_pass() {
             .env("VICTORY_FIDELITYFX_DIR", &dir)
             .env("VICTORY_FSR_FRAMEGEN", enabled)
             .env("VICTORY_ASYNC_SUBMIT", enabled)
-            .env("VICTORY_LATE_WAIT", if mode == "fg" { "3" } else { "0" })
             .status()
             .unwrap();
         assert!(status.success(), "{mode} child: {status}");
