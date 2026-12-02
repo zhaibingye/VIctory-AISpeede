@@ -15,7 +15,7 @@
 //!   proxies; every present tags the depth and motion vectors of the last
 //!   upscaling submitted before it, with constants made from it, and sends
 //!   the latency markers Frame Generation needs (Reflex on). Needs the line
-//!   of submissions (`VICTORY_THIN=1` or `VICTORY_ASYNC_SUBMIT=1`).
+//!   of submissions (`VICTORY_ASYNC_SUBMIT=1`).
 //! - `VICTORY_FSR_FRAMEGEN=1`: permit AMD FSR 3.x 2x on ordered presents, using
 //!   the signed SDK 2.4.0 in `VICTORY_FIDELITYFX_DIR` or `<exe>/fidelityfx`.
 //!   This does not enable an upscaler or change the guest render size. If both
@@ -350,7 +350,7 @@ pub fn init(asked: &Asked) -> Available {
     };
     if asked.fsr_framegen && framegen_wanted() != 0 {
         if !line_asked() {
-            tracing::warn!("FSR 3 插帧需要有序提交（VICTORY_THIN=1 或 VICTORY_ASYNC_SUBMIT=1），沿用普通呈现");
+            tracing::warn!("FSR 3 插帧需要有序提交（VICTORY_ASYNC_SUBMIT=1），沿用普通呈现");
         } else if let Some(dir) = fidelityfx_dir() {
             if available.framegen {
                 // Only try loading AMD if the actual DLSS-G device/proxy setup fails.
@@ -398,7 +398,7 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     let framegen_asked = asked.framegen && (!require_line || line_asked());
     if asked.framegen && !framegen_asked {
         tracing::warn!(
-            "帧生成需要启用提交队列（VICTORY_THIN=1 或 VICTORY_ASYNC_SUBMIT=1），本次保持关闭"
+            "帧生成需要有序提交（VICTORY_ASYNC_SUBMIT=1），本次保持关闭"
         );
     }
     let mut features = Vec::new();
@@ -504,11 +504,10 @@ fn unsafe_zeroed_requirements() -> abi::FeatureRequirements {
     r
 }
 
-/// Whether the switches turn the line of submissions on (frame generation
-/// presents from its thread, in order with the submissions).
+/// Whether ordered submission was requested. Actual worker readiness is
+/// checked at swap chain creation.
 fn line_asked() -> bool {
-    let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
-    on("VICTORY_THIN") || on("VICTORY_ASYNC_SUBMIT")
+    std::env::var_os("VICTORY_ASYNC_SUBMIT").is_some_and(|v| v == "1")
 }
 
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
@@ -956,8 +955,8 @@ fn collecting_inputs() -> bool {
 }
 
 fn noted(up: &Upscale, id: u64, meters: f32) -> Option<Noted> {
-    // Pin the actual host textures, not raw guest pointers that could expire
-    // before a thin list reaches the translator. Don't manufacture empty inputs.
+    // Pin the actual host textures through submission and present, not raw
+    // guest pointers. Don't manufacture empty inputs.
     let source = |i: usize| {
         let ptr = up.resources[i].0;
         (!ptr.is_null() && crate::resource::is_resource(ptr)).then(|| crate::resource::made_copy(ptr)).flatten().map(Source::Host)

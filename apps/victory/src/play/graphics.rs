@@ -320,10 +320,9 @@ pub(super) fn resolve_settings(
         v.parse::<u32>()
             .map_or(2, |n| if n == 0 { 0 } else { n.clamp(2, 6) })
     });
-    // Streamline presents DLSS-G frames on the ordered submission thread.
+    // Both frame-gen backends present on the ordered submission thread.
     // Supply ASYNC_SUBMIT only when needed; never override an explicit no.
-    let allow_line = s.get("VICTORY_THIN").is_some_and(|v| v == "1")
-        || s.get("VICTORY_ASYNC_SUBMIT").is_none_or(|v| v == "1");
+    let allow_line = s.get("VICTORY_ASYNC_SUBMIT").is_none_or(|v| v == "1");
     let wanted = Nvidia {
         dlss: sr.nvidia,
         framegen: fg.nvidia && allow_line,
@@ -378,10 +377,7 @@ pub(super) fn resolve_settings(
             "VICTORY_FRAMEGEN_X".into(),
             if nv.framegen { x } else { 2 }.to_string(),
         );
-        // Both interpolation backends consume ordered depth/motion submissions.
-        if s.get("VICTORY_THIN").is_none_or(|v| v != "1") {
-            s.entry("VICTORY_ASYNC_SUBMIT".into()).or_insert_with(|| "1".into());
-        }
+        s.entry("VICTORY_ASYNC_SUBMIT".into()).or_insert_with(|| "1".into());
         if nv.framegen {
             s.entry("VICTORY_TEXTURE_ROOM_PERCENT".into())
                 .or_insert_with(|| (if x == 0 { "86" } else { "80" }).into());

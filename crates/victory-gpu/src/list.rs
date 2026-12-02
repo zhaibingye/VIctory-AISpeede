@@ -11,17 +11,12 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::mem::offset_of;
-#[cfg(windows)]
-use std::sync::atomic::Ordering::Relaxed;
 
 use crate::object::{
     self, ALLOCATOR, E_INVALIDARG, HRESULT, Iid, LIST, Object, S_OK, Table, This, guid,
 };
 use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
-
-#[cfg(windows)]
-pub(crate) mod thin;
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
@@ -132,10 +127,6 @@ struct List {
     /// at them before it runs `host`.
     #[cfg(windows)]
     gate: Vec<ValueWait>,
-    /// With `VICTORY_THIN=1`, of a list the title has: what it wrote down
-    /// ([`thin`]; then there is no `host`).
-    #[cfg(windows)]
-    thin: thin::Front,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -185,33 +176,19 @@ fn with_state_on(
 #[cfg(windows)]
 pub(crate) type External = Box<dyn FnOnce(&crate::host::HostList) -> bool + Send>;
 
-/// Runs `work` at this place of title list `this`: now, or, with
-/// `VICTORY_THIN=1`, when the list's calls are translated (in their order).
-/// False if the list records nowhere.
+/// Records `work` immediately at this place in the title list, even when
+/// the finished list will be submitted asynchronously. False if no host list exists.
 #[cfg(windows)]
 pub(crate) fn external(this: This, work: External) -> bool {
-    if this.is_null() {
+    let Some(host) = host_list(this) else {
         return false;
-    }
-    let work = match thin::put_external(this, work) {
-        Ok(()) => return true,
-        Err(work) => work,
     };
-    if host_list(this).is_none() {
-        return false;
-    }
-    run_external(this, work);
-    true
-}
-
-/// [`external`]'s work on the list that records `this`'s calls.
-#[cfg(windows)]
-fn run_external(this: This, work: External) {
-    with_state(this, |host, state| {
+    with_state_on(Some(host), this, |host, state| {
         if work(host) {
             state.replay(host);
         }
     });
+    true
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -331,15 +308,6 @@ fn fresh_list() -> Option<crate::host::HostList> {
         Some(Idle(list, _)) => Some(list),
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
-}
-
-#[cfg(windows)]
-fn list_usage_line() {
-    tracing::info!(
-        host_lists_live = crate::host::ALIVE[0].load(Relaxed),
-        host_lists_made = crate::host::LISTS[0].load(Relaxed),
-        "host lists in use or retained (not bytes)"
-    );
 }
 
 /// Takes a closed recording and leaves an empty replacement for the next
@@ -647,25 +615,11 @@ fn new_list(
         return E_INVALIDARG;
     }
     tracing::debug!(kind, "command list");
-    #[cfg(windows)]
-    if thin::on() {
-        let mut list = boxed(kind, pipeline, true);
-        list.thin.begin(kind, pipeline);
-        return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
-    }
-    object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
-}
-
-/// A guest list or a thin worker's recording list. A thin front list only stores calls.
-fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
     let list = Box::new(List {
-        object: match (crate::device::newer(), thin) {
-            #[cfg(windows)]
-            (true, true) => Object::new(&NEWER_THIN_FUNCTIONS),
-            #[cfg(windows)]
-            (false, true) => Object::new(&THIN_FUNCTIONS),
-            (true, _) => Object::new(&NEWER_LIST_FUNCTIONS),
-            (false, _) => Object::new(&LIST_FUNCTIONS),
+        object: if crate::device::newer() {
+            Object::new(&NEWER_LIST_FUNCTIONS)
+        } else {
+            Object::new(&LIST_FUNCTIONS)
         },
         kind,
         put: [0; 5],
@@ -676,17 +630,13 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: if !thin {
-            crate::host::host().and_then(|h| match h.new_list() {
-                Ok(list) => Some(list),
-                Err(e) => {
-                    tracing::warn!(error = %e, "no host command list");
-                    None
-                }
-            })
-        } else {
-            None
-        },
+        host: crate::host::host().and_then(|h| match h.new_list() {
+            Ok(list) => Some(list),
+            Err(e) => {
+                tracing::warn!(error = %e, "no host command list");
+                None
+            }
+        }),
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
@@ -697,12 +647,10 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         earlier: Vec::new(),
         #[cfg(windows)]
         gate: Vec::new(),
-        #[cfg(windows)]
-        thin: Default::default(),
     });
     #[cfg(not(windows))]
     let _ = pipeline;
-    list
+    object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
 
 extern "system" fn allocator_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -2388,11 +2336,6 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
-/// Of lists whose calls are written down.
-#[cfg(windows)]
-static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
-#[cfg(windows)]
-static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 #[cfg(test)]
 mod tests {

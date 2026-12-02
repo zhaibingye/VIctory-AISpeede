@@ -5,8 +5,8 @@
 //! be, and what was written.
 //!
 //! Ported from DexNom's fork (DexNom/VIctory, `crates/victory-gpu/src/external.rs`,
-//! GPL-3.0-or-later); the work runs where the title's list is translated
-//! (`crate::list::external`, also with `VICTORY_THIN=1`).
+//! GPL-3.0-or-later); the work records in place on the title's host list
+//! (`crate::list::external`), before submission.
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 

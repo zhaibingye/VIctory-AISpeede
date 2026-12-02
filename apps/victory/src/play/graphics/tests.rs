@@ -286,23 +286,20 @@ fn no_nvidia_lookups_for_forced_fsr_explicit_off_or_warp() {
 }
 
 #[test]
-fn explicitly_disabled_submission_line_is_not_forced_for_dlssg() {
-    let mut o = LaunchOptions {
-        upscaler: Some("off".into()),
-        fg_type: Some("dlss".into()),
-        framegen: Some(4),
-        more: vec!["VICTORY_ASYNC_SUBMIT=0".into()],
-        ..Default::default()
-    };
-    let s = only_want(&o, "", None, NONE, NONE);
-    assert_eq!(s["VICTORY_ASYNC_SUBMIT"], "0");
-    assert!(!s.contains_key("VICTORY_FRAMEGEN_X"));
-    assert_eq!(flags(&s), [false, false, false, false]);
-    o.more.push("VICTORY_THIN=1".into());
-    let s = only_want(&o, "", Some(Nvidia::ALL), FG, FG);
-    assert_eq!(s["VICTORY_ASYNC_SUBMIT"], "0");
-    assert_eq!(s["VICTORY_FRAMEGEN_X"], "4");
-    assert_eq!(flags(&s), [false, false, true, false]);
+fn explicitly_disabled_ordered_submit_disables_both_framegen_backends() {
+    for fg_type in ["dlss", "fsr", "auto"] {
+        let o = LaunchOptions {
+            upscaler: Some("off".into()),
+            fg_type: Some(fg_type.into()),
+            framegen: Some(4),
+            more: vec!["VICTORY_ASYNC_SUBMIT=0".into()],
+            ..Default::default()
+        };
+        let s = only_want(&o, "", None, NONE, NONE);
+        assert_eq!(s["VICTORY_ASYNC_SUBMIT"], "0");
+        assert!(!s.contains_key("VICTORY_FRAMEGEN_X"));
+        assert_eq!(flags(&s), [false, false, false, false]);
+    }
 }
 
 #[test]

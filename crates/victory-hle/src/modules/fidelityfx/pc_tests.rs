@@ -342,6 +342,7 @@ fn run(fg: bool) {
         };
     }
     assert_eq!(ffxDispatch(&mut ctx, &mut d.header), OK);
+    assert_eq!(SDK_CALLS.load(Relaxed), 1, "SDK work records before submission");
     assert_eq!(ffxDestroyContext(&mut ctx, null()), OK); // recorded work must retain its native context
     assert_eq!(
         streamline::sr_smoke_observations(),
@@ -377,11 +378,6 @@ fn run(fg: bool) {
             );
         }
     });
-    assert_eq!(
-        SDK_CALLS.load(Relaxed),
-        1,
-        "one native dispatch already completed before Present"
-    );
     assert_eq!(
         streamline::sr_smoke_observations(),
         (
@@ -440,7 +436,7 @@ fn pc_sr_replaces_one_guest_pass() {
             .env(CHILD, mode)
             .env("VICTORY_FIDELITYFX_DIR", &dir)
             .env("VICTORY_FSR_FRAMEGEN", enabled)
-            .env("VICTORY_THIN", enabled)
+            .env("VICTORY_ASYNC_SUBMIT", enabled)
             .env("VICTORY_LATE_WAIT", if mode == "fg" { "3" } else { "0" })
             .status()
             .unwrap();
