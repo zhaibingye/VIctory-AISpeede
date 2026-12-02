@@ -1778,11 +1778,6 @@ fn bvh_fault_sample_buckets_do_not_turn_cpu_commit_into_gpu_mapping() {
 }
 
 /// A list with this key ([`HostList::used`]) asks the builder for sizes.
-// Kept until the host removes the retired submission-wait branch.
-pub(crate) fn asked_sizes<'a>(_lists: impl Iterator<Item = &'a HostList>) -> bool {
-    false
-}
-
 /// The notes of a frame (the page, whether the builder left it) in page
 /// order, a page both left once, as the builder's.
 fn noted(mut raw: Vec<(u64, bool)>) -> Vec<(u64, bool)> {
