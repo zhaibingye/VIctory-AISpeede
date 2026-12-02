@@ -148,9 +148,6 @@ static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 struct Through {
     versions: [u64; 2],
     bytes: u64,
-    /// Only the per-view control owns a buffer here. A shared plan must
-    /// not pin old scratch allocations after the shared capacity grows.
-    private: Option<Arc<AliasScratch>>,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -204,14 +201,8 @@ pub(crate) fn alias_scratch_bytes() -> u64 {
 pub(crate) fn alias_scratch_line() {
     let bytes = alias_scratch_bytes();
     if bytes != 0 {
-        tracing::info!(owned_allocation_bytes = bytes, shared = share_alias_scratch(), "texture alias scratch");
+        tracing::info!(owned_allocation_bytes = bytes, "shared Direct texture alias scratch");
     }
-}
-
-/// Startup-only experiment, so A/B can use the same build and layouts.
-fn share_alias_scratch() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_SCRATCH").is_some_and(|v| v == "1"))
 }
 
 impl AliasCopies {
@@ -241,7 +232,7 @@ impl Through {
         placed: This,
         from: &crate::resource::HostTexture,
         to: &crate::resource::HostTexture,
-        spare: Option<&Self>,
+        previous: Option<&Self>,
     ) -> Option<Self> {
         // SAFETY: the owners of both live textures are held by the caller.
         let descs = unsafe { [from.texture.GetDesc(), to.texture.GetDesc()] };
@@ -276,32 +267,12 @@ impl Through {
         if bytes[0] == 0 || bytes[0] == u64::MAX || bytes[0] != bytes[1] || !alike {
             return None;
         }
-        let shared = share_alias_scratch();
-        let kept = spare.filter(|old| old.bytes == bytes[0]).and_then(|old| old.private.as_ref());
-        let private = if shared {
-            None
-        } else {
-            let buffer = if let Some(old) = kept {
-                old.clone()
-            } else {
-                AliasScratch::new(host, bytes[0])?
-            };
-            crate::host::name(&buffer.buffer, || {
-                format!(
-                    "alias copy {}x{} f{} to f{}",
-                    descs[0].Width, descs[0].Height, descs[0].Format.0, descs[1].Format.0
-                )
-            });
-            Some(buffer)
-        };
         tracing::info!(
             view = ?placed,
             texture = from.serial,
             destination = to.serial,
-            source_reselected = spare.is_some_and(|old| old.versions[0] != from.serial),
-            destination_remade = spare.is_some_and(|old| old.versions[1] != to.serial),
-            scratch_reused = kept.is_some(),
-            shared_scratch = shared,
+            source_reselected = previous.is_some_and(|old| old.versions[0] != from.serial),
+            destination_remade = previous.is_some_and(|old| old.versions[1] != to.serial),
             footprint_bytes = bytes[0],
             width = descs[0].Width,
             height = descs[0].Height,
@@ -314,7 +285,6 @@ impl Through {
         Some(Self {
             versions: [from.serial, to.serial],
             bytes: bytes[0],
-            private,
             parts: written.into_iter().zip(read).collect(),
         })
     }
@@ -348,13 +318,7 @@ pub(crate) fn alias(list: &HostList, placed: This) -> bool {
                 entry.insert(Arc::new(next)).clone()
             }
         };
-        let scratch = match &through.private {
-            Some(private) => private.clone(),
-            None => {
-                let Some(scratch) = copies.scratch(host, through.bytes) else { return false };
-                scratch
-            }
-        };
+        let Some(scratch) = copies.scratch(host, through.bytes) else { return false };
         (through, scratch)
     };
     // Source state changes still force refresh. First use of a different

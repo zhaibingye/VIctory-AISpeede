@@ -3828,9 +3828,8 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    #[ignore = "requires VICTORY_ALIAS_SCRATCH=1 and its own process"]
+    #[ignore = "run in its own process to measure growth of the host's shared scratch"]
     fn alias_shared_scratch_survives_growth_and_reordered_lists() {
-        assert_eq!(std::env::var("VICTORY_ALIAS_SCRATCH").as_deref(), Ok("1"));
         check_alias_reselection(41, true);
     }
 
@@ -3933,6 +3932,14 @@ mod tests {
             crate::list::ensure_state(second, b, DEST);
         }
         sample(second, SIZE);
+        if separate_lists {
+            // A different view must use the same scratch, not just reuse
+            // the previous allocation for another version of one view.
+            let another_view = make(67, 0);
+            resource(another_view).host.placed.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(crate::texture::alias(second, another_view));
+            assert_eq!(resource_release(another_view), 0);
+        }
         assert_eq!(resource_release(b), 0);
         assert_eq!(resource_release(view), 0);
         list.close();
@@ -3940,9 +3947,8 @@ mod tests {
             other.close();
             assert!(first_allocation > 0);
             assert_eq!(crate::texture::alias_scratch_bytes(), first_allocation);
-            // Both small lists use the same scratch. Grow it with a third
-            // alias before either small list is submitted. Its source only
-            // exercises the larger copy; the two small patterns are checked.
+            // Grow the scratch before either small list is submitted.
+            // The larger view forces growth; the two small patterns are checked.
             let big_title = vec![0u8; (16 * KIB_64) as usize];
             let big_from = make_at(&big_title, 512, 42, 4);
             let big_view = make_at(&big_title, 512, 67, 0);
