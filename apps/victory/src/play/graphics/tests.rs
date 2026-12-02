@@ -84,6 +84,61 @@ fn clean_start_only_requests_auto_quality_and_never_loads_fg() {
 }
 
 #[test]
+fn no_bvh_uses_the_estimates_unless_explicitly_overridden() {
+    let mut o = LaunchOptions {
+        upscaler: Some("off".into()),
+        ..Default::default()
+    };
+    let check = |o: &LaunchOptions, menu: &str, expected| {
+        let s = only_want(o, menu, None, NONE, NONE);
+        assert_eq!(
+            ["VICTORY_BVH_BUILDER", "VICTORY_AMBIENT", "VICTORY_AMBIENT_SPECULAR"]
+                .map(|k| s.get(k).map(String::as_str)),
+            expected,
+        );
+    };
+    check(&o, "", [None, Some("0.8"), Some("1")]);
+    check(&o, "VICTORY_BVH_BUILDER=", [None, Some("0.8"), Some("1")]);
+    check(&o, "VICTORY_BVH_BUILDER=1", [Some("1"), None, None]);
+    check(
+        &o,
+        "VICTORY_AMBIENT=\nVICTORY_AMBIENT_SPECULAR=0.5",
+        [None, None, Some("0.5")],
+    );
+    o.more = vec!["VICTORY_BVH_BUILDER=0".into(), "VICTORY_AMBIENT=0.6".into()];
+    check(&o, "VICTORY_BVH_BUILDER=1", [Some("0"), Some("0.6"), Some("1")]);
+    o.more = vec!["VICTORY_BVH_BUILDER=1".into()];
+    check(&o, "VICTORY_BVH_BUILDER=", [Some("1"), None, None]);
+}
+
+#[test]
+fn retired_renderer_choices_are_not_forwarded_from_f1_or_cli() {
+    let mut o = LaunchOptions {
+        upscaler: Some("off".into()),
+        ..Default::default()
+    };
+    o.more = vec!["victory_water_light=0".into(), "VICTORY_RT_RESOLVE=1".into()];
+    let s = only_want(
+        &o,
+        "VICTORY_WATER_LIGHT=1\nVICTORY_LEAVE_OUT=old\nVICTORY_AMBIENT_AIR=1.5\nVICTORY_AMBIENT_ONCE=1\nVICTORY_AMBIENT_SHADE=0,0\nVICTORY_ACTIVATE_RAYS=0",
+        None,
+        NONE,
+        NONE,
+    );
+    for k in [
+        "VICTORY_WATER_LIGHT",
+        "VICTORY_LEAVE_OUT",
+        "VICTORY_AMBIENT_AIR",
+        "VICTORY_AMBIENT_ONCE",
+        "VICTORY_AMBIENT_SHADE",
+        "VICTORY_ACTIVATE_RAYS",
+        "VICTORY_RT_RESOLVE",
+    ] {
+        assert!(!s.contains_key(k), "{k}");
+    }
+}
+
+#[test]
 fn auto_handles_mixed_gpus_and_partial_installations_per_feature() {
     let o = LaunchOptions {
         framegen: Some(5),

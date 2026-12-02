@@ -207,16 +207,20 @@ fn preferences(o: &LaunchOptions, menu: &[(String, String)]) -> Result<(Preferen
     // SR/FG backend. Apply BEFORE F1 (including an empty saved OFF) and --set.
     // Engine-only diagnostic launches intentionally bypass this layer.
     let mut s: Settings = [
-        "VICTORY_BVH_BUILDER",
         "VICTORY_BVH_JOINED_ARENA",
         "VICTORY_BVH_CPU_IMAGE",
         "VICTORY_STREAM_SEND",
         "VICTORY_COMPARE_OWN_EXECUTE",
-        "VICTORY_WATER_LIGHT",
     ]
     .into_iter()
     .map(|key| (key.to_owned(), "1".to_owned()))
     .collect();
+    // BVH is opt-in. Supply the estimates only on the non-BVH route;
+    // saved and explicit values (including a saved empty OFF) still override.
+    if set("VICTORY_BVH_BUILDER").or_else(|| saved("VICTORY_BVH_BUILDER")) != Some("1") {
+        s.insert("VICTORY_AMBIENT".into(), "0.8".into());
+        s.insert("VICTORY_AMBIENT_SPECULAR".into(), "1".into());
+    }
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
         if v.is_empty() {
             s.remove(k);
@@ -251,6 +255,28 @@ fn preferences(o: &LaunchOptions, menu: &[(String, String)]) -> Result<(Preferen
         .filter(|f| (1..=1000).contains(f))
         .or(o.fps);
     s.extend(overrides);
+    // Drop retired renderer switches from both legacy profiles and --set.
+    // Other raw settings still pass through.
+    s.retain(|key, _| {
+        !matches!(
+            key.as_str(),
+            "VICTORY_WATER_LIGHT"
+                | "VICTORY_AMBIENT_AIR"
+                | "VICTORY_AMBIENT_ONCE"
+                | "VICTORY_AMBIENT_SHADE"
+                | "VICTORY_ACTIVATE_RAYS"
+                | "VICTORY_RT_RESOLVE"
+                | "VICTORY_EARLY_DEPTH"
+                | "VICTORY_WC_NO_BACK"
+                | "VICTORY_SOFT_VIEWS"
+                | "VICTORY_TEXTURE_NO_WAIT"
+                | "VICTORY_CARD_STEPS"
+                | "VICTORY_PORT_CONSTANTS"
+                | "VICTORY_RELAY"
+                | "VICTORY_INDIRECT_BATCH"
+                | "VICTORY_LEAVE_OUT"
+        )
+    });
     if let Some(fps) = fps {
         s.entry("VICTORY_FRAME_INTERVAL_US".to_owned())
             .or_insert_with(|| (1_000_000.0 / f64::from(fps)).round().to_string());

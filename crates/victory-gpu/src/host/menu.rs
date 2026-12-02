@@ -334,7 +334,7 @@ impl Menu {
                     (UPSCALER | FG_TYPE, "") => "auto".into(),
                     (QUALITY, "") => "quality".into(),
                     (FG_TIMES, "") => "0".into(),
-                    ("VICTORY_BVH_BUILDER" | "VICTORY_WATER_LIGHT", "0") => String::new(), // historical F1 OFF token
+                    ("VICTORY_BVH_BUILDER", "0") => String::new(), // historical F1 OFF token
                     _ => value,
                 }
             })
@@ -795,6 +795,32 @@ mod tests {
         assert!(m.lines(ROWS).last().unwrap().contains("语言已切换"));
         assert_eq!(m.values[1..], unchanged);
         assert_eq!(menu("invalid").values[0], "zh-CN");
+    }
+
+    #[test]
+    fn bvh_is_a_restart_only_opt_in_with_the_same_saved_tokens() {
+        let key = "VICTORY_BVH_BUILDER";
+        let i = row(key);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.txt");
+
+        let mut m = menu("");
+        assert_eq!(m.values[i], "");
+        assert!(!m.live(i, None));
+        m.change(i, 1);
+        assert!(m.save_to(Some(&path)));
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.lines().any(|l| l == "VICTORY_BVH_BUILDER=1"));
+
+        let mut m = Menu::from_settings(|k| if k == key { "1" } else { "" }.into());
+        assert_eq!(m.values[i], "1");
+        m.change(i, 1);
+        assert!(m.save_to(Some(&path)));
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.lines().any(|l| l == "VICTORY_BVH_BUILDER="));
+
+        let m = Menu::from_settings(|k| if k == key { "0" } else { "" }.into());
+        assert_eq!(m.values[i], "");
     }
 
     #[test]

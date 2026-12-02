@@ -459,7 +459,7 @@ mod tests {
         let menu = parse_menu(
             "# Saved by the F1 menu\r\nVICTORY_MENU_FRAMEGEN=6\r\nVICTORY_MENU_CONSOLE=series-x\r\n\
              VICTORY_MENU_RES=1080to1440\r\nVICTORY_MENU_DLSS=performance\r\nVICTORY_MENU_FPS=60\r\n\
-             VICTORY_BVH_BUILDER=\r\nVICTORY_AMBIENT=0.5\r\nVICTORY_EARLY_DEPTH=\r\nnot a setting=1\r\n",
+             VICTORY_BVH_BUILDER=\r\nVICTORY_AMBIENT=0.5\r\nVICTORY_FULLSCREEN=\r\nnot a setting=1\r\n",
         );
         let s = settings(&options(), &menu, Some(Path::new("x")));
         let get = |k: &str| s.get(k).map(String::as_str);
@@ -470,7 +470,7 @@ mod tests {
         assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("80"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("16667"));
         // a switch with a value is set, an empty one unset; the menu's own choices are not switches
-        assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_EARLY_DEPTH")), (Some("0.5"), None));
+        assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_FULLSCREEN")), (Some("0.5"), None));
         assert_eq!(get("VICTORY_BVH_BUILDER"), None);
         assert_eq!(get("VICTORY_MENU_FRAMEGEN"), Some("6"));
     }
@@ -490,14 +490,14 @@ mod tests {
     }
 
     #[test]
-    fn normal_bvh_profile_is_default_but_saved_and_explicit_opt_outs_win() {
-        let keys = ["VICTORY_BVH_BUILDER", "VICTORY_BVH_JOINED_ARENA", "VICTORY_BVH_CPU_IMAGE",
+    fn normal_profile_keeps_bvh_opt_in_and_preserves_its_companion_settings() {
+        let keys = ["VICTORY_BVH_JOINED_ARENA", "VICTORY_BVH_CPU_IMAGE",
                     "VICTORY_STREAM_SEND", "VICTORY_COMPARE_OWN_EXECUTE"];
         let defaults = settings(&options(), &[], None);
         for key in keys { assert_eq!(defaults[key], "1"); }
         assert_eq!(defaults["VICTORY_MENU_UPSCALER"], "auto");
         assert_eq!(defaults["VICTORY_MENU_FRAMEGEN"], "0");
-        for key in ["VICTORY_FRAMEGEN", "VICTORY_FSR_FRAMEGEN",
+        for key in ["VICTORY_BVH_BUILDER", "VICTORY_FRAMEGEN", "VICTORY_FSR_FRAMEGEN",
                     "VICTORY_PRELUDE_VALIDATE", "VICTORY_BVH_BUDGET_PROBE"] {
             assert!(!defaults.contains_key(key));
         }
@@ -510,20 +510,8 @@ mod tests {
         o.more = vec!["VICTORY_BVH_BUILDER=1".into(), "VICTORY_STREAM_SEND=1".into(),
                       "VICTORY_BVH_CPU_IMAGE=0".into()];
         let explicit = settings(&o, &menu, None);
+        assert_eq!(explicit["VICTORY_BVH_BUILDER"], "1");
         for key in keys { assert_eq!(explicit[key], if key == "VICTORY_BVH_CPU_IMAGE" { "0" } else { "1" }); }
-    }
-
-    #[test]
-    fn water_light_defaults_on_but_respects_saved_off_and_explicit_overrides() {
-        const KEY: &str = "VICTORY_WATER_LIGHT";
-        let value = |opts: &LaunchOptions, menu: &str| settings(opts, &parse_menu(menu), None).remove(KEY);
-        let mut opts = options();
-        assert_eq!(value(&opts, "").as_deref(), Some("1"));
-        assert_eq!(value(&opts, "VICTORY_WATER_LIGHT="), None); // older F1 OFF
-        opts.more = vec![format!("{KEY}=0")];
-        assert_eq!(value(&opts, "VICTORY_WATER_LIGHT=1").as_deref(), Some("0"));
-        opts.more = vec![format!("{KEY}=1")];
-        assert_eq!(value(&opts, "VICTORY_WATER_LIGHT=").as_deref(), Some("1"));
     }
 
     #[test]

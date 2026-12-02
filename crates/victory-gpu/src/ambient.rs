@@ -1,8 +1,8 @@
 //! A stand-in for the indirect light the title traces rays for.
 //!
-//! With the ray-tracing structure builder off (`crate::pipeline::builder_runs`)
-//! the title's rays find nothing. Its program that resolves the diffuse light
-//! of its screen probes (`CS_ScreenProbes_TemporalResolve_*`) then leaves the
+//! With the ray-tracing structure builder off, the title's rays find nothing.
+//! The program that resolves the diffuse light of its screen probes
+//! (`CS_ScreenProbes_TemporalResolve_*`) then leaves the
 //! sky's light outdoors, nothing indoors (walls are black where no lamp or
 //! sun reaches) and, in blocks of the picture's tiles, what the probes'
 //! memory held. Right after that program the light is raised to an estimate
@@ -23,28 +23,18 @@
 //! mean of the last seconds, so that turning into a dark corner is not black
 //! at once). No occlusion but the creases'.
 //!
-//! `VICTORY_AMBIENT`:
-//! - unset or `0`/`off`: the title's own output.
-//! - a number: that share of the estimate (1: all of it).
-//! - `constant:<level>`: the constant, as beloooo's fork has it.
-//!
-//! `VICTORY_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
-//! `VICTORY_AMBIENT_ONCE=1`: one bounce of the title's own light, without the
-//! stand-in's light coming back to it ([`once`]).
-//!
-//! The air of a room is lit by the same probes: without rays they hold the
-//! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
-//! bounds what the air scatters by a multiple of the light around.
+//! Normal play uses 0.8 of the estimate; `VICTORY_AMBIENT` can override it
+//! with another share, `0`/`off`, or `constant:<level>` (a fixed light).
 //!
 //! Reflections are traced too, at half the picture's size: rays the
 //! title's screen-space march resolves (`CS_ResolveScreenSpace`) take the
 //! light seen on screen; the others go to the structures, find nothing, and
 //! `CS_RayMiss` gives each the sky's light from the sky's cube maps (in a
 //! cutscene frame, capture haze2: 10 to 30 against 0.01 to 0.1 for the room
-//! the eyes and floors are in, and blue). `VICTORY_AMBIENT_SPECULAR` puts in,
-//! right after that program, the same estimate taken along the reflected
-//! direction ([`Role::Miss`]); the screen-space resolve that comes next
-//! still writes what it found over it.
+//! the eyes and floors are in, and blue). With BVH off, normal play puts in
+//! the same estimate along the reflected direction, at full strength
+//! ([`Role::Miss`]); the screen-space resolve that comes next still writes
+//! what it found over it. `VICTORY_AMBIENT_SPECULAR` can override the share.
 
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -62,9 +52,6 @@ pub(crate) enum Role {
     Resolve,
     /// Keeps the light visible surfaces send out.
     Radiance,
-    /// Adds the lamps' light to what the air scatters (the last program
-    /// that writes that volume before it is summed up along the view).
-    Air,
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
     Miss,
@@ -77,8 +64,6 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Resolve)
     } else if has(b"CS_CacheScreenSpaceRadiance") {
         Some(Role::Radiance)
-    } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
-        Some(Role::Air)
     } else if is_miss(container) {
         Some(Role::Miss)
     } else {
@@ -100,8 +85,6 @@ fn is_miss(container: &[u8]) -> bool {
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
-/// Where the light the air scatters is.
-pub(crate) const AIR: (u8, u32) = (1, 32);
 /// Where the miss program writes the reflected light (R11G11B10, half the
 /// picture's size) and where it reads the depth it is given (a 32-bit depth
 /// of the picture's size).
@@ -132,10 +115,12 @@ fn set() -> Set {
     *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
 }
 
-/// Whether a stand-in is on (for the diffuse light or for reflections):
-/// set, and the title's rays find nothing.
+/// Enable the estimates only on the configured no-BVH route. A BVH stage
+/// resting or compiling does not make that route a no-BVH launch.
 pub(crate) fn on() -> bool {
-    (set() != Set::Off || specular().is_some()) && !crate::pipeline::builder_runs()
+    static BVH: OnceLock<bool> = OnceLock::new();
+    !*BVH.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+        && (set() != Set::Off || specular().is_some())
 }
 
 /// `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found
@@ -161,68 +146,20 @@ fn specular() -> Option<Specular> {
     *SET.get_or_init(|| parse_specular(&std::env::var("VICTORY_AMBIENT_SPECULAR").unwrap_or_default()))
 }
 
-/// `VICTORY_AMBIENT_ONCE=1`: the estimate is one bounce of the light the
-/// title's own lighting put there, not of the stand-in's too.
-///
-/// The light the visible surfaces send out (the estimate's source) is that of
-/// the frame before, which the stand-in had raised: its own light comes back
-/// to it, reflected. With a share `level` of what surfaces send out, and
-/// surfaces sending out a share `a` of the light they get (`e` their own),
-/// the light settles at `level * e / (1 - level * a)` instead of
-/// `level * (a * l + e)`: at 0.8 and walls that send out 0.6, 1.9 times
-/// one bounce, more near pale surfaces and lamps (the overexposed rooms).
-/// With this switch the raise notes, at the 25 places of each cell that the
-/// next keep reads, which share of the light there is the title's own; the
-/// keep counts each place's light by that share. Light that is the
-/// surface's own (lamps) is counted down as well where the stand-in raised
-/// it: shortcut, no albedo to tell the two apart.
-fn once() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_ONCE").is_some_and(|v| v == "1"))
-}
-
-/// The most the air scatters, as a multiple of the light around
-/// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
-fn air() -> f32 {
-    static SET: OnceLock<f32> = OnceLock::new();
-    *SET.get_or_init(|| {
-        let set = std::env::var("VICTORY_AMBIENT_AIR").unwrap_or_default();
-        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
-    })
-}
-
-/// Strength and radius of the creases' shade.
-fn shade() -> [f32; 2] {
-    static SET: OnceLock<[f32; 2]> = OnceLock::new();
-    *SET.get_or_init(|| {
-        let mut shade = [1.0, 0.6];
-        let set = std::env::var("VICTORY_AMBIENT_SHADE").unwrap_or_default();
-        for (to, v) in shade.iter_mut().zip(set.split(',')) {
-            if let Ok(v) = v.trim().parse() {
-                *to = v;
-            }
-        }
-        shade
-    })
-}
-
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=8, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
 #define PX 160
 #define PY 90
 cbuffer Set : register(b0) {
-    float level; float constant; float strength; float radius;
-    float near; float tan_y; uint width; uint height;
-    float follow; float most; float air; float once;
+    float level; float constant; float near; float tan_y;
+    uint width; uint height; float follow; float most;
 };
 Texture2D<float> depth : register(t0);
-// Cells: the light they send out (then, at CELLS, the slow mean), from
-// CELLS + 1 on where they are, from SHARES on the share of the title's own
-// light at each of the 25 places of a cell the keep reads (x; y: written).
-#define SHARES (2 * CELLS + 1)
+// Cells: the light they send out (then, at CELLS, the slow mean),
+// and their positions from CELLS + 1 on.
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
@@ -250,9 +187,7 @@ void keep(uint3 at : SV_DispatchThreadID) {
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
         // Lamps and glints count, but not for everything.
         c /= max(1.0, dot(c, LUMA) / 20.0);
-        // Not the stand-in's own light, reflected (`once`).
-        float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
-        sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
+        sum += c;
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
@@ -307,28 +242,6 @@ void gather(uint3 at : SV_DispatchThreadID) {
     points[at0] = float4(red / whole - light.r * toward, light.r);
     points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
     points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
-}
-#endif
-
-#ifdef AIR
-RWTexture3D<float3> scattered : register(u0);
-// No more than a multiple of the light around: of the room as the last
-// seconds showed it, and of the surface seen in this direction (towards a
-// window the air outside may be as bright as the sky is).
-[RootSignature(RS)]
-[numthreads(8, 8, 2)]
-void clear_air(uint3 at : SV_DispatchThreadID) {
-    uint w, h, d;
-    scattered.GetDimensions(w, h, d);
-    if (at.x >= w || at.y >= h || at.z >= d) return;
-    uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
-    uint at0 = (q.y * PX + q.x) * 3;
-    float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
-    float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
-    float3 c = scattered[at];
-    float has = dot(c, LUMA);
-    if (has > cap) scattered[at] = c * (cap / has);
 }
 #endif
 
@@ -416,10 +329,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
     if (dot(n, c) > 0.0) n = -n;
     // How open it is (as in beloooo's cd9f78ce).
+    const float radius = 0.6;
     float open = 1.0;
     float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
-    if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
+    if (px >= 1.5 && c.z < 400.0) {
         float sum = 0.0;
         const int N = 12;
         for (int i = 0; i < N; i++) {
@@ -430,7 +344,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
             float over = dot(v, n) - 0.004 * c.z - 0.005;
             sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
         }
-        open = saturate(1.0 - strength * 2.0 * sum / N);
+        open = saturate(1.0 - 2.0 * sum / N);
     }
     float3 found;
     if (constant > 0.0) {
@@ -475,27 +389,14 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float top = max(dot(found, LUMA) * most, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
-    float3 now = max(was, found);
-    light[p] = pack(now);
-    if (once > 0.0) {
-        // At the places the next keep reads, the share of the light that is
-        // the title's own.
-        float2 gc = (float2(p) + 0.5) / size * float2(CX, CY);
-        uint2 cell = min(uint2(gc), uint2(CX - 1, CY - 1));
-        uint2 k = min(uint2((gc - float2(cell)) * 5.0), uint2(4, 4));
-        uint2 q = uint2((float2(cell) + (float2(k) + 0.5) / 5.0) * size / float2(CX, CY));
-        if (q.x == uint(p.x) && q.y == uint(p.y)) {
-            float share = dot(was, LUMA) / max(dot(now, LUMA), 1e-6);
-            cells[SHARES + (cell.y * CX + cell.x) * 25 + k.y * 5 + k.x] = float4(share, 1.0, 0.0, 0.0);
-        }
-    }
+    light[p] = pack(max(was, found));
 }
 #endif
 "#;
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
 struct Pass {
@@ -505,7 +406,6 @@ struct Pass {
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
-    air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
@@ -537,7 +437,6 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
-    let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
@@ -547,7 +446,6 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         place,
         gather,
         raise,
-        air,
         reflect,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
@@ -581,9 +479,8 @@ pub(crate) struct Views {
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
     /// The scene's depth, for [`Role::Resolve`].
     pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
-    /// The size of the image, and how many slices it has.
+    /// The size of the image.
     pub(crate) size: [u32; 2],
-    pub(crate) slices: u32,
     /// The size of the depth (the image's but for [`Role::Miss`]).
     pub(crate) depth_size: [u32; 2],
 }
@@ -700,9 +597,6 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         }
         return false;
     }
-    if role == Role::Air && (constant > 0.0 || air() == 0.0) {
-        return false;
-    }
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -713,18 +607,16 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     }
     list.keep(&pass.cells);
     list.keep(&pass.points);
-    let [strength, radius] = shade();
-    let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 12];
-    for (to, v) in words.iter_mut().zip(floats) {
-        *to = v.to_bits();
-    }
-    words[6] = views.depth_size[0];
-    words[7] = views.depth_size[1];
-    words[8] = 0.04f32.to_bits();
-    words[9] = 4.0f32.to_bits();
-    words[10] = air().to_bits();
-    words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
+    let words = [
+        level.to_bits(),
+        constant.to_bits(),
+        0.1f32.to_bits(),
+        0.45f32.to_bits(),
+        views.depth_size[0],
+        views.depth_size[1],
+        0.04f32.to_bits(),
+        4.0f32.to_bits(),
+    ];
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -732,7 +624,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -748,7 +640,6 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
@@ -797,57 +688,11 @@ mod tests {
     fn roles_by_name() {
         assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
-        assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
+        assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), None);
         assert_eq!(role(b"CS_TemporalResolve"), None);
         assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
         assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
         assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
-    }
-
-    /// The keep and raise as they act on the light, frame after frame, for
-    /// surfaces that send out `a` of the light they get and the title's own
-    /// light `title` on each (`VICTORY_AMBIENT_ONCE`'s model): the light it
-    /// settles at on each surface.
-    fn settle(level: f32, a: f32, title: &[f32], once: bool) -> Vec<f32> {
-        let mut light = title.to_vec();
-        let mut share = vec![1.0f32; title.len()];
-        for _ in 0..500 {
-            // Keep: what the surfaces sent out (the frame before), counted by
-            // the share of the title's own light there with `once`.
-            let sent: f32 = light
-                .iter()
-                .zip(&share)
-                .map(|(l, s)| a * l * if once { *s } else { 1.0 })
-                .sum::<f32>()
-                / title.len() as f32;
-            // Raise: never below the title's own light.
-            for (i, t) in title.iter().enumerate() {
-                light[i] = t.max(level * sent);
-                share[i] = t / light[i].max(1e-6);
-            }
-        }
-        light
-    }
-
-    /// Without it the stand-in's own light comes back to it: a lit wall and a
-    /// dark one settle at `level a t / 2 / (1 - level a / 2)` on the dark one,
-    /// a third more than one bounce at walls that send out 0.6, three
-    /// quarters more at 0.9. With it, one bounce of the title's light.
-    #[test]
-    fn once_is_one_bounce_of_the_titles_light() {
-        for a in [0.6f32, 0.9] {
-            let one_bounce = 0.8 * a * 1.0 / 2.0;
-            let fed = settle(0.8, a, &[1.0, 0.0], false)[1];
-            let once = settle(0.8, a, &[1.0, 0.0], true)[1];
-            assert!(
-                (fed - one_bounce / (1.0 - 0.8 * a / 2.0)).abs() < 1e-4,
-                "a={a}: fed back {fed}"
-            );
-            assert!((once - one_bounce).abs() < 1e-4, "a={a}: once {once}");
-            assert!(fed > 1.3 * once);
-        }
-        // Where the title's light is above the estimate nothing changes.
-        assert_eq!(settle(0.8, 0.6, &[1.0, 1.0], true), vec![1.0, 1.0]);
     }
 
     /// The passes compile with the system's compiler and the host takes them.
