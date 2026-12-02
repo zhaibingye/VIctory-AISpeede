@@ -428,17 +428,6 @@ fn give_back(streams: Vec<Vec<u64>>) {
 fn back_list(kind: u32) -> This {
     // Take ownership under BACKS, but acquire any host side outside the lock.
     let back = held(&BACKS).pop();
-    if super::thin_lazy_back() {
-        let mut list = match back {
-            // SAFETY: the pop transfers the box from BACKS; the previous
-            // recording and every user of its pointer have let go of it.
-            Some(back) => unsafe { Box::from_raw(back as *mut List) },
-            None => super::make_thin_back(kind),
-        };
-        // Retain a never-detached host; otherwise attach one for this RESET.
-        super::activate_thin_back(&mut list, kind);
-        return Box::into_raw(list).cast_const().cast();
-    }
     if let Some(back) = back {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
@@ -548,7 +537,7 @@ pub(crate) fn line(frames: f64) {
         PARKED_N.load(Relaxed),
         PENDING.load(Relaxed),
     );
-    super::thin_lazy_back_line();
+    super::list_usage_line();
 }
 
 #[inline]

@@ -41,7 +41,6 @@ use windows::core::s;
 use crate::host::{HostList, host, transition};
 
 pub(crate) mod batch;
-pub(crate) mod merge;
 
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
@@ -168,7 +167,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             for (uint j = 0; j < n; j++) {
                 uint c = costs[j];
                 if (c > 0 && next < BUDGET) {
-                    if (c <= BUDGET - next) next += c;
+                    next = (BUDGET - next < c) ? next : (next + c);
                 }
             }
             if (next == before) break;
@@ -185,7 +184,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint fit = 1;
             if (c > 0) {
                 fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
-                if (at < BUDGET && c <= BUDGET - at) at += c;
+                at = (at >= BUDGET || BUDGET - at < c) ? at : (at + c);
                 refused += 1 - fit;
                 biggest = max(biggest, c);
             }
@@ -3253,101 +3252,6 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         }
     }
 
-    /// Runs of executions joined ([`merge`]): a run held back is recorded
-    /// by the next title call before anything else, and by the list's close
-    /// at the latest, as one execution of its records a batch's slots apart
-    /// with a signature of that stride; each record runs once. With the
-    /// debug layer on, nothing recorded is invalid.
-    #[test]
-    fn host_list_records_held_runs() {
-        let Some(host) = super::host() else {
-            return;
-        };
-        let _ = host.log_messages();
-        let Ok(list) = host.new_list() else {
-            return;
-        };
-        let worker = compile_cs(&host.device, WORKER_CS).expect("worker shader must compile");
-        let one = one_argument(&host.device, 2, 12);
-        let joined = one_argument(&host.device, 2, batch::SLOT);
-        let Some((source, ptr)) = host.shared_buffer(1024) else {
-            return;
-        };
-        // Dispatch records 32 bytes apart, of 1 to 8 groups.
-        for i in 0..8u32 {
-            for (w, word) in [i + 1, 1, 1].into_iter().enumerate() {
-                // SAFETY: inside the mapping.
-                unsafe { ptr.cast::<u32>().add(i as usize * 8 + w).write_volatile(word) };
-            }
-        }
-        let Some((hits_buf, hits_ptr)) = host.shared_buffer(256) else {
-            return;
-        };
-        // SAFETY: a live buffer; the mapping holds 256 bytes and nothing runs.
-        let hits_gpu = unsafe {
-            std::ptr::write_bytes(hits_ptr, 0, 256);
-            hits_buf.GetGPUVirtualAddress()
-        };
-        let (mut table, scratch) = open_batch(&list, (1, &source), &[(1, source.clone())]).unwrap();
-        // SAFETY: an open list; the worker's root signature and pipeline;
-        // buffers the test holds until the list has run.
-        unsafe {
-            list.list.SetComputeRootSignature(&worker.root);
-            list.list.SetPipelineState(&worker.pso);
-            list.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
-        }
-        let call = |calls, at| merge::Call {
-            calls,
-            rebinds: [0; 2],
-            kind: 2,
-            pipeline: 1,
-            single: true,
-            alone: false,
-            clamped: false,
-            epoch: 0,
-            buffer: scratch.as_raw() as usize,
-            at,
-            step: batch::SLOT,
-        };
-        // Records 0 to 2 held as one run, then 3 and 4.
-        for records in [0..3u64, 3..5] {
-            let calls = list.title_calls();
-            for r in records.clone() {
-                let at = table.place(1, r * 32, 2).unwrap();
-                let mut run = list.indirect_run();
-                if r == records.start {
-                    *run = Some((
-                        merge::Run::of(&call(calls, at), 0),
-                        Some(merge::Held { signature: one.clone(), buffer: scratch.clone() }),
-                    ));
-                    drop(run);
-                    list.hold_indirect();
-                    continue;
-                }
-                let Some((held_run, Some(held))) = run.as_mut() else {
-                    panic!("the run is held");
-                };
-                assert_eq!(merge::verdict(Some(held_run), &call(calls, at)), merge::Verdict::Joins);
-                held_run.join(&call(calls, at), 0);
-                held.signature = joined.clone();
-            }
-            if records.start == 0 {
-                list.title_call();
-                assert_eq!(list.title_calls(), calls + 1);
-                assert!(list.indirect_run().as_ref().is_some_and(|(r, held)| r.records == 3 && held.is_none()));
-            }
-        }
-        list.close();
-        assert!(list.indirect_run().as_ref().is_some_and(|(r, held)| r.records == 2 && held.is_none()));
-        assert_eq!(host.log_messages(), None, "the debug layer found an error");
-        host.execute(&[&list]);
-        list.reset();
-        assert!(list.indirect_run().is_none());
-        // SAFETY: the list has run; a mapped buffer.
-        let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
-        assert_eq!(hits, 1 + 2 + 3 + 4 + 5, "every record of both runs runs once");
-    }
-
     /// What clamps of a frame cost on the card one by one and in batches
     /// (ignored: a measurement): 2,355 executions of an empty dispatch, in
     /// 49 lists' worth of runs, as in the captured frame.
@@ -3495,8 +3399,7 @@ void work() {
         /// Nothing, and each draw an indirect execution of one record (the
         /// records a batch's slots apart, as the layer runs the title's).
         Indirect,
-        /// The same records in one indirect execution of them all
-        /// (`super::merge`'s joining).
+        /// The same records in one indirect execution of them all.
         Joined,
     }
 

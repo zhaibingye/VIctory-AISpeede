@@ -62,12 +62,6 @@ fn beside_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_BESIDE").is_none_or(|v| v != "0"))
 }
 
-// Kept for the host until it removes the retired skip branch. The Had
-// counters still measure overlapping fetches without eliding any of them.
-pub(crate) const fn skip_on() -> bool {
-    false
-}
-
 /// Since the last frame-rate line; microseconds first.
 pub(crate) mod stat {
     /// Which pieces to fetch; their list recorded and sent.
