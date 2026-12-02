@@ -215,12 +215,6 @@ fn preferences(o: &LaunchOptions, menu: &[(String, String)]) -> Result<(Preferen
     .into_iter()
     .map(|key| (key.to_owned(), "1".to_owned()))
     .collect();
-    // BVH is opt-in. Supply the estimates only on the non-BVH route;
-    // saved and explicit values (including a saved empty OFF) still override.
-    if set("VICTORY_BVH_BUILDER").or_else(|| saved("VICTORY_BVH_BUILDER")) != Some("1") {
-        s.insert("VICTORY_AMBIENT".into(), "0.8".into());
-        s.insert("VICTORY_AMBIENT_SPECULAR".into(), "1".into());
-    }
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
         if v.is_empty() {
             s.remove(k);
@@ -261,9 +255,12 @@ fn preferences(o: &LaunchOptions, menu: &[(String, String)]) -> Result<(Preferen
         !matches!(
             key.as_str(),
             "VICTORY_WATER_LIGHT"
+                | "VICTORY_AMBIENT"
                 | "VICTORY_AMBIENT_AIR"
                 | "VICTORY_AMBIENT_ONCE"
                 | "VICTORY_AMBIENT_SHADE"
+                | "VICTORY_AMBIENT_SPECULAR"
+                | "VICTORY_AMBIENT_SPECULAR_ALPHA"
                 | "VICTORY_ACTIVATE_RAYS"
                 | "VICTORY_RT_RESOLVE"
                 | "VICTORY_EARLY_DEPTH"

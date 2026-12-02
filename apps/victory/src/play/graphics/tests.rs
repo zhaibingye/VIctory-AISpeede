@@ -84,31 +84,33 @@ fn clean_start_only_requests_auto_quality_and_never_loads_fg() {
 }
 
 #[test]
-fn no_bvh_uses_the_estimates_unless_explicitly_overridden() {
+fn launcher_leaves_lighting_to_the_runtime() {
     let mut o = LaunchOptions {
         upscaler: Some("off".into()),
         ..Default::default()
     };
-    let check = |o: &LaunchOptions, menu: &str, expected| {
+    let check = |o: &LaunchOptions, menu: &str, bvh| {
         let s = only_want(o, menu, None, NONE, NONE);
-        assert_eq!(
-            ["VICTORY_BVH_BUILDER", "VICTORY_AMBIENT", "VICTORY_AMBIENT_SPECULAR"]
-                .map(|k| s.get(k).map(String::as_str)),
-            expected,
-        );
+        assert_eq!(s.get("VICTORY_BVH_BUILDER").map(String::as_str), bvh);
+        for key in ["VICTORY_AMBIENT", "VICTORY_AMBIENT_SPECULAR", "VICTORY_AMBIENT_SPECULAR_ALPHA"] {
+            assert!(!s.contains_key(key), "{key}");
+        }
     };
-    check(&o, "", [None, Some("0.8"), Some("1")]);
-    check(&o, "VICTORY_BVH_BUILDER=", [None, Some("0.8"), Some("1")]);
-    check(&o, "VICTORY_BVH_BUILDER=1", [Some("1"), None, None]);
+    check(&o, "", None);
     check(
         &o,
-        "VICTORY_AMBIENT=\nVICTORY_AMBIENT_SPECULAR=0.5",
-        [None, None, Some("0.5")],
+        "VICTORY_BVH_BUILDER=\nVICTORY_AMBIENT=constant:0.5\nVICTORY_AMBIENT_SPECULAR=0\nVICTORY_AMBIENT_SPECULAR_ALPHA=1",
+        None,
     );
-    o.more = vec!["VICTORY_BVH_BUILDER=0".into(), "VICTORY_AMBIENT=0.6".into()];
-    check(&o, "VICTORY_BVH_BUILDER=1", [Some("0"), Some("0.6"), Some("1")]);
-    o.more = vec!["VICTORY_BVH_BUILDER=1".into()];
-    check(&o, "VICTORY_BVH_BUILDER=", [Some("1"), None, None]);
+    o.more = [
+        "VICTORY_BVH_BUILDER=1",
+        "victory_ambient=0",
+        "VICTORY_AMBIENT_SPECULAR=0.5,1",
+        "VICTORY_AMBIENT_SPECULAR_ALPHA=1",
+    ]
+    .map(str::to_owned)
+    .into();
+    check(&o, "VICTORY_BVH_BUILDER=", Some("1"));
 }
 
 #[test]

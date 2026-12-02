@@ -459,7 +459,7 @@ mod tests {
         let menu = parse_menu(
             "# Saved by the F1 menu\r\nVICTORY_MENU_FRAMEGEN=6\r\nVICTORY_MENU_CONSOLE=series-x\r\n\
              VICTORY_MENU_RES=1080to1440\r\nVICTORY_MENU_DLSS=performance\r\nVICTORY_MENU_FPS=60\r\n\
-             VICTORY_BVH_BUILDER=\r\nVICTORY_AMBIENT=0.5\r\nVICTORY_FULLSCREEN=\r\nnot a setting=1\r\n",
+             VICTORY_BVH_BUILDER=\r\nVICTORY_NEW=2\r\nVICTORY_FULLSCREEN=\r\nnot a setting=1\r\n",
         );
         let s = settings(&options(), &menu, Some(Path::new("x")));
         let get = |k: &str| s.get(k).map(String::as_str);
@@ -470,7 +470,7 @@ mod tests {
         assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("80"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("16667"));
         // a switch with a value is set, an empty one unset; the menu's own choices are not switches
-        assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_FULLSCREEN")), (Some("0.5"), None));
+        assert_eq!((get("VICTORY_NEW"), get("VICTORY_FULLSCREEN")), (Some("2"), None));
         assert_eq!(get("VICTORY_BVH_BUILDER"), None);
         assert_eq!(get("VICTORY_MENU_FRAMEGEN"), Some("6"));
     }
@@ -479,14 +479,14 @@ mod tests {
     fn options_and_set_are_applied() {
         let mut o = options();
         (o.dlss, o.framegen, o.fps) = (Some("off".to_owned()), Some(4), Some(30));
-        o.more = vec!["VICTORY_AMBIENT=0".to_owned(), "VICTORY_NEW = 2".to_owned()];
+        o.more = vec!["VICTORY_NEW = 2".to_owned()];
         let old_menu = parse_menu("VICTORY_MENU_DLSS=quality\nVICTORY_MENU_FRAMEGEN=6");
         let s = settings(&o, &old_menu, Some(Path::new("x")));
         let get = |k: &str| s.get(k).map(String::as_str);
         // explicit off overrides the previous F1 choice; no DLSS, so no frame generation either
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_FRAMEGEN")), (None, None));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("33333"));
-        assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_NEW")), (Some("0"), Some("2")));
+        assert_eq!(get("VICTORY_NEW"), Some("2"));
     }
 
     #[test]
