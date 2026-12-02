@@ -21,8 +21,8 @@
 //! fixed-size blocks until their flight fence. Split by default only when
 //! that reduces padding; a run or scatter crossing a block boundary is
 //! issued in physical pieces. `VICTORY_STREAM_SEND=0` keeps contiguous
-//! packets. BVH and explicit BAR upload keep their old default; `=1` forces
-//! the experimental all-large-packets policy.
+//! packets. BVH keeps contiguous packets unless `=1` forces the
+//! all-large-packets policy.
 
 mod stream;
 #[cfg(test)]
@@ -234,11 +234,11 @@ impl StreamPolicy {
     }
 }
 
-fn stream_policy(request: Option<&std::ffi::OsStr>, bvh: bool, bar: bool) -> StreamPolicy {
+fn stream_policy(request: Option<&std::ffi::OsStr>, bvh: bool) -> StreamPolicy {
     match request {
         Some(v) if v == "1" => StreamPolicy::All,
         Some(_) => StreamPolicy::Off,
-        None if bvh || bar => StreamPolicy::Off,
+        None if bvh => StreamPolicy::Off,
         None => StreamPolicy::SaveCapacity,
     }
 }
@@ -248,7 +248,7 @@ fn streaming() -> StreamPolicy {
     *POLICY.get_or_init(|| {
         let request = std::env::var_os("VICTORY_STREAM_SEND");
         let bvh = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
-        stream_policy(request.as_deref(), bvh, on_card())
+        stream_policy(request.as_deref(), bvh)
     })
 }
 
@@ -338,22 +338,8 @@ impl Drop for Busy {
     }
 }
 
-/// At most this much is kept (of the card's memory, with [`on_card`]).
-fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
-}
-
-/// Whether the memory lies in the card's memory, written by the CPU through
-/// the bus (`VICTORY_SEND_BAR=1`): the copies on the card's drawing queue, which
-/// nothing overlaps, then cross no bus. In a captured frame they took 5.4 ms of
-/// the card's 30 (342 copies), and take 0.4 this way; but filling it takes the
-/// submitting thread 8-9 ms a frame instead of 3 (73-93 MB, run card-3 against
-/// card-1), so it is a loss while the card waits for that thread: off by
-/// default.
-fn on_card() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
-}
+/// Maximum idle upload capacity shared by single slabs and stream blocks.
+const KEPT: u64 = 768 << 20;
 
 fn slab(host: &Host, size: u64, exact: bool) -> Option<Slab> {
     {
@@ -384,15 +370,7 @@ fn slab(host: &Host, size: u64, exact: bool) -> Option<Slab> {
     } else {
         size.max(BLOCK).checked_next_power_of_two()?
     };
-    let mapped = if on_card() {
-        host.mapped_card_buffer(size, false)
-    } else {
-        None
-    };
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => host.upload_buffer(size)?,
-    };
+    let (buffer, data) = host.upload_buffer(size)?;
     name(&buffer, || "bytes a submission sends up".into());
     // SAFETY: this committed buffer's GPU address is stable for its lifetime.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -415,13 +393,13 @@ fn recycle(slabs: impl IntoIterator<Item = Slab>) {
     let dropped = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         spare.extend(slabs.into_iter().map(|value| Idle {
-            returned: (value.stream_block && !on_card()).then_some(now),
+            returned: value.stream_block.then_some(now),
             value,
         }));
         spare.sort_by_key(|m| m.value.size);
         let mut total: u64 = spare.iter().map(|m| m.value.size).sum();
         let mut keep = spare.len();
-        while total > kept() {
+        while total > KEPT {
             keep -= 1;
             total -= spare[keep].value.size;
         }
@@ -433,7 +411,7 @@ fn recycle(slabs: impl IntoIterator<Item = Slab>) {
 /// Reclaim only idle non-local blocks, using the existing host-RAM policy.
 /// Acquiring and unlinking share a lock; the driver release is outside it.
 pub(super) fn let_go_idle() {
-    if streaming() == StreamPolicy::Off || on_card() {
+    if streaming() == StreamPolicy::Off {
         return;
     }
     let now = now_ms();
@@ -788,12 +766,11 @@ mod tests {
     fn stream_default_only_applies_to_the_tested_upload_route() {
         use std::ffi::OsStr;
         use StreamPolicy::*;
-        assert_eq!(stream_policy(None, false, false), SaveCapacity);
-        assert_eq!(stream_policy(None, true, false), Off);
-        assert_eq!(stream_policy(None, false, true), Off);
-        assert_eq!(stream_policy(Some(OsStr::new("0")), false, false), Off);
-        assert_eq!(stream_policy(Some(OsStr::new("1")), true, false), All);
-        assert_eq!(stream_policy(Some(OsStr::new("unknown")), false, false), Off);
+        assert_eq!(stream_policy(None, false), SaveCapacity);
+        assert_eq!(stream_policy(None, true), Off);
+        assert_eq!(stream_policy(Some(OsStr::new("0")), false), Off);
+        assert_eq!(stream_policy(Some(OsStr::new("1")), true), All);
+        assert_eq!(stream_policy(Some(OsStr::new("unknown")), false), Off);
         assert!(!SaveCapacity.uses_blocks(BLOCK + 1));
         assert!(!SaveCapacity.uses_blocks(2 * BLOCK));
         assert!(SaveCapacity.uses_blocks(2 * BLOCK + 1));

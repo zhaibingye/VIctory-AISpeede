@@ -102,44 +102,18 @@ use crate::upload::Reservation;
 const COPIES: u32 = (1 << 12) - 1;
 /// A directory page.
 const PAGE: u64 = 1 << 16;
-/// An ordinary arena's capacity. After a failed request, smaller arenas
-/// can use the same layout: the directory encodes a copy and byte offset,
-/// not an arena index with a fixed stride.
+/// Maximum extent of a new arena; the final arena may use fewer pages.
 const ARENA: u64 = 64 << 20;
-const ARENA_FALLBACK: [u64; 2] = [16 << 20, 4 << 20];
 
-fn arena_fallback() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ARENA_FALLBACK").is_some_and(|value| value == "1"))
+fn arena_size(available_pages: usize) -> u64 {
+    available_pages.min((ARENA / PAGE) as usize) as u64 * PAGE
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum ArenaAddError {
     Source,
     Buffer,
     Descriptor,
-}
-
-/// Try the usual extent first. Retry a storage failure at smaller sizes,
-/// not a descriptor failure: smaller buffers would still need a number.
-fn grow_arena(
-    available_pages: usize,
-    fallback: bool,
-    mut add: impl FnMut(u64) -> Result<(), ArenaAddError>,
-) -> Option<u64> {
-    let primary = available_pages.min((ARENA / PAGE) as usize) as u64 * PAGE;
-    if primary == 0 {
-        return None;
-    }
-    let smaller = ARENA_FALLBACK.into_iter().filter(|&len| fallback && len < primary);
-    for len in std::iter::once(primary).chain(smaller) {
-        match add(len) {
-            Ok(()) => return Some(len),
-            Err(ArenaAddError::Descriptor) => break,
-            Err(ArenaAddError::Source | ArenaAddError::Buffer) => {}
-        }
-    }
-    None
 }
 
 /// What is compared at a time.
@@ -883,18 +857,8 @@ impl Memory {
     /// not made visible until all its allocations and its number exist.
     fn another(&mut self) -> bool {
         let remaining = MOST.saturating_sub(self.pages.len() + self.free.len());
-        let fallback = arena_fallback();
-        let mut attempts = 0;
-        let added = grow_arena(remaining, fallback, |len| {
-            attempts += 1;
-            self.add_arena(len)
-        });
-        if let Some(len) = added
-            && attempts > 1
-        {
-            tracing::info!(bytes = len, attempts, free_pages = self.free.len(), "title memory by address: smaller arena published after allocation failure");
-        }
-        added.is_some()
+        let len = arena_size(remaining);
+        len != 0 && self.add_arena(len).is_ok()
     }
 
     fn add_arena(&mut self, len: u64) -> Result<(), ArenaAddError> {
@@ -1914,7 +1878,7 @@ pub(crate) fn ready(
     written: &[u64],
     constants: &[u32],
     use_: Use,
-    threads: Option<[u32; 3]>,
+    _trace_threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
@@ -1934,7 +1898,7 @@ pub(crate) fn ready(
     }
     #[cfg(feature = "diagnostics")]
     if use_ != Use::Reads {
-        m.trace.dispatch(frame, list, addresses, written, constants, threads);
+        m.trace.dispatch(frame, list, addresses, written, constants, _trace_threads);
     }
     let builds = use_ != Use::Reads;
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
@@ -2284,49 +2248,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn arena_storage_failure_can_retry_a_smaller_extent_without_exceeding_remaining_pages() {
-        let mut attempts = Vec::new();
-        assert_eq!(grow_arena(1024, true, |len| {
-            attempts.push(len);
-            if len > 4 << 20 { Err(ArenaAddError::Buffer) } else { Ok(()) }
-        }), Some(4 << 20));
-        assert_eq!(attempts, [64 << 20, 16 << 20, 4 << 20]);
-        assert_eq!(grow_arena(17, true, |len| {
-            assert_eq!(len, 17 * PAGE);
-            Ok(())
-        }), Some(17 * PAGE));
-        assert_eq!(grow_arena(0, true, |_| panic!("no capacity")), None);
+    fn arena_size_caps_an_extent_at_remaining_pages() {
+        assert_eq!(arena_size(0), 0);
+        assert_eq!(arena_size(17), 17 * PAGE);
+        assert_eq!(arena_size(1024), ARENA);
+        assert_eq!(arena_size(MOST), ARENA);
     }
 
     #[test]
-    fn arena_descriptor_failure_and_disabled_fallback_do_not_retry() {
-        for (fallback, error) in [(true, ArenaAddError::Descriptor), (false, ArenaAddError::Source)] {
-            let mut count = 0;
-            assert_eq!(grow_arena(1024, fallback, |len| {
-                assert_eq!(len, ARENA);
-                count += 1;
-                Err(error)
-            }), None);
-            assert_eq!(count, 1);
-        }
-    }
-
-    #[test]
-    fn native_arena_fallback_publishes_only_the_pages_it_backed() {
+    fn native_short_arena_publishes_only_the_pages_it_backed() {
         let Some(mut memory) = Memory::new_backing(false) else {
-            eprintln!("no D3D12 by-address host; skipping native arena fallback");
+            eprintln!("no D3D12 by-address host; skipping native short arena");
             return;
         };
-        let mut primary_failed = false;
-        let added = grow_arena(1024, true, |len| {
-            if len > 4 << 20 {
-                primary_failed = true;
-                return Err(ArenaAddError::Buffer);
-            }
-            memory.add_arena(len)
-        });
-        assert!(primary_failed);
-        assert_eq!(added, Some(4 << 20));
+        memory.add_arena(arena_size(64)).unwrap();
         assert_eq!(memory.arenas.len(), 1);
         let copy = memory.arenas[0];
         let (base, len) = memory.copies[copy].span();
@@ -2362,7 +2297,7 @@ mod tests {
         assert_eq!(memory.copy_of(first_page), Some(other.copy));
         assert_eq!(memory.copy_of(first_page + 64), Some(reused.copy));
         assert_eq!(memory.card_page(first_page + 63).unwrap().1, 63 * PAGE);
-        eprintln!("native arena fallback: two extents, exact slot bounds and slot reuse");
+        eprintln!("native short arena: two extents, exact slot bounds and slot reuse");
     }
 
     #[test]

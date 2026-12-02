@@ -440,10 +440,7 @@ pub(crate) fn twin_plane_resource<'a>(
 /// or R8 for the stencil plane of a format that has one, with unordered
 /// access only. A format with a stencil plane gets a twin for its depth
 /// plane too, R16 for the console's 16-bit depth-stencil formats and R32
-/// otherwise. `VICTORY_DEPTH_TWINS=0` makes none (such views stay null),
-/// `VICTORY_DEPTH_TWINS=stencil` only those of formats with a stencil
-/// plane, `VICTORY_DEPTH_TWINS=nodepth` none for the depth planes of such
-/// formats.
+/// otherwise. `VICTORY_DEPTH_TWINS=0` makes none (such views stay null).
 #[cfg(windows)]
 fn twin_texture(
     desc: &ResourceDesc,
@@ -469,12 +466,6 @@ fn twin_texture(
     const R8_TYPELESS: u32 = 60;
     let typeless = family(pc_format(desc.format));
     let stencil = WITH_STENCIL.contains(&typeless);
-    static STENCIL_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let stencil_only = *STENCIL_ONLY
-        .get_or_init(|| std::env::var_os("VICTORY_DEPTH_TWINS").is_some_and(|v| v == "stencil"));
-    if !stencil && stencil_only {
-        return None;
-    }
     if !(stencil || ONE_PLANE.contains(&typeless)) || desc.sample_count > 1 {
         TWINS[1].fetch_add(1, Relaxed);
         return None;
@@ -545,10 +536,7 @@ fn twin_texture(
     // The twin of the depth plane of a format with a stencil plane: R16
     // typeless (53) for the console's 16-bit depth-stencil formats (118 to
     // 120), whose shaders write 16-bit steps, R32 typeless (39) otherwise.
-    static NO_PLANE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let no_plane = *NO_PLANE
-        .get_or_init(|| std::env::var_os("VICTORY_DEPTH_TWINS").is_some_and(|v| v == "nodepth"));
-    let plane = if stencil && !no_plane {
+    let plane = if stencil {
         d.format = if (118..=120).contains(&desc.format) {
             53
         } else {
@@ -1485,8 +1473,7 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// one layer were found at first, and the programs behind the others read
 /// the title's unwritten memory - the sky light cache's second stage wrote
 /// all zeros from a first stage that held light (run 88).
-/// `VICTORY_ALIAS_COPY=0`: none is found, as before; `=1`: only textures
-/// of one level and one layer, as at first.
+/// `VICTORY_ALIAS_COPY=0`: no host alias source is used.
 #[cfg(windows)]
 fn with_alias_source<T>(this: This, select: impl FnOnce(This) -> Option<T>) -> Option<T> {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1496,19 +1483,12 @@ fn with_alias_source<T>(this: This, select: impl FnOnce(This) -> Option<T>) -> O
     {
         return None;
     }
-    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let whole =
-        *WHOLE.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "1"));
     let r = resource(this);
     // A level count of 0 asks for a full chain: not counted here.
-    let one = |d: &ResourceDesc| {
-        d.dimension != BUFFER
-            && d.mip_levels >= 1
-            && d.depth_or_array_size >= 1
-            && (whole || (d.mip_levels == 1 && d.depth_or_array_size == 1))
-            && d.sample_count <= 1
+    let eligible = |d: &ResourceDesc| {
+        d.dimension != BUFFER && d.mip_levels >= 1 && d.depth_or_array_size >= 1 && d.sample_count <= 1
     };
-    if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one(&r.desc) {
+    if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !eligible(&r.desc) {
         return None;
     }
     // Under the table's lock: a texture leaves it before it is freed.
@@ -1516,7 +1496,7 @@ fn with_alias_source<T>(this: This, select: impl FnOnce(This) -> Option<T>) -> O
     let other = *targets.get(&(r.data() as u64))? as This;
     let o = resource(other);
     const DEPTH: u32 = 0x2;
-    let same = one(&o.desc)
+    let same = eligible(&o.desc)
         && o.desc.dimension == r.desc.dimension
         && o.desc.width == r.desc.width
         && o.desc.height == r.desc.height
@@ -2399,15 +2379,12 @@ pub(crate) fn let_go_idle() {
         by_age.sort_unstable();
     }
     // Without one, while textures are kept for minutes, a part of them at
-    // each look, the next one at the next: a play has over 100,000
-    // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
+    // each look, the next one at the next: a play has over 100,000.
     const PART: usize = 8192;
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
     let part = if most != u64::MAX {
         0
-    } else if whole || idle_ms < 60_000 {
+    } else if idle_ms < 60_000 {
         usize::MAX
     } else {
         PART
@@ -2837,12 +2814,6 @@ fn host_texture(
         });
     }
     texture
-}
-
-// Remove with the levels-on-demand view adjustment in descriptor/host.rs.
-#[cfg(windows)]
-pub(crate) fn first_shown(_this: This) -> Option<u32> {
-    None
 }
 
 /// A texture's console memory and description; `None` for buffers.

@@ -365,13 +365,6 @@ fn write_skip() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WRITE_SKIP").is_none_or(|v| v != "0"))
 }
 
-/// Whether single-record executions use the batched clamp.
-/// `VICTORY_INDIRECT_BATCH=0` clamps each execution separately.
-fn batches() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_BATCH").is_none_or(|v| v != "0"))
-}
-
 struct Batch {
     table: crate::indirect::batch::Table,
     scratch: ID3D12Resource,
@@ -5169,7 +5162,7 @@ impl State {
             return false;
         }
         // One record without a count: use the batch clamp when available.
-        let batched = if batches() && max == 1 && count.is_none() {
+        let batched = if max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {

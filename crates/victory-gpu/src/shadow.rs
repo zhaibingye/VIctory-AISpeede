@@ -92,11 +92,9 @@ pub(crate) struct Shadow {
     window: bool,
     /// A by-address copy whose shader side owns `len` bytes of [`BY_ADDRESS_CARD_BYTES`].
     by_address_on_card: bool,
-    /// Of a copy with two sides: only the dwords the title changed go up,
-    /// as with [`send_changed`] ([`by_address`]).
+    /// Of a copy with two sides: send only changed dwords when the owner
+    /// requires it (for example, [`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
-    /// A window in card memory the CPU maps ([`window_mapped_for`]).
-    mapped: bool,
 }
 
 enum CpuSide {
@@ -245,6 +243,7 @@ fn card_limits() -> (u64, u64) {
         {
             min_bytes = kib << 10;
         }
+        #[cfg(test)]
         if card_all() {
             min_bytes = 0;
         }
@@ -349,9 +348,7 @@ fn carded(shadow: &Arc<Shadow>) {
 pub(crate) static CARD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 pub(crate) fn live_span_bytes() -> u64 {
-    CARD_BYTES[0].load(Ordering::Relaxed)
-        + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
-        + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
+    CARD_BYTES[0].load(Ordering::Relaxed) + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
 }
 
 /// [`CARD_STATS`], taken; then the copies in the card's memory, their
@@ -362,9 +359,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
     out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
-    out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
-        + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
-        + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
+    out[8] = live_span_bytes();
     out[9] = CARD_BYTES[1].load(Ordering::Relaxed);
     out
 }
@@ -381,10 +376,16 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// compare's requirements. A failed placement keeps the ordinary L0 copy.
 fn card_for(size: u64, prefer_writable: bool) -> Option<ID3D12Resource> {
     let there = card_room_for(size, prefer_writable);
-    if there.is_some() || !card_all() || size >= 1 << 30 {
-        return there;
+    #[cfg(test)]
+    if there.is_none() && card_all() && size < 1 << 30 {
+        return test_card_in_pc(size);
     }
-    // Two sides all the same, the card's in the PC's memory.
+    there
+}
+
+/// Two sides in system memory for the submission ownership fixtures.
+#[cfg(test)]
+fn test_card_in_pc(size: u64) -> Option<ID3D12Resource> {
     let host = host()?;
     if !cards() || !host.card_ready() {
         return None;
@@ -394,15 +395,9 @@ fn card_for(size: u64, prefer_writable: bool) -> Option<ID3D12Resource> {
     Some(buffer)
 }
 
-/// Whether every title buffer's copy has two sides, however small
-/// (`VICTORY_CARD_ALL=1`; off by default).
-///
-/// A copy with one side, in the PC's memory, is what the card reads while
-/// our refreshes write it: a submission that is prepared changes it under
-/// the ones in the air ahead of it. The title's CPU does not write what they
-/// still read, but its own buffer copies are done by us at preparing
-/// (`crate::host::send` has the order of those right for copies with two
-/// sides), and so are the bytes put in beside shaders' writes.
+/// `VICTORY_CARD_ALL=1` lets native fixtures exercise two-sided copies
+/// even for small title buffers or when the card's admission budget is full.
+#[cfg(test)]
 fn card_all() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"))
@@ -471,7 +466,7 @@ fn card_size_eligible(size: u64, minimum: u64, usage_exception: bool) -> bool {
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
-/// memory (`VICTORY_CARD_WINDOWS_MB`; 0, the default, none).
+/// memory (`VICTORY_CARD_WINDOWS_MB`; 0 disables it explicitly).
 ///
 /// Windows are two thirds of the PC memory the card shares (run 104: 861
 /// windows, 3,552 MB of 5,400), and every draw that takes vertices, indices
@@ -514,80 +509,11 @@ fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
     }
 }
 
+/// Maximum percentage of the local budget a new window can fill.
+const WINDOW_BUDGET_PERCENT: u64 = 80;
+
 /// Bytes alive of windows' card sides ([`window_card_most`]).
 static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
-
-/// A buffer in the card's memory for a window of `size` bytes, if it is to
-/// be there ([`window_card_most`]).
-fn window_card_for(size: u64) -> Option<ID3D12Resource> {
-    let there = window_room_for(size);
-    if there.is_some() || !windows_own() || !cards() {
-        return there;
-    }
-    // Two sides all the same, the card's in the PC's memory.
-    let host = host()?;
-    if !host.card_ready() {
-        return None;
-    }
-    let (buffer, _) = host.shared_buffer(size)?;
-    WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
-    Some(buffer)
-}
-
-/// The most bytes of windows outside buffers that lie in the card's memory
-/// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; 0, the
-/// default, none): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no CPU's side, no
-/// copy to send and no list of changes, unlike [`window_card_most`]. The CPU
-/// only writes them, as no shader is declared to write a window; if one were,
-/// its snapshot and compare would read through the bus, right but slow. In a
-/// captured frame the lists take 26 ms of the card instead of 29, the frame 32
-/// instead of 36; filling them costs the CPU what it did.
-///
-/// Windows go there while a fifth of the card's budget is free, as with
-/// [`window_room_for`], which this comes before.
-fn window_mapped_most() -> u64 {
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| {
-        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
-    })
-}
-
-/// Bytes alive of windows in card memory the CPU maps.
-static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
-
-/// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
-/// to be there ([`window_mapped_most`]).
-fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    let most = window_mapped_most();
-    if most == 0 {
-        return None;
-    }
-    let host = host()?;
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
-    {
-        return None;
-    }
-    if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
-        WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
-        return None;
-    }
-    let made = host.mapped_card_buffer(size, true);
-    if made.is_none() {
-        WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
-    }
-    made
-}
-
-/// Whether windows outside buffers have two sides too, so that submissions
-/// in the air read the bytes they were prepared with (`VICTORY_WINDOWS_OWN=1`;
-/// off by default: it takes the windows' bytes again, 3.3 GB in capture
-/// replay2, and what changes in them under submissions in the air is what the
-/// title's CPU writes, which it does not while they read it).
-fn windows_own() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_OWN").is_some_and(|v| v == "1"))
-}
 
 /// Windows outside buffers since the start, how many and their bytes: made
 /// with a side in the card's memory; made in the PC's memory alone; and of
@@ -613,7 +539,7 @@ pub(crate) fn window_line() {
     tracing::info!(
         "windows outside buffers made since the start: {} with a side in the card's memory ({} MB), {} in the PC's memory alone \
          ({} MB: the card reads those over the bus); of the latter {} ({} MB) because the card had less than {} % of its budget \
-         free (VICTORY_WINDOWS_LATE=1: 3 %), {} ({} MB) for want of room under {} MB (VICTORY_CARD_WINDOWS_MB); alive now on \
+         free, {} ({} MB) for want of room under {} MB (VICTORY_CARD_WINDOWS_MB); alive now on \
          the card with the memory by address: {} MB; of the memory by address made since the start {} pieces ({} MB) lie in the \
          card's own memory and {} ({} MB) in the PC's (counted with the card's in the number before)",
         n(0),
@@ -622,7 +548,7 @@ pub(crate) fn window_line() {
         n(3) >> 20,
         n(4),
         n(5) >> 20,
-        100 - window_line_hundredths(),
+        100 - WINDOW_BUDGET_PERCENT,
         n(6),
         n(7) >> 20,
         window_card_most() >> 20,
@@ -634,31 +560,8 @@ pub(crate) fn window_line() {
     );
 }
 
-/// Whether a window still goes to the card when the textures have filled it
-/// (`VICTORY_WINDOWS_LATE=1`; off by default).
-///
-/// A window got its side on the card only while a fifth of the card's budget
-/// was free. The texture queue fills the card to its own line (92 % of the
-/// budget: "the texture queue's room ... against a line of 9375 MB"), so
-/// from the first minute in the world every new window stayed in the PC's
-/// memory, whatever was left of the windows' own room
-/// ([`window_card_most`]): run 410 ended with 9,087 MB in use of 10,143 (90
-/// %). With the switch a window goes up while 3 % of the budget is free, as
-/// a title buffer does with its room kept (`card_room_kept_on`), still at
-/// most [`window_card_most`] bytes of them in all. The texture queue counts
-/// what the card holds, so the textures' share shrinks by what the windows
-/// take: at most the windows' room, which the budget rule meant for them.
-fn windows_late() -> bool {
-    crate::asked_for!("VICTORY_WINDOWS_LATE")
-}
-
-/// The hundredths of the card's budget a new window may fill it to.
-fn window_line_hundredths() -> u64 {
-    if windows_late() { 97 } else { 80 }
-}
-
-/// [`window_card_for`] in the card's own memory.
-fn window_room_for(size: u64) -> Option<ID3D12Resource> {
+/// A local buffer for a window, within both the window and card budgets.
+fn window_card_for(size: u64) -> Option<ID3D12Resource> {
     let most = window_card_most();
     if most == 0 || !cards() {
         return None;
@@ -668,7 +571,7 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * window_line_hundredths()
+        && used + size > budget / 100 * WINDOW_BUDGET_PERCENT
     {
         window_made(2, size);
         return None;
@@ -1588,30 +1491,10 @@ pub(crate) fn wide_back() -> bool {
 
 type Job = Box<dyn FnOnce() + Send>;
 
-/// Threads kept for [`wide`]: what they are to do, and the word that there
-/// is something.
+/// Threads kept for [`wide`] and their shared job queue.
 struct Workers {
     jobs: Mutex<std::collections::VecDeque<Job>>,
     more: std::sync::Condvar,
-    /// How many jobs there are, for [`spin`].
-    there: std::sync::atomic::AtomicUsize,
-}
-
-/// Waits awake until `there` says so, `VICTORY_WIDE_SPIN` microseconds at
-/// most (0, the default: not at all): asleep, a thread is woken in 50 us and
-/// more, 95 times a frame.
-fn spin(there: impl Fn() -> bool) {
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| std::env::var("VICTORY_WIDE_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
-    if most == 0 {
-        return;
-    }
-    let began = std::time::Instant::now();
-    while !there() && (began.elapsed().as_micros() as u64) < most {
-        for _ in 0..16 {
-            std::hint::spin_loop();
-        }
-    }
 }
 
 /// How many threads are kept for [`wide`].
@@ -1625,7 +1508,6 @@ fn workers() -> &'static Workers {
     let workers = WORKERS.get_or_init(|| Workers {
         jobs: Mutex::new(std::collections::VecDeque::new()),
         more: std::sync::Condvar::new(),
-        there: std::sync::atomic::AtomicUsize::new(0),
     });
     STARTED.call_once(|| {
         for i in 0..wide_threads() {
@@ -1636,13 +1518,9 @@ fn workers() -> &'static Workers {
                 loop {
                     priority.keep();
                     let job = {
-                        // A little while awake first: the next work comes
-                        // within microseconds more often than not.
-                        spin(|| workers.there.load(Ordering::Acquire) > 0);
                         let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if let Some(job) = jobs.pop_front() {
-                                workers.there.fetch_sub(1, Ordering::AcqRel);
                                 break job;
                             }
                             jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
@@ -1679,7 +1557,6 @@ fn wide(jobs: Vec<Job>) {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
             let left = left.clone();
-            workers.there.fetch_add(1, Ordering::AcqRel);
             queue.push_back(Box::new(move || {
                 job();
                 let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1698,14 +1575,10 @@ fn wide(jobs: Vec<Job>) {
     loop {
         let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
         match job {
-            Some(job) => {
-                workers.there.fetch_sub(1, Ordering::AcqRel);
-                job()
-            }
+            Some(job) => job(),
             None => break,
         }
     }
-    spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
     let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
     while *n > 0 {
         n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
@@ -2206,49 +2079,8 @@ fn is_write_combined(start: u64, len: u64) -> bool {
         .any(|&(from, to)| from <= start && start + len <= to)
 }
 
-/// Whether a refresh of a copy in the card's memory takes, and sends up,
-/// the dwords that title memory changed and no others
-/// (`VICTORY_SEND_CHANGED=1`; off: the 64 KiB pages written since it last
-/// took them, whole). Off since run tile1-0: the room lost its indirect light
-/// and geometry exploded; run bis1-0, the same but for this, was right.
-///
-/// A page that counts as written is mostly not the title's doing, or not all
-/// of it: a word the title wrote, and around it what shaders wrote and the
-/// title never touched; or only what the relay put into title memory, which
-/// the card and the CPU's side hold already ([`Shadow::card_merge_relay`]).
-/// Sent up whole, such a page goes over whatever the card holds there that
-/// did not come back yet, or never will (a write through a view nobody
-/// declared): what stood on the card, newer, was gone.
-///
-/// What it rests on: the CPU's side is what the card's side was last known
-/// to hold, for every range no shader may be writing (no refresh touches
-/// the others). So a dword goes up only if title memory holds another value
-/// of it than the CPU's side, which then holds it too; title memory is read
-/// once, what is compared is what is stored and sent. Dwords, not bytes:
-/// no shader writes less, and the title's bytes beside a changed one in its
-/// dword are those the CPU's side holds.
-///
-/// A page never taken goes up whole as long as no shader's write was ever
-/// declared for the copy. After that it is compared as any other: the CPU's
-/// side and the card's began as zeros, both.
-///
-/// What it cannot know: that the title wrote a value over the same value.
-/// Where a shader wrote in between, through a view nobody declared, the
-/// shader's stays.
-fn send_changed() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        #[cfg(feature = "diagnostics")]
-        if crate::copystat::mode() != 0 {
-            return false;
-        }
-        std::env::var_os("VICTORY_SEND_CHANGED").is_some_and(|v| v != "0")
-    })
-}
-
-/// Since the last frame-rate line, of pages taken into copies in the
-/// card's memory ([`send_changed`]): bytes compared, those of pages that
-/// held the same, bytes to go up, and the runs they are.
+/// Since the last frame-rate line, for copies that send only changed
+/// dwords: bytes compared, bytes in unchanged pages, bytes sent, and runs.
 static SEND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// [`SEND`], taken.
@@ -2662,12 +2494,8 @@ impl Drop for Shadow {
         if self.by_address_on_card {
             BY_ADDRESS_CARD_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
-        let window = self.window;
-        if self.mapped {
-            WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
-        }
         if let Some(card) = &mut self.card {
-            if window {
+            if self.window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
@@ -2732,12 +2560,10 @@ mod piece_tests {
 /// `crate::watch::writes` gives it, by page in order) shows written after
 /// the copy took them. As [`Shadow::copy_stale`] decides it.
 ///
-/// [`Shadow::stale_under_writes`] and [`Shadow::merge_under_writes`] looked
-/// at `written` alone, so a page of a range shaders may be writing that the
-/// copy never took, and the title had not written lately, was neither
-/// merged nor a reason to settle; the refresh leaves such ranges alone, and
-/// shaders read zeros there (fxceless/victory-fork#206: missing geometry
-/// with `VICTORY_LATE_WAIT`/`VICTORY_RELAY`).
+/// Looking at `written` alone missed pages the copy had never taken when
+/// the title had not written them lately. A refresh leaves ranges shaders
+/// may be writing alone, so shaders read zeros there (fxceless/victory-fork#206:
+/// missing geometry with `VICTORY_LATE_WAIT`/`VICTORY_RELAY`).
 fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
     (a / PAGE..e.div_ceil(PAGE))
         .filter(|&page| page >= base)
@@ -3160,7 +2986,6 @@ impl Shadow {
             window: false,
             by_address_on_card: false,
             changes_only: Default::default(),
-            mapped: false,
         }
     }
 
@@ -3503,54 +3328,8 @@ impl Shadow {
         !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
-    /// Whether one of those submissions may be writing in title memory
-    /// `[from, to)`.
-    pub(crate) fn writes_pending_in(&self, from: usize, to: usize) -> bool {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
-    }
-
-    /// Whether [`Shadow::update`] of `[address, address + len)` would leave
-    /// title bytes behind: a range shaders may be writing holds a page the
-    /// title wrote since the copy last took it. The answer comes from the
-    /// write-watch journal alone, as the submission's one asking left it
-    /// (`crate::watch::asked`); where the journal cannot say (memory not
-    /// write-watched, a range not asked about) it is yes. A page the copy
-    /// never took whole counts as written if the title ever wrote it.
-    ///
-    /// For submissions sent to the card without a wait
-    /// (`crate::host::late`): the ranges are those of flights in the air,
-    /// which are then settled before this refresh.
-    pub(crate) fn stale_under_writes(&self, address: usize, len: usize) -> bool {
-        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let (from, to) = (address.max(start), (address + len).min(end));
-        if from >= to {
-            return false;
-        }
-        let busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|&&(a, e)| a < to && e > from)
-            .map(|&(a, e)| (a.max(from), e.min(to)))
-            .collect();
-        if busy.is_empty() {
-            return false;
-        }
-        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
-            return true;
-        }
-        let base = start / PAGE;
-        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        busy.into_iter().any(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => !stale_pages_in(base, &copied, a, e, &written).is_empty(),
-            None => true,
-        })
-    }
-
-    /// Where [`Shadow::stale_under_writes`] says yes: puts the bytes the
-    /// title changed into the copy, in the ranges shaders may be writing,
-    /// and only those bytes, so that what the shaders write beside them
+    /// Puts only the bytes the title changed into the copy in ranges
+    /// shaders may be writing, so that what the shaders write beside them
     /// stays (`crate::host::late_exact`). For each page of such a range
     /// that the title wrote since the copy last took it, title memory as
     /// it is now is compared with what the copy held when the range was
@@ -4086,13 +3865,15 @@ impl Shadow {
     }
 
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
-    /// `known`: the copy held it before ([`send_changed`]).
+    /// `known`: the copy held these bytes before. For changed-dword sends,
+    /// the CPU side is the last known card image outside pending writes.
+    /// Compare against it rather than overwriting neighboring GPU words.
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
         thread_local! {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
+        let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed)) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
             }
@@ -5417,19 +5198,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if let Some(shadow) = map.get(&(start, len)) {
         note(shadow);
         return Some(shadow.clone());
-    }
-    // One buffer in the card's memory, filled by the CPU through the bus.
-    if let Some((buffer, data)) = window_mapped_for(len) {
-        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
-        shadow.window = true;
-        shadow.mapped = true;
-        let shadow = Arc::new(shadow);
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));

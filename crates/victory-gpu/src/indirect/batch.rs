@@ -123,8 +123,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint next = before;
             for (uint j = 0; j < n; j++) {
                 uint c = costs[j];
-                if (c > 0 && next < BUDGET) {
-                    next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
+                if (c > 0 && c <= BUDGET - next) {
+                    next += c;
                 }
             }
             if (next == before) break;
@@ -141,7 +141,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint fit = 1;
             if (c > 0) {
                 fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
-                at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
+                if (fit != 0) {
+                    at += c;
+                }
                 refused += 1 - fit;
                 biggest = max(biggest, c);
             }

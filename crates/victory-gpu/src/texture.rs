@@ -430,6 +430,7 @@ fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
 /// Calls `f` with the `size` bytes of title memory at `memory`, read
 /// through the kernel into this thread's read buffer; pages that are not
 /// there read as zeros. The bytes are those a read in place would see.
+#[cfg(test)]
 fn with_title<R>(memory: *const u8, size: usize, f: impl FnOnce(&[u8]) -> R) -> R {
     with_read(size, |read| {
         crate::host::copy_mapped(read.as_mut_ptr(), memory, size, false);
@@ -964,9 +965,6 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
 }
-
-// Remove with the level-allocation hooks on the copy and resolve call sites.
-pub(crate) fn card_writes(_list: &HostList, _resource: This, _texture: &ID3D12Resource, _level: Option<u32>) {}
 
 impl Staging {
     /// The title memory the texture is read from: address and bytes.

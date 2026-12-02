@@ -149,7 +149,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let files = Files::new(file, Io::chosen());
+    let files = Files::new(file);
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
@@ -280,80 +280,81 @@ struct File {
     files: Files,
 }
 
-/// How files are read (`VICTORY_DSTORAGE_IO`).
+/// File modes retained for the native correctness and throughput fixtures.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Io {
-    /// `one`: all workers through the one handle, as before. The host does
-    /// the reads of a handle one after the other.
     One,
-    /// `handles`: a handle for each worker.
     Handles,
-    /// `overlapped`: one handle, whose reads the host does side by side.
     Overlapped,
-    /// `direct`: a handle for each worker, past the host's file cache.
     Direct,
 }
 
-impl Io {
-    fn chosen() -> Io {
-        static CHOSEN: OnceLock<Io> = OnceLock::new();
-        *CHOSEN.get_or_init(|| {
-            let io = match std::env::var("VICTORY_DSTORAGE_IO").as_deref().map(str::trim) {
-                Ok("one") => Io::One,
-                Ok("handles") => Io::Handles,
-                Ok("overlapped") => Io::Overlapped,
-                Ok("direct") => Io::Direct,
-                _ => Io::DEFAULT,
-            };
-            tracing::info!(?io, "dstorage: how files are read (VICTORY_DSTORAGE_IO)");
-            io
-        })
-    }
-
-    const DEFAULT: Io = Io::Handles;
-}
-
-/// A file as the workers read it: the handle the title opened, and those
-/// made from it when a worker first reads.
+/// A file as the workers read it: the original handle and one reopened
+/// handle per worker, created on first use.
 struct Files {
     first: std::fs::File,
     others: Box<[OnceLock<Option<std::fs::File>>]>,
+    #[cfg(test)]
     io: Io,
 }
 
 impl Files {
-    fn new(first: std::fs::File, io: Io) -> Files {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let others = match io {
-            Io::One => 0,
-            Io::Overlapped => 1,
-            Io::Handles | Io::Direct => workers,
-        };
-        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io }
+    fn new(first: std::fs::File) -> Files {
+        static NOTE: std::sync::Once = std::sync::Once::new();
+        NOTE.call_once(|| tracing::info!("dstorage: reading via separate worker file handles"));
+        Self::with_handles(first, Self::workers())
+    }
+
+    fn workers() -> usize {
+        std::thread::available_parallelism().map_or(4, |n| n.get())
+    }
+
+    fn with_handles(first: std::fs::File, count: usize) -> Files {
+        Files {
+            first,
+            others: (0..count).map(|_| OnceLock::new()).collect(),
+            #[cfg(test)]
+            io: Io::Handles,
+        }
     }
 
     #[cfg(test)]
     fn open_for_test(path: &str, io: Io) -> Files {
-        Files::new(std::fs::File::open(path).unwrap(), io)
+        let handles = match io {
+            Io::One => 0,
+            Io::Overlapped => 1,
+            Io::Handles | Io::Direct => Self::workers(),
+        };
+        Files { io, ..Self::with_handles(std::fs::File::open(path).unwrap(), handles) }
     }
 
     /// Reads at `offset`; as [`FileExt::seek_read`].
     fn read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
-        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
-        let flags = match self.io {
-            Io::One | Io::Handles => 0,
-            Io::Overlapped => FILE_FLAG_OVERLAPPED,
-            Io::Direct => FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING,
+        #[cfg(not(test))]
+        let flags = 0;
+        #[cfg(test)]
+        let flags = {
+            use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
+            match self.io {
+                Io::One | Io::Handles => 0,
+                Io::Overlapped => FILE_FLAG_OVERLAPPED,
+                Io::Direct => FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING,
+            }
         };
         let other = match self.others.len() {
             0 => None,
             n => self.others[this_thread() % n].get_or_init(|| reopen(&self.first, flags)).as_ref(),
         };
-        match (other, self.io) {
-            (Some(file), Io::Overlapped) => read_overlapped(file, out, offset),
-            (Some(file), Io::Direct) => read_direct(file, out, offset),
-            (file, _) => file.unwrap_or(&self.first).seek_read(out, offset),
+        #[cfg(test)]
+        if let Some(file) = other {
+            match self.io {
+                Io::Overlapped => return read_overlapped(file, out, offset),
+                Io::Direct => return read_direct(file, out, offset),
+                Io::One | Io::Handles => {}
+            }
         }
+        other.unwrap_or(&self.first).seek_read(out, offset)
     }
 }
 
@@ -383,6 +384,7 @@ fn reopen(file: &std::fs::File, flags: u32) -> Option<std::fs::File> {
 }
 
 /// A read through a handle opened for overlapped reads, waited for.
+#[cfg(test)]
 fn read_overlapped(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, ERROR_IO_PENDING, HANDLE};
@@ -432,6 +434,7 @@ fn read_overlapped(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io
 
 /// A read past the file cache: of the whole sectors around the bytes, into
 /// a buffer of this thread's, unless `out` takes them as they are.
+#[cfg(test)]
 fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
     /// Every disk's sectors are at most this; offsets, sizes and addresses
     /// are multiples of it.
@@ -1289,22 +1292,6 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     queue(this, Command::Status(Status { array, index, enqueued }));
 }
 
-/// Whether a queue submits itself once half of it is enqueued
-/// (`VICTORY_DSTORAGE_HALF=1`), as DirectStorage for the PC does and as ours
-/// did. The title's batches (up to 4,095 requests, in queues of 4,159) hold
-/// more than half now and then, and it maps the pages they go to and fills
-/// in their page lists in its own submit, after it has enqueued them all
-/// (image +0xe88f0: the batch's mapping list first, at +0xf2c470, which
-/// writes the page lists at +0x55aa6a0; then the status entry; then our
-/// submit). So 2,079 requests, three or four times a load, ran on lists of
-/// page 0, or, worse, of the pages the addresses had shown before: their
-/// data went into whatever those pages belonged to by then, and the pages it
-/// was for stayed as they were.
-fn half_submits() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_HALF").is_some_and(|v| v == "1"))
-}
-
 /// Adds a command to the queue; blocks while the queue is full. A queue
 /// that is full of commands nobody submitted submits itself, since nothing
 /// else could make room.
@@ -1342,15 +1329,10 @@ fn queue(this: QueueRef, command: Command) {
         return;
     };
     lane.unsubmitted.push(command);
-    if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
-        lanes.submit(id, true);
-        scheduler.work.notify_all();
-    }
 }
 
-/// The title's submit, where its page lists become valid ([`half_submits`]):
-/// the pages are mapped just before, also those under addresses without a
-/// list (memory only the CPU sees).
+/// The title maps destination pages and fills their lists before submitting
+/// the batch. Enqueue alone does not make those destinations ready.
 extern "system" fn submit(this: QueueRef) {
     let _called = victory_gpu::timeline::span("the title's DirectStorage Submit");
     // SAFETY: as above.
@@ -1711,10 +1693,9 @@ fn read_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
 /// destination, filled in when the title submits the batch, so it is valid
 /// here. It is only ever overwritten: an address the title unmapped keeps
 /// the number of the page it had, which the title maps elsewhere soon after,
-/// so a number the title owns says nothing about whether it is the right
-/// one ([`half_submits`]). Page 0 does (an address never mapped yet): a list
-/// with a page the title does not own is read again for a while, up to
-/// 1.5 s; what it holds then is used as it is.
+/// so a page number the title owns can still be stale before submit. Page 0
+/// denotes an address not yet mapped. If the list names a page the title
+/// does not own, reread it for up to 1.5 s, then use what it holds.
 fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
     let mut pages = read_list(list, offset, len);
     if super::xmem::pages_known(&pages, offset, len) {
