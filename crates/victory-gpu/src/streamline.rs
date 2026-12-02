@@ -104,10 +104,6 @@ pub struct Asked {
     /// without the interface is copied or tagged where the title draws its
     /// interface into the frame (Series X).
     pub hudless: bool,
-    /// `VICTORY_STREAMLINE_PRESENT=1`: with DLSS and no frame generation,
-    /// our swap chain is Streamline's proxy of it, so that Streamline sees
-    /// the presents (its bookkeeping per frame).
-    pub present_hook: bool,
 }
 
 impl Asked {
@@ -149,7 +145,6 @@ impl Asked {
             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
             log_dir: var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
             hudless: var("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0"),
-            present_hook: on("VICTORY_STREAMLINE_PRESENT"),
         })
     }
 
@@ -821,16 +816,13 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
     }
 }
 
-/// `VICTORY_STREAMLINE_PRESENT=1`, DLSS without frame generation: Streamline's
-/// proxy of `swap_chain`, whose Present, ResizeBuffers and GetBuffer run
-/// Streamline's hooks first (its common plugin frees what it retired and
-/// keeps its video memory budget at each present; without it, it logs
-/// "presentCommon() was not observed" after 60 upscalings and frees nothing
-/// it retired). `swap_chain` itself if the switch is off, frame generation
-/// owns the swap chain, or the upgrade fails.
+/// A native display chain used with active DLSS SR must deliver Present to
+/// Streamline for per-frame bookkeeping, even without frame generation.
+/// The DLSS-G chain and the AMD interpolation chain have their own routes;
+/// neither gets wrapped here. On upgrade failure keep the native display.
 pub(crate) fn present_hooked(swap_chain: IDXGISwapChain3) -> IDXGISwapChain3 {
     let (Some(plan), Some(sl)) = (PLAN.get(), SL.get()) else { return swap_chain };
-    if !plan.asked.present_hook || !plan.dlss || !DLSS_READY.load(Acquire) || SWAP_CHAIN_PROXIED.load(Acquire) {
+    if !plan.dlss || !DLSS_READY.load(Acquire) || SWAP_CHAIN_PROXIED.load(Acquire) {
         return swap_chain;
     }
     let mut raw = swap_chain.as_raw();
@@ -844,7 +836,7 @@ pub(crate) fn present_hooked(swap_chain: IDXGISwapChain3) -> IDXGISwapChain3 {
         );
         return swap_chain;
     }
-    tracing::info!("Streamline：已使用交换链代理（VICTORY_STREAMLINE_PRESENT=1）跟踪每次呈现");
+    tracing::info!("Streamline：已通过交换链代理跟踪 DLSS 超分的呈现（不生成额外帧）");
     PRESENT_HOOKED.store(true, Release);
     // SAFETY: the proxy's one reference, now ours; it implements the swap
     // chain interfaces up to IDXGISwapChain4 and holds the swap chain.
@@ -1934,8 +1926,9 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         Err(why) => return vec![why],
     };
     asked.dlss = true;
-    // (`VICTORY_STREAMLINE_PRESENT=1` is for DLSS without frame generation.)
-    asked.framegen = !asked.present_hook;
+    // This historical check selector exercises SR alone even on a DLSS-G
+    // capable device. It does not select the game's Present implementation.
+    asked.framegen = !std::env::var("VICTORY_STREAMLINE_PRESENT").is_ok_and(|v| v.trim() == "1");
     let available = match load_and_init(&asked, false) {
         Ok(available) => available,
         Err(why) => return vec![format!("Streamline 加载失败：{why}")],
@@ -2009,14 +2002,9 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         textures[DEPTH] = Some((depth.clone(), SHADER_READ));
         textures[MOTION] = Some((motion.clone(), SHADER_READ));
         textures[OUTPUT] = Some((out, UNORDERED));
-        // (`VICTORY_STREAMLINE_PRESENT=1`: DLSS alone, with a present through
-        // Streamline's proxy of our swap chain after each upscaling, more of
-        // them than Streamline waits for a present.)
-        let hooked = present && asked.present_hook && !framegen;
+        // Exercise the normal SR-only chain beyond the SDK's Present watchdog.
+        let hooked = present && !framegen;
         for round in 0..if hooked { 120 } else { 3 } {
-            if hooked && round > 0 {
-                host.present_planes(&base, 0, None, round);
-            }
             let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
             let list = match host.new_list() {
                 Ok(list) => list,
@@ -2047,10 +2035,14 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                     return lines;
                 }
             }
+            if hooked && host.present_planes(&base, 0, None, round + 1).is_none() {
+                lines.push(format!("DLSS 呈现检查未完成：第 {} 次呈现未成功", round + 1));
+                return lines;
+            }
         }
         lines.push(if hooked {
             format!(
-                "DLSS 已使用测试纹理运行 120 次并逐次呈现；交换链{}使用 Streamline 代理（VICTORY_STREAMLINE_PRESENT=1），设备正常",
+                "DLSS 已使用测试纹理运行 120 次并逐次呈现；交换链{}使用 Streamline 代理",
                 if PRESENT_HOOKED.load(Relaxed) { "已" } else { "未" }
             )
         } else {
@@ -2098,7 +2090,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
             lines.push(format!("呈现时设备已丢失：{e}"));
         }
     } else if present {
-        lines.push("帧生成尚未就绪，未尝试呈现".into());
+        lines.push("未运行帧生成呈现检查".into());
     }
     lines
 }

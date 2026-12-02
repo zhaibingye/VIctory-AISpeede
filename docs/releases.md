@@ -2,7 +2,12 @@
 
 普通发布包和诊断包分开。公开附件与构建目录不是同一回事：发布只用指定版本的普通构建，不从包含存档、缓存和日志的运行目录打包。未经用户授权不发布、替换或下架。
 
-## 当前下载：beta.0.1.29
+## 当前下载：beta.0.1.30
+
+- [GitHub 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.30-beta) · [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.30-beta/Victory-AISpeed-XSS-beta.0.1.30-windows-x64.zip) · [ZIP 校验文件](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.30-beta/SHA256SUMS.txt)。
+- 只用 DLSS 超分时默认将呈现通知送达 Streamline，不改变插帧默认，不包含实验性的 BVH 退役策略。见[本版说明及限制](release-0.1.30.md)。
+
+## 上一预发布：beta.0.1.29
 
 - [GitHub 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.29-beta) · [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.29-beta/Victory-AISpeed-XSS-beta.0.1.29-windows-x64.zip) · [ZIP 校验文件](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.29-beta/SHA256SUMS.txt)。
 - 修复 DLSS 预算警告中断 FSR 插帧；状态条按同一统计周期的已确认呈现估算帧率。另修正 wave32 着色器缓存键。玩家默认 BVH 开、自动质量超分、插帧关。见[使用说明和限制](release-0.1.29.md)。

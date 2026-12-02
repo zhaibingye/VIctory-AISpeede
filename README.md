@@ -4,14 +4,14 @@
 
 ## 快速开始
 
-1. 打开 [beta.0.1.29 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.29-beta)，下载 Windows x64 的 ZIP 并解压。不要下载页面自动生成的 `Source code` 来当启动器。
+1. 打开 [beta.0.1.30 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.30-beta)，下载 Windows x64 的 ZIP 并解压。不要下载页面自动生成的 `Source code` 来当启动器。
 2. 准备自己合法持有的 Xbox Series 版游戏（本次测试的是 `v1.0.2.1`）。在解压目录打开 PowerShell，替换下面的游戏入口路径后运行：
 
    ```powershell
    .\victory.exe play "D:\你的游戏目录\game_scarlett_master.exe"
    ```
 
-3. 出现账户提示后按画面提示确认。也可以把解压后的 `victory.exe`、`Play-VIctory.cmd` 和整个 `fidelityfx` 目录放在游戏入口旁，双击 `Play-VIctory.cmd`。`.29` 保留默认 BVH 组合，修复 DLSS 显存预算告警后 FSR 插帧停止的问题。手动开启插帧及读懂左上角帧率的方法见[本版说明](docs/release-0.1.29.md)。
+3. 出现账户提示后按画面提示确认。也可以把解压后的 `victory.exe`、`Play-VIctory.cmd` 和整个 `fidelityfx` 目录放在游戏入口旁，双击 `Play-VIctory.cmd`。`.30` 修复只用 DLSS 超分、不开插帧时 Streamline 收不到呈现通知的问题。见[本版说明及已知限制](docs/release-0.1.30.md)。
 
 **旧 `.26` 发布包仍是 Series S。** 当前开发版 `play`、普通 `run --execute` 和双击默认 Series S；可用 `--console series-x` 或 F1 的主机档位选择 Series X。已有 F1 选择保留，显式参数优先。**当前开发版的正常启动默认开启 BVH 光追和配套缓冲改进，超分自动（质量档），帧生成关闭。** 两种主机档位、所有场景共用这套启动设置，不需要另外传参。要关闭光追，可在 F1 中关闭并保存后重启，或本次传 `--set VICTORY_BVH_BUILDER=0`。已发布的 `.27` 默认仍关闭 BVH，旧包不会被改写。开启 BVH 后加载仍可能内存不足。包中不含游戏或存档；更新前建议备份 `%LOCALAPPDATA%\victory`，不必删除旧缓存或存档。
 

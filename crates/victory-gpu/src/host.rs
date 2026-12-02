@@ -11182,10 +11182,10 @@ impl Host {
             crate::streamline::present_ends(presenting);
             // An occluded window is also a nonnegative DXGI status, but no
             // picture was presented.
+            if result != windows::Win32::Foundation::S_OK {
+                return None;
+            }
             if p.fsr {
-                if result != windows::Win32::Foundation::S_OK {
-                    return None;
-                }
                 crate::streamline::fsr::presented(&p.swap_chain, frame);
             }
             showing.next("the frame meter");

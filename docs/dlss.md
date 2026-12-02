@@ -68,7 +68,7 @@ later), hardware-accelerated GPU scheduling on (frame generation needs it).
 | `VICTORY_DLSS_REACTIVE` | `0` | on | `0`: the title's reactive mask is not given to DLSS |
 | `VICTORY_FSR_PATH` | `1` | off | the title's FidelityFX path at `VICTORY_DLSS_MODE`'s scale with its own FidelityFX (no Streamline): the comparison for DLSS |
 | `VICTORY_FRAMEGEN_HUDLESS` | `0` | on (with `VICTORY_FRAMEGEN=1`) | `0`: no colour without the interface is copied or tagged on Series X (generated frames then warp the interface) |
-| `VICTORY_STREAMLINE_PRESENT` | `1` | off | DLSS without frame generation: our swap chain is Streamline's proxy of it, so Streamline sees the presents (no "presentCommon() was not observed") |
+| `VICTORY_STREAMLINE_PRESENT` | `1` | unset | `upscaler-check` only: request the SR-only probe even on a DLSS-G-capable adapter. Games with active DLSS SR automatically route native-chain presents through Streamline. |
 
 ## How it works
 
@@ -286,11 +286,10 @@ Before it, once: `victory upscaler-check --present` (below, line 1).
   pipeline is not told apart. The interface's own colour and alpha are not
   tagged there.
 - Camera matrices are made, not the title's (see above).
-- "presentCommon() was not observed" (Streamline, once a run, with DLSS and no
-  frame generation): our swap chain is not Streamline's then, so its common
-  plugin sees no present; it frees nothing it retired (what DLSS let go of when
-  the title's upscaler is destroyed stays allocated until the process ends).
-  `VICTORY_STREAMLINE_PRESENT=1` gives it the presents.
+- With DLSS SR alone, the native chain is upgraded for Streamline bookkeeping.
+  If upgrade fails, display falls back to the native chain and a warning is logged.
+  A subsequent "presentCommon() was not observed" means SDK bookkeeping is
+  missing, not proof that this caused a particular allocation failure.
 - HDR output (a 16-bit float swap chain) is not supported by frame generation
   (status 4).
 - Video memory: the title's FidelityFX context stays allocated beside DLSS's;
