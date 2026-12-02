@@ -158,8 +158,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
     if (gi == 0 && n > 0) {
         // What the records charge, from `before` on, in lane order: a
-        // record that does not fit whole runs empty and takes the rest
-        // (`rest`).
+        // record that does not fit whole runs empty without consuming the budget.
         // Only the group's own records are walked (one, clamped alone).
         uint before;
         budget.InterlockedOr(0, 0, before);
@@ -169,7 +168,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             for (uint j = 0; j < n; j++) {
                 uint c = costs[j];
                 if (c > 0 && next < BUDGET) {
-                    next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
+                    if (c <= BUDGET - next) next += c;
                 }
             }
             if (next == before) break;
@@ -186,7 +185,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint fit = 1;
             if (c > 0) {
                 fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
-                at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
+                if (at < BUDGET && c <= BUDGET - at) at += c;
                 refused += 1 - fit;
                 biggest = max(biggest, c);
             }
@@ -294,24 +293,11 @@ pub(crate) fn amd(device: &ID3D12Device) -> bool {
     }
 }
 
-/// Whether a record that does not fit in what is left of its list's budget
-/// takes the rest, so that every record after it runs empty too
-/// (`VICTORY_INDIRECT_REST=1`; off by default so one oversized record takes
-/// nothing and later valid draws still run).
-fn rest() -> u32 {
-    u32::from(std::env::var("VICTORY_INDIRECT_REST").is_ok_and(|v| v == "1"))
-}
-
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    make_from_with_rest(device, source, rest())
-}
-
-fn make_from_with_rest(device: &ID3D12Device, source: &str, take_rest: u32) -> windows::core::Result<Clamp> {
-    #[cfg(feature = "diagnostics")]
-    let batched = source == batch::SOURCE;
-    let source = &format!("#define WIDEST {}u\n#define REST {take_rest}\n{source}", widest(amd(device)));
+    // The batched clamp still uses REST; compile it with the same budget policy.
+    let source = &format!("#define WIDEST {}u\n#define REST 0\n{source}", widest(amd(device)));
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -2581,27 +2567,11 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         list.reset();
     }
 
-    /// A group charges its records in lane order: with 300 left of the
-    /// budget, the first draw (100) fits, the second (250) does not and
-    /// takes the rest, and the ones after it run empty. (Racing for the
-    /// word record by record, which of them fitted was up to the GPU.)
+    /// A group charges its records in lane order. A record that does not
+    /// fit charges nothing, and later records that fit still run.
     #[test]
-    fn warp_a_group_charges_its_records_in_lane_order() {
-        let Some((left, out)) = four_records_of_a_group(true) else {
-            return;
-        };
-        assert_eq!(out[0..4], [100, 1, 7, 9], "the first record fits");
-        for i in 1..4 {
-            assert_eq!(out[i * 4..i * 4 + 4], [0, 0, 7, 9], "record {i} runs empty");
-        }
-        assert_eq!(left, 0, "the record that did not fit took the rest");
-    }
-
-    /// As above where a record that does not fit takes nothing
-    /// (`VICTORY_INDIRECT_REST=0`): those after it that fit run.
-    #[test]
-    fn warp_a_record_that_does_not_fit_may_take_nothing() {
-        let Some((left, out)) = four_records_of_a_group(false) else {
+    fn warp_a_record_that_does_not_fit_takes_nothing() {
+        let Some((left, out)) = four_records_of_a_group() else {
             return;
         };
         for (i, count) in [100, 0, 50, 100].into_iter().enumerate() {
@@ -2612,9 +2582,9 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
 
     /// Draws of 100, 250, 50 and 100 with 300 left of the budget: what is
     /// left then, and the records as clamped.
-    fn four_records_of_a_group(rest: bool) -> Option<(u32, Vec<u32>)> {
+    fn four_records_of_a_group() -> Option<(u32, Vec<u32>)> {
         let mut warp = WarpHarness::new()?;
-        let clamp = make_from_with_rest(&warp.device, SOURCE, u32::from(rest)).expect("the clamp must compile on WARP");
+        let clamp = make_from(&warp.device, SOURCE).expect("the clamp must compile on WARP");
         const KIND_DRAW: u32 = 0;
         const STRIDE: u32 = 16;
         const BUDGET_CAP: u32 = 1 << 27;
@@ -3162,13 +3132,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let Some(mut warp) = WarpHarness::new() else {
             return;
         };
-        for take_rest in [false, true] {
-            check_batch_charges(&mut warp, take_rest);
-        }
-    }
-
-    fn check_batch_charges(warp: &mut WarpHarness, take_rest: bool) {
-        let pass = make_from_with_rest(&warp.device, batch::SOURCE, u32::from(take_rest))
+        let pass = make_from(&warp.device, batch::SOURCE)
             .expect("the batched clamp must compile on WARP");
         const BUDGET: u64 = 1 << 27;
         const DRAW: [u32; 4] = [1 << 22, 16, 5, 6]; // 2^26 vertex instances per execution
@@ -3211,16 +3175,15 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                     remaining = left;
                     DRAW
                 } else {
-                    if take_rest { remaining = 0; }
                     [0, 0, DRAW[2], DRAW[3]]
                 };
                 // SAFETY: the list has completed; each mapped slot begins with a draw.
                 let actual = unsafe { back_ptr.add(r * batch::SLOT as usize).cast::<[u32; 4]>().read_volatile() };
-                assert_eq!(actual, expected, "REST={take_rest}, repeats={repeats:?}, record {r}");
+                assert_eq!(actual, expected, "repeats={repeats:?}, record {r}");
             }
             // SAFETY: the list has completed; first mapped budget word.
             let spent = unsafe { budget_ptr.cast::<u32>().read_volatile() };
-            assert_eq!(u64::from(spent), BUDGET - remaining, "REST={take_rest}, repeats={repeats:?}");
+            assert_eq!(u64::from(spent), BUDGET - remaining, "repeats={repeats:?}");
         }
     }
 

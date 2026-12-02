@@ -62,11 +62,10 @@ fn beside_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_BESIDE").is_none_or(|v| v != "0"))
 }
 
-/// Whether pieces an earlier fetch holds as they are now are left out
-/// ([`Had`]; `VICTORY_LAND_SKIP=1`, off by default: counted either way).
-pub(crate) fn skip_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_SKIP").is_some_and(|v| v == "1"))
+// Kept for the host until it removes the retired skip branch. The Had
+// counters still measure overlapping fetches without eliding any of them.
+pub(crate) const fn skip_on() -> bool {
+    false
 }
 
 /// Since the last frame-rate line; microseconds first.
@@ -176,7 +175,7 @@ pub(crate) fn log(frames: f64) {
         "landed per frame: {:.0} pieces, {:.0} with a new byte; of their {:.0} pages of 4 KiB {:.0} with a new byte ({:.1} MB), \
          {:.1} MB in blocks of 32 bytes with one, {:.2} MB put as dwords; {:.0} pieces through a view of ours \
          (VICTORY_LAND_BESIDE={}), {:.0} through the title's; {:.0} pages not there; asked for twice in a landing {:.1} MB; \
-         held already by an earlier fetch {:.0} pieces {:.1} MB (VICTORY_LAND_SKIP={})",
+         held already by an earlier fetch {:.0} pieces {:.1} MB",
         s[stat::PIECES],
         s[stat::NEW_PIECES],
         s[stat::PAGES],
@@ -191,7 +190,6 @@ pub(crate) fn log(frames: f64) {
         mb(s[stat::TWICE]),
         s[stat::HAD],
         mb(s[stat::HAD_BYTES]),
-        u8::from(skip_on()),
     );
 }
 

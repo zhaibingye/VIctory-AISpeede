@@ -1,7 +1,5 @@
-//! Indirect executions joined (`VICTORY_INDIRECT_MERGE=1`, off by default):
-//! an execution of one record that comes right after another on the same
-//! host list is recorded with it, as one `ExecuteIndirect` of more records,
-//! when nothing could tell the two apart:
+//! Diagnostics for adjacent indirect executions that could theoretically
+//! share one `ExecuteIndirect` call:
 //!
 //! - no title call that records into the list came between them (a draw,
 //!   a barrier, a copy, a target or viewport set), and the calls between
@@ -25,31 +23,16 @@
 //!   the run's step apart (a window's step, or a batch's slot). The run is
 //!   recorded with a signature of that stride.
 //!
-//! The run's execution is held back ([`Held`]) until the list records
-//! anything else: every title call that may record into the list, the
-//! list's close, and the clamp passes and bindings of later executions
-//! record it first ([`crate::host::HostList::flush_indirect`]). An
-//! execution that joins records nothing: not its binding (as above, the
-//! same), not the execution.
-//!
-//! shortcut: what a binding reads when it is recorded (descriptors copied
-//! into host slots, title memory refreshed by address) is for a joined
-//! execution as the run's first found it; the title's processor could have
-//! written it between the two calls (on the console the card reads it when
-//! the commands run, for both).
-//!
-//! The counters run with the switch off too: the frame line says how many
-//! executions could have joined the one before them, and what kept the
-//! others apart.
+//! The production path always emits each call separately: rebinding can
+//! observe changed descriptors or title-memory contents between calls.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// Whether executions are joined (`VICTORY_INDIRECT_MERGE=1`).
-pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_MERGE").is_some_and(|v| v == "1"))
+// Kept until the draw and host callers only track potential joins.
+pub(crate) const fn on() -> bool {
+    false
 }
 
 /// An indirect execution as the joining weighs it.
@@ -244,12 +227,11 @@ pub(crate) fn line(frames: f64) {
     }
     tracing::info!(
         "indirect executions per frame: {all:.0}, {joins:.0} could join the one before them in one execution \
-         (VICTORY_INDIRECT_MERGE=1 joins them: now {}), {joined:.0} joined; of the others {first:.0} first on their \
+         ({joined:.0} joined); of the others {first:.0} first on their \
          list, {between:.0} after a title call that records, {counted:.0} with a count buffer or more records (theirs \
          or the one's before), {alone:.0} kept alone, {differs:.0} of another kind or pipeline, {clamped:.0} clamped \
          by a pass of their own, {rebound:.0} after the title changed their binding, {constants:.0} after it changed \
-         root constants only, {unsettled:.0} after a binding that changed the list, {apart:.0} with their record apart",
-        if on() { "on" } else { "off" }
+         root constants only, {unsettled:.0} after a binding that changed the list, {apart:.0} with their record apart"
     );
 }
 
