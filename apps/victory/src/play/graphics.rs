@@ -212,6 +212,7 @@ fn preferences(o: &LaunchOptions, menu: &[(String, String)]) -> Result<(Preferen
         "VICTORY_BVH_CPU_IMAGE",
         "VICTORY_STREAM_SEND",
         "VICTORY_COMPARE_OWN_EXECUTE",
+        "VICTORY_WATER_LIGHT",
     ]
     .into_iter()
     .map(|key| (key.to_owned(), "1".to_owned()))

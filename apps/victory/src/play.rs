@@ -497,7 +497,7 @@ mod tests {
         for key in keys { assert_eq!(defaults[key], "1"); }
         assert_eq!(defaults["VICTORY_MENU_UPSCALER"], "auto");
         assert_eq!(defaults["VICTORY_MENU_FRAMEGEN"], "0");
-        for key in ["VICTORY_FRAMEGEN", "VICTORY_FSR_FRAMEGEN", "VICTORY_WATER_LIGHT",
+        for key in ["VICTORY_FRAMEGEN", "VICTORY_FSR_FRAMEGEN",
                     "VICTORY_PRELUDE_VALIDATE", "VICTORY_BVH_BUDGET_PROBE"] {
             assert!(!defaults.contains_key(key));
         }
@@ -511,6 +511,19 @@ mod tests {
                       "VICTORY_BVH_CPU_IMAGE=0".into()];
         let explicit = settings(&o, &menu, None);
         for key in keys { assert_eq!(explicit[key], if key == "VICTORY_BVH_CPU_IMAGE" { "0" } else { "1" }); }
+    }
+
+    #[test]
+    fn water_light_defaults_on_but_respects_saved_off_and_explicit_overrides() {
+        const KEY: &str = "VICTORY_WATER_LIGHT";
+        let value = |opts: &LaunchOptions, menu: &str| settings(opts, &parse_menu(menu), None).remove(KEY);
+        let mut opts = options();
+        assert_eq!(value(&opts, "").as_deref(), Some("1"));
+        assert_eq!(value(&opts, "VICTORY_WATER_LIGHT="), None); // older F1 OFF
+        opts.more = vec![format!("{KEY}=0")];
+        assert_eq!(value(&opts, "VICTORY_WATER_LIGHT=1").as_deref(), Some("0"));
+        opts.more = vec![format!("{KEY}=1")];
+        assert_eq!(value(&opts, "VICTORY_WATER_LIGHT=").as_deref(), Some("1"));
     }
 
     #[test]
