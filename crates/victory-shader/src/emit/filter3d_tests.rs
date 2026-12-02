@@ -1,10 +1,7 @@
-//! A level-0 sample of a 3D texture with a linear, clamping immediate
-//! sampler, by the card and by hand (`VICTORY_FILTER_3D`): the same
-//! trilinear values.
+//! A level-0 sample of a 3D texture with a linear, clamping immediate sampler.
 
 use super::host::{Dispatch, Host, Root, View};
 use super::intersect_tests::build_compute_shader;
-use super::lower::TEST_FILTER_3D;
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -98,11 +95,8 @@ fn program() -> NativeProgram {
     }
 }
 
-fn translate(by_hand: bool) -> super::HostShader {
-    let was = TEST_FILTER_3D.replace(Some(by_hand));
-    let built = build_compute_shader(&program());
-    TEST_FILTER_3D.set(was);
-    let mut shader = built.expect("translates").0;
+fn translate() -> super::HostShader {
+    let mut shader = build_compute_shader(&program()).expect("translates").0;
     // (The tests' builder leaves the root signature's samplers out.)
     shader.static_samplers = shader
         .samplers
@@ -112,21 +106,17 @@ fn translate(by_hand: bool) -> super::HostShader {
     shader
 }
 
-/// The switch changes the program (eight reads and their weights for each
-/// sample), and only with it on; the sampler stays bound either way.
 #[test]
-fn the_switch_takes_the_other_form() {
-    let card = translate(false);
-    let hand = translate(true);
-    assert_ne!(card.dxil, hand.dxil);
-    assert!(hand.dxil.len() > card.dxil.len());
-    assert_eq!(card.static_samplers, hand.static_samplers);
-    assert_eq!(card.static_samplers[0].filter, 0x14, "linear, point mip");
+fn the_immediate_sampler_is_linear_with_point_mip() {
+    let shader = translate();
+    assert_eq!(shader.static_samplers[0].filter, 0x14);
+    assert_eq!(shader.static_samplers[0].address, [3, 3, 3]);
 }
 
-/// Both forms give the trilinear values, on WARP and on the card.
+/// The host sampler gives the trilinear values, on WARP and on hardware.
 #[test]
-fn by_hand_and_by_the_card_agree() {
+fn the_host_sampler_filters_linearly() {
+    let shader = translate();
     let texels: Vec<[f32; 4]> = (0..N * N * N)
         .map(|i| {
             [
@@ -143,39 +133,36 @@ fn by_hand_and_by_the_card_agree() {
             eprintln!("no SM 6.6 {name} device; skipped");
             continue;
         };
-        for by_hand in [false, true] {
-            let shader = translate(by_hand);
-            let (root, pso) = host.compute_pipeline(&shader).unwrap();
-            let out = host
-                .dispatch(
-                    &root,
-                    &pso,
-                    &Dispatch {
-                        roots: vec![(
-                            0,
-                            Root::Constants(vec![0; shader.user_data_dwords() as usize]),
-                        )],
-                        views: &[
-                            View::Texture3D(N, N, N, &texels),
-                            View::RawUav(4 * cases.len() as u32),
-                        ],
-                        samplers: &[],
-                        groups: [1, 1, 1],
-                    },
-                )
-                .unwrap();
-            let got: Vec<f32> = out[0].iter().copied().map(f32::from_bits).collect();
-            for (i, (p, want)) in cases.iter().enumerate() {
-                for ch in 0..4 {
-                    let g = got[4 * i + ch];
-                    // The card's weights have 8 fractional bits.
-                    let tolerance = 0.01 * (1.0 + want[ch].abs());
-                    assert!(
-                        (g - want[ch]).abs() <= tolerance,
-                        "{name} by_hand={by_hand} at {p:?} channel {ch}: {g} not {}",
-                        want[ch]
-                    );
-                }
+        let (root, pso) = host.compute_pipeline(&shader).unwrap();
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(
+                        0,
+                        Root::Constants(vec![0; shader.user_data_dwords() as usize]),
+                    )],
+                    views: &[
+                        View::Texture3D(N, N, N, &texels),
+                        View::RawUav(4 * cases.len() as u32),
+                    ],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap();
+        let got: Vec<f32> = out[0].iter().copied().map(f32::from_bits).collect();
+        for (i, (p, want)) in cases.iter().enumerate() {
+            for ch in 0..4 {
+                let g = got[4 * i + ch];
+                // The card's weights have 8 fractional bits.
+                let tolerance = 0.01 * (1.0 + want[ch].abs());
+                assert!(
+                    (g - want[ch]).abs() <= tolerance,
+                    "{name} at {p:?} channel {ch}: {g} not {}",
+                    want[ch]
+                );
             }
         }
     }
