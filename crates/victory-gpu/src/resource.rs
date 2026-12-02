@@ -1492,7 +1492,7 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// `VICTORY_ALIAS_COPY=0`: none is found, as before; `=1`: only textures
 /// of one level and one layer, as at first.
 #[cfg(windows)]
-pub(crate) fn alias_of(this: This) -> Option<This> {
+fn with_alias_source<T>(this: This, select: impl FnOnce(This) -> Option<T>) -> Option<T> {
     use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if this.is_null()
@@ -1553,13 +1553,38 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
             );
         }
     }
-    same.then_some(other)
+    if !same { return None; }
+    select(other)
+}
+
+#[cfg(windows)]
+pub(crate) fn has_alias_source(this: This) -> bool {
+    with_alias_source(this, |_| Some(())).is_some()
+}
+
+/// Pin the producer before leaving the registry, then obtain its exact
+/// host copy without holding the registry during resource creation.
+#[cfg(windows)]
+pub(crate) fn alias_source(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    struct Pinned(This);
+    impl Drop for Pinned {
+        fn drop(&mut self) {
+            resource_release(self.0);
+        }
+    }
+    let producer = with_alias_source(this, |other| {
+        // SAFETY: Resource::drop removes the entry under TARGETS_AT before
+        // returning. A zero count means release has started (or creation
+        // has not returned the resource to the title yet).
+        if unsafe { object::try_add_live_ref(other) } { Some(Pinned(other)) } else { None }
+    })?;
+    host_copy(producer.0)
 }
 
 /// Says (once per kind of pair, at most 64 lines) that the texture the
 /// title placed at `address` ([`texture_at`]), `this`, lies inside the
 /// memory of a texture the host renders to or writes without starting
-/// where that texture starts. [`alias_of`] finds only a view at the very
+/// where that texture starts. [`with_alias_source`] finds only a view at the very
 /// start; one placed further in (a level, a layer, a corner of an atlas) is
 /// filled from title memory, which the host's writes never reach: what
 /// lay there before (another texture's bytes) or zeros. Diagnostics for
@@ -1704,7 +1729,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
         let mut base = 0;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
+        if shape_fits && r.host.placed.load(Relaxed) && held_only() && !has_alias_source(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -2954,7 +2979,7 @@ pub(crate) fn host_tiled(this: This) -> Option<OnDemand> {
     if this.is_null() || !crate::tiles::wanted() {
         return None;
     }
-    hosted(this, false).map(|(host, _)| host).filter(|host| host.tiled.is_some()).map(OnDemand)
+    hosted(this, false).and_then(|(host, _)| OnDemand::of(&host))
 }
 
 /// The first level a view of title texture `this` may show, if its host
@@ -2981,6 +3006,10 @@ unsafe impl Sync for OnDemand {}
 
 #[cfg(windows)]
 impl OnDemand {
+    pub(crate) fn of(copy: &std::sync::Arc<HostTexture>) -> Option<Self> {
+        copy.tiled.as_ref().map(|_| Self(copy.clone()))
+    }
+
     pub(crate) fn tiled(&self) -> Option<&crate::tiles::Tiled> {
         self.0.tiled.as_ref()
     }
@@ -3782,6 +3811,134 @@ mod tests {
             S_OK
         );
         heap
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn alias_reads_same_format_reselected_gpu_producer() {
+        check_alias_reselection(42);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn alias_rebuilds_footprints_after_source_format_changes() {
+        check_alias_reselection(41);
+    }
+
+    #[cfg(windows)]
+    fn check_alias_reselection(next_format: i32) {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+
+        let host = crate::host::host().expect("a D3D12 device is required for this test");
+        let title = vec![0u8; KIB_64 as usize];
+        let make = |format, flags| {
+            let mut out = std::ptr::null();
+            let desc = ResourceDesc { flags, ..texture(4, 4, format, 1) };
+            assert_eq!(create_at_address(std::ptr::null(), title.as_ptr() as u64,
+                &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut out), S_OK);
+            out
+        };
+        let subresource = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: the location borrows the resource during recording.
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let rows = |buffer: &ID3D12Resource, format, offset| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: the location borrows the resource during recording.
+            pResource: unsafe { std::mem::transmute_copy(buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: offset,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT(format), Width: 4, Height: 4, Depth: 1, RowPitch: 256,
+                    },
+                },
+            },
+        };
+        const SIZE: u64 = 1024;
+        const DEST: u32 = 0x400;
+        const SOURCE: u32 = 0x800;
+        const A: u32 = 0x8102_0304;
+        const B: u32 = 0x3f12_3456;
+        let initialize = |r, format, value: u32| {
+            let (upload, at) = host.upload_buffer(SIZE).unwrap();
+            let texture = host_copy(r).unwrap();
+            let list = host.new_list().unwrap();
+            crate::list::ensure_state(&list, r, DEST);
+            // SAFETY: the upload mapping has four rows of 256 bytes; the
+            // command uses exactly four dwords of each row.
+            unsafe {
+                for y in 0..4 {
+                    for x in 0..4 {
+                        at.add(y * 256 + x * 4).cast::<u32>().write_unaligned(value + (y * 4 + x) as u32);
+                    }
+                }
+                list.list.CopyTextureRegion(&subresource(&texture.texture), 0, 0, 0, &rows(&upload, format, 0), None);
+            }
+            list.close();
+            host.execute_sync_internal(&list);
+        };
+        let mut readback: Option<ID3D12Resource> = None;
+        // SAFETY: a plain committed readback buffer for two footprints.
+        unsafe {
+            host.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 2 * SIZE, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COPY_DEST, None, &mut readback,
+            ).unwrap();
+        }
+        let readback = readback.unwrap();
+        let a = make(42, 4); // R32_UINT producer
+        let view = make(67, 0); // R9G9B9E5 reader of the same guest bytes
+        resource(view).host.placed.store(true, std::sync::atomic::Ordering::Relaxed);
+        initialize(a, 42, A);
+        let list = host.new_list().unwrap();
+        let sample = |offset| {
+            assert!(crate::texture::alias(&list, view));
+            let out = host_copy(view).unwrap();
+            crate::list::ensure_state(&list, view, SOURCE);
+            // SAFETY: the list and both copies are live; the footprint fits.
+            unsafe { list.list.CopyTextureRegion(&rows(&readback, 67, offset), 0, 0, 0, &subresource(&out.texture), None) };
+        };
+        sample(0);
+        let b = make(next_format as u32, 4);
+        initialize(b, next_format, B);
+        assert_eq!(resource_release(a), 0); // only the recorded host copy remains
+        if next_format != 42 {
+            // Even when the old state heuristic would force another copy,
+            // the copy must not use the previous producer's footprint format.
+            crate::list::ensure_state(&list, b, DEST);
+        }
+        sample(SIZE);
+        assert_eq!(resource_release(b), 0);
+        assert_eq!(resource_release(view), 0);
+        list.close();
+        assert_eq!(host.log_messages(), None, "alias list must close without errors");
+        host.execute_sync_internal(&list);
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: the real Direct Fence is complete; both rows lie in the mapping.
+        unsafe {
+            readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: (2 * SIZE) as usize }), Some(&mut mapped)).unwrap();
+            for (slot, expected) in [A, B].into_iter().enumerate() {
+                for y in 0..4 {
+                    for x in 0..4 {
+                        let at = slot * SIZE as usize + y * 256 + x * 4;
+                        assert_eq!(mapped.cast::<u8>().add(at).cast::<u32>().read_unaligned(), expected + (y * 4 + x) as u32);
+                    }
+                }
+            }
+            readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+        }
     }
 
     /// Only a resource made at an address the title mapped can lose its

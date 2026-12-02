@@ -2624,6 +2624,8 @@ struct Deferred {
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
+    /// The last producer version copied into each host destination version.
+    alias_sources: std::collections::HashMap<u64, u64>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -7513,11 +7515,14 @@ impl HostList {
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
-        let wanted = legal_for(copy.flags(), wanted);
+        self.track_texture(&copy, legal_for(copy.flags(), wanted)).map(|before| (texture, before))
+    }
+
+    fn track_texture(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> Option<u32> {
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
+        match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((wanted, wanted, copy));
+                v.insert((wanted, wanted, copy.clone()));
                 self.changed_something();
                 None
             }
@@ -7526,30 +7531,16 @@ impl HostList {
                 if before != wanted {
                     self.changed_something();
                 }
-                (before != wanted).then_some((texture, before))
+                (before != wanted).then_some(before)
             }
         }
     }
 
-    /// Moves host texture `copy` to `wanted` (a host state) in this list,
-    /// as [`HostList::transition`] does a title resource's host copy, and
-    /// records the barrier: for textures that are not a title resource's
-    /// host copy (colour twins) and for the copies between the two.
-    fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+    /// Moves the exact host copy, not a fresh lookup of the title object.
+    /// As with `transition`, the first use is handled by the prelude.
+    pub(crate) fn transition_copy(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> Option<u32> {
         let wanted = legal_for(copy.flags(), wanted);
-        self.changed_something();
-        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((wanted, wanted, copy.clone()));
-                None
-            }
-            std::collections::hash_map::Entry::Occupied(mut o) => {
-                let before = std::mem::replace(&mut o.get_mut().1, wanted);
-                (before != wanted).then_some(before)
-            }
-        };
-        drop(states);
+        let before = self.track_texture(copy, wanted);
         if let Some(before) = before {
             let barrier = transition(
                 &copy.texture,
@@ -7559,6 +7550,13 @@ impl HostList {
             // SAFETY: an open list and a live texture.
             unsafe { self.list.ResourceBarrier(&[barrier]) };
         }
+        before
+    }
+
+    /// Invalidate preparation even if the twin already has the right state.
+    fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+        self.changed_something();
+        self.transition_copy(copy, wanted);
     }
 
     /// A use of title texture `resource` about to be recorded, if it is a
@@ -8550,6 +8548,19 @@ impl HostList {
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
         self.deferred().textures.insert(key)
+    }
+
+    /// Reuse an alias only if it was last populated from the same producer
+    /// into the same host destination. Returning to A after A → B needs a copy.
+    pub(crate) fn alias_changed(&self, key: usize, to: &std::sync::Arc<crate::resource::HostTexture>, from: u64) -> bool {
+        let mut deferred = self.deferred();
+        deferred.textures.insert(key); // preserve the upload path's first-use check
+        deferred.alias_sources.insert(to.serial, from) != Some(from)
+    }
+
+    /// A title-memory upload may overwrite bytes copied by the alias path.
+    pub(crate) fn invalidate_alias(&self, host_copy: &crate::resource::HostTexture) {
+        self.deferred().alias_sources.remove(&host_copy.serial);
     }
 
     /// Whether `key` was asked about ([`HostList::first_use`]) since the
