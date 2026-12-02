@@ -93,7 +93,7 @@ fn writable_class_keeps_untouched_bytes_after_a_real_direct_write() -> windows::
             )]);
         }
         l.close();
-        assert!(h.submit(&[&l], &[], false).is_none());
+        assert!(h.submit(&[&l], false, None).is_none());
         let expected = if offset == 64 {
             &initial[..]
         } else {
