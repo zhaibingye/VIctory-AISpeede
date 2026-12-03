@@ -59,7 +59,7 @@ VIctory 是在 Windows 进程内运行 Xbox Series 游戏代码的兼容层：�
 
 开发验证优先用最新主线的普通 `play`，只额外请求 FSR 2×；这不改变玩家默认。宿舍可见、画面正确、实际可控和开启 BVH 的高压验收分别报告。见[当前证据与限制](docs/main-status.md)和[画面验收规则](docs/xss-render-correctness.md)。
 
-同源项目 [Foxhound](https://github.com/readmet3xt-lab/foxhound) 是本项目的主要外部源码参考，用于对照渲染、着色器翻译和内存管理。它不是构建依赖，也不替代 Xbox 原版画面和本项目自己的实机基线。见[参考规则](docs/development.md#参考项目)。
+同源项目 [Foxhound](https://github.com/readmet3xt-lab/foxhound) 是本项目唯一指定的外部参考项目，用于对照渲染、着色器翻译和内存管理。它不是构建依赖，也不替代 Xbox 原版画面和本项目自己的实机基线。见[参考规则](docs/development.md#参考项目)。
 
 ## 文档入口
 
