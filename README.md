@@ -4,18 +4,18 @@ VIctory 是在 Windows 进程内运行 Xbox Series 游戏代码的兼容层：�
 
 ## 快速开始
 
-1. 打开 [beta.0.1.30 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.30-beta)，下载 Windows x64 的 ZIP 并解压。不要下载页面自动生成的 `Source code` 来当启动器。
+1. 打开 [beta.0.1.31 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.31-beta)，下载 Windows x64 的 ZIP 并解压。不要下载页面自动生成的 `Source code` 来当启动器。
 2. 准备自己合法持有的 Xbox Series 版游戏（本次测试的是 `v1.0.2.1`）。在解压目录打开 PowerShell，替换下面的游戏入口路径后运行：
 
    ```powershell
    .\victory.exe play "D:\你的游戏目录\game_scarlett_master.exe"
    ```
 
-3. 出现账户提示后按画面提示确认；提示按 Xbox 手柄 `A` 时，可按键盘 `Enter`。也可以把解压后的 `victory.exe`、`Play-VIctory.cmd` 和整个 `fidelityfx` 目录放在游戏入口旁，双击 `Play-VIctory.cmd`。`.30` 修复只用 DLSS 超分、不开插帧时 Streamline 收不到呈现通知的问题。见[本版说明及已知限制](docs/release-0.1.30.md)。
+3. 出现账户提示后按画面提示确认；提示按 Xbox 手柄 `A` 时，可按键盘 `Enter`。也可以把解压后的 `victory.exe`、`Play-VIctory.cmd` 和整个 `fidelityfx` 目录放在游戏入口旁，双击 `Play-VIctory.cmd`。见[本版说明及已知限制](docs/release-0.1.31.md)。
 
-**公开 `.30` 与本地开发版不是同一份构建。** 两者都默认 Series S、自动质量档超分、插帧关，可用 F1 或 `--console series-x` 选择 Series X。公开 `.30` 默认开原 Xbox BVH；开发版默认关 BVH、启用间接光与反射估算，并始终保留修复后的水体体积光照。估算不等价于原版 BVH；仍可在 F1 手动开 BVH，已有明确偏好继续生效。详见[当前主线状态](docs/main-status.md#现在会怎样启动)。
+**`.31` 默认 Series S、自动质量档超分、插帧关。** 用 F1 或 `--console series-x` 可选 Series X。与 `.30` 不同，`.31` 默认关原 Xbox BVH，启用间接光与反射估算，并始终保留修复后的水体体积光照。估算不等价于原版 BVH；可在 F1 手动开 BVH，已有明确偏好继续生效。详见[主线状态](docs/main-status.md#现在会怎样启动)。
 
-**开发版超分和帧生成独立选择。** 超分替代游戏把内部渲染分辨率重建到输出分辨率的那一次调用，不再放大最终画面。`--upscaler auto|dlss|fsr|off` 可指定超分后端；要插帧，使用 `--framegen 2 --fg-type auto|dlss|fsr`（示例只选一个后端）。自动优先用实际渲染卡支持的 DLSS 功能，不支持就分别尝试 FSR；例如 RTX 3060 Laptop 可用 DLSS 超分搭配 FSR 2× 帧生成。生成帧不是游戏多渲染了一帧，二者的帧率分别统计。
+**超分和帧生成独立选择。** 超分替代游戏把内部渲染分辨率重建到输出分辨率的那一次调用，不再放大最终画面。`--upscaler auto|dlss|fsr|off` 可指定超分后端；要插帧，使用 `--framegen 2 --fg-type auto|dlss|fsr`（示例只选一个后端）。自动优先用实际渲染卡支持的 DLSS 功能，不支持就分别尝试 FSR；例如 RTX 3060 Laptop 可用 DLSS 超分搭配 FSR 2× 帧生成。生成帧不是游戏多渲染了一帧，二者的帧率分别统计。
 
 仅在请求的 NVIDIA 功能受支持且缺组件时询问下载；未经同意不下载。详见 [DLSS 设置与回退](docs/dlss.md)。已核验的 [AMD 运行库及许可证](docs/fidelityfx-runtime.md)放在 EXE 旁的 `fidelityfx\`，移动程序时请一起复制。
 
