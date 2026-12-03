@@ -109,8 +109,6 @@ pub fn run(exe: &Path, unimplemented: Unimplemented, strict: bool, execute: bool
         !native_1440p || console == ConsoleModel::SeriesX,
         "1440p 输出需要 Series X 档位。请使用 --console series-x，或关闭 VICTORY_NATIVE_1440P 和 VICTORY_RENDER_1080P。"
     );
-    // A title that relaunched itself: the old process must be gone first.
-    victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load().context("无法读取启动配置；请检查 victory.toml 和 VICTORY_CONFIG 等路径设置")?;
     let cache_dir = |sub: &str| {
         cfg.cache_subdir(sub)

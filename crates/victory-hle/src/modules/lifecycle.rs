@@ -21,6 +21,19 @@ use windows_sys::core::{PCSTR, PCWSTR, w};
 
 use crate::{HleModule, hle_export};
 
+mod relaunch;
+pub(crate) use relaunch::relaunch;
+pub use relaunch::wait_for_previous;
+
+/// The launcher installs this only when its settings can be reapplied
+/// without discarding title arguments or custom loader behavior.
+pub fn enable_settings_restart(args: Vec<std::ffi::OsString>) {
+    victory_gpu::install_settings_restart(move || {
+        let args = args.clone();
+        end_title("settings restart", Box::new(move || relaunch(args)));
+    });
+}
+
 /// A suspend routine (`quiesced`) or a constrained-change routine
 /// (`constrained`): both take a flag and the title's context.
 type Routine = extern "system" fn(flag: u8, context: *mut c_void);
@@ -410,27 +423,21 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         routines = suspend.len(),
         "{why}: suspending the title"
     );
-    // Whoever comes first (the routines or the deadline) runs `then`; the
-    // other waits for it, so the process never ends halfway through.
-    let then = std::sync::Arc::new(Mutex::new(Some(then)));
-    let finish = move |how: &str| {
-        let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
-        tracing::info!("{how}; ending the title");
-        if let Some(then) = then.take() {
-            then();
+    // A single owner runs the exit action after suspension completes or the
+    // console deadline expires. The callbacks cannot end the process racing
+    // the thread that starts its replacement.
+    std::thread::spawn(move || {
+        let (done, suspended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            constrain_then_suspend(&constrain, &suspend);
+            let _ = done.send(());
+        });
+        match suspended.recv_timeout(SUSPEND_DEADLINE) {
+            Ok(()) => tracing::info!("title suspended; ending the title"),
+            Err(e) => tracing::warn!(%e, "title did not finish suspending; ending the title"),
         }
+        then();
         end();
-    };
-    let late = finish.clone();
-    // Not on the calling thread: titles hand the suspend to their window
-    // thread and wait for it inside the routine.
-    std::thread::spawn(move || {
-        constrain_then_suspend(&constrain, &suspend);
-        finish("title suspended");
-    });
-    std::thread::spawn(move || {
-        std::thread::sleep(SUSPEND_DEADLINE);
-        late("title did not finish suspending in time");
     });
 }
 
@@ -441,62 +448,6 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
 fn constrain_then_suspend(constrain: &[Registration], suspend: &[Registration]) {
     for &(_, routine, context) in constrain.iter().chain(suspend) {
         routine(1, context as *mut c_void);
-    }
-}
-
-/// Set in the environment of a relaunched `victory`: an inherited handle
-/// of the process it replaces.
-const RELAUNCHED_FROM: &str = "VICTORY_RELAUNCHED_FROM";
-
-/// Starts `victory` again with `args` (after the title has suspended); the
-/// new process waits until this one has ended.
-pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
-    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
-    let mut me: HANDLE = std::ptr::null_mut();
-    // SAFETY: an inheritable duplicate of our own process handle.
-    let duplicated = unsafe {
-        DuplicateHandle(
-            GetCurrentProcess(),
-            GetCurrentProcess(),
-            GetCurrentProcess(),
-            &mut me,
-            0,
-            1,
-            DUPLICATE_SAME_ACCESS,
-        )
-    } != 0;
-    let spawned = std::env::current_exe().and_then(|exe| {
-        let mut command = std::process::Command::new(exe);
-        command.args(&args);
-        if duplicated {
-            command.env(RELAUNCHED_FROM, (me as usize).to_string());
-        }
-        command.spawn()
-    });
-    match spawned {
-        Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunched"),
-        Err(e) => tracing::warn!(%e, "relaunch failed; the title just ends"),
-    }
-}
-
-/// In a relaunched `victory`: waits (30 s at most) for the process it
-/// replaces to be gone, so the two never share the title's files.
-pub fn wait_for_previous() {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::System::Threading::WaitForSingleObject;
-    let Some(handle) = std::env::var(RELAUNCHED_FROM)
-        .ok()
-        .and_then(|h| h.parse::<usize>().ok())
-    else {
-        return;
-    };
-    // SAFETY: removing our own variable before any other thread reads it.
-    unsafe { std::env::remove_var(RELAUNCHED_FROM) };
-    let handle = handle as HANDLE;
-    // SAFETY: the inherited process handle the previous process gave us.
-    unsafe {
-        WaitForSingleObject(handle, 30_000);
-        CloseHandle(handle);
     }
 }
 

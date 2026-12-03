@@ -19,6 +19,8 @@ mod warm;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+#[cfg(windows)]
+use anyhow::Context;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -241,6 +243,12 @@ enum Unimplemented {
 }
 
 fn main() -> Result<ExitCode> {
+    // The handoff must precede play::prepare, which clears inherited
+    // launch switches and opens the settings and log files.
+    #[cfg(windows)]
+    victory_hle::modules::lifecycle::wait_for_previous()
+        .context("无法等待上一个 VIctory 进程退出")?;
+
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if std::env::var_os("VICTORY_AUDIO_CAPTURE").is_some() {

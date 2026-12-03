@@ -122,7 +122,7 @@ pub(super) const MANUAL_RESTART: Text = t(
     "SAVED. PLEASE RESTART THE LAUNCHER",
     "已保存，请手动重启启动器。",
 );
-pub(super) const RESTART_FAILED: Text = t("SAVED, BUT THE RESTART FAILED", "已保存，但重启失败。");
+pub(super) const RESTARTING: Text = t("SAVED. RESTARTING", "已保存，正在重启。");
 pub(super) const RESET: Text = t(
     "RESET. PLAY DEFAULTS AT THE NEXT START",
     "已重置，下次启动时使用默认设置。",

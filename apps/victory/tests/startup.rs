@@ -65,6 +65,22 @@ fn help_and_developer_commands_still_use_clap() {
 
 #[cfg(windows)]
 #[test]
+fn an_invalid_restart_handoff_is_rejected_before_cli_dispatch() {
+    let out = victory()
+        .env("VICTORY_RELAUNCHED_FROM", "not a handle")
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(out.stdout.is_empty());
+    assert_error(
+        out,
+        1,
+        &["无法等待上一个 VIctory 进程退出", "invalid predecessor handle"],
+    );
+}
+
+#[cfg(windows)]
+#[test]
 fn play_and_run_flag_errors_do_not_start_the_game() {
     assert_error(
         victory()

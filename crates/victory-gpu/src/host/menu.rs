@@ -6,9 +6,8 @@
 //!
 //! `play` loads the settings file named by `VICTORY_MENU_FILE` at startup.
 //! Language and other live controls also take effect immediately. Save writes
-//! changed tokens back to the same file; "SAVE AND RESTART" starts the
-//! launcher again (`VICTORY_MENU_PLAY`, with `VICTORY_MENU_ARGS`) and ends
-//! this run. The `VICTORY_MENU_...` settings are the launcher's own choices
+//! changed tokens back to the same file; "SAVE AND RESTART" asks the title
+//! lifecycle to restart after saving. The `VICTORY_MENU_...` settings are the launcher's own choices
 //! (upscaler, quality, frame generation, frame rate, console), which it
 //! turns into the layer's switches; the others are the switches themselves.
 //!
@@ -44,6 +43,15 @@ const FPS_COLUMNS: u32 = 32;
 const ROWS: usize = 20;
 const RIM: u32 = 4;
 const UPLOADS: usize = 4;
+
+type Restart<'a> = dyn Fn() + Send + Sync + 'a;
+static RESTART: OnceLock<Box<Restart<'static>>> = OnceLock::new();
+
+/// Installs the process's settings-restart callback before the title starts.
+/// The callback requests a restart; it must not wait for shutdown on this thread.
+pub fn install_settings_restart(request: impl Fn() + Send + Sync + 'static) {
+    assert!(RESTART.set(Box::new(request)).is_ok(), "restart callback already installed");
+}
 
 fn get(var: &str) -> String {
     std::env::var(var).unwrap_or_default()
@@ -535,45 +543,13 @@ impl Menu {
         }
     }
 
-    /// Starts the launcher again in a new console, a few seconds on, and ends this run.
-    fn restart(&mut self) {
-        use std::os::windows::process::CommandExt;
-        let Some(play) = std::env::var_os("VICTORY_MENU_PLAY") else {
-            self.note = Some(text::MANUAL_RESTART);
-            return;
-        };
-        let play = play.to_string_lossy().replace('\'', "''");
-        let args = get("VICTORY_MENU_ARGS");
-        let command = format!("Start-Sleep 3; & '{play}' {args}");
-        const CREATE_NEW_CONSOLE: u32 = 0x10;
-        match std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                &command,
-            ])
-            .creation_flags(CREATE_NEW_CONSOLE)
-            .spawn()
-        {
-            Ok(_) => {
-                tracing::info!(command, "settings menu: restarting");
-                // Ended at once: std::process::exit runs the DLLs' unloading, which with
-                // Streamline loaded did not come back (a windowless leftover process).
-                // SAFETY: this process, with nothing of its own left to save.
-                unsafe {
-                    use windows_sys::Win32::System::Threading::{
-                        GetCurrentProcess, TerminateProcess,
-                    };
-                    TerminateProcess(GetCurrentProcess(), 0);
-                }
-                std::process::exit(0);
+    fn restart(&mut self, request: Option<&Restart<'_>>) {
+        match request {
+            Some(request) => {
+                self.note = Some(text::RESTARTING);
+                request();
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "settings menu: restart failed");
-                self.note = Some(text::RESTART_FAILED);
-            }
+            None => self.note = Some(text::MANUAL_RESTART),
         }
     }
 
@@ -616,7 +592,7 @@ impl Menu {
                 VK_RETURN => match self.at - ITEMS.len() {
                     0 => {
                         if self.save() {
-                            self.restart();
+                            self.restart(RESTART.get().map(Box::as_ref));
                         }
                     }
                     1 => {
@@ -925,6 +901,17 @@ mod tests {
         assert_eq!(fps_text(27.5, Last(2)), "FPS: 27.5  EST SHOWN: 55.0");
         assert_eq!(fps_text(27.5, Last(6)), "FPS: 27.5  EST SHOWN: 165.0");
         assert!(fps_text(1000.0, Last(6)).len() <= FPS_COLUMNS as usize);
+    }
+
+    #[test]
+    fn restart_requests_the_installed_lifecycle_and_reports_when_unavailable() {
+        let mut menu = menu("en");
+        menu.restart(None);
+        assert!(menu.lines(ROWS).last().unwrap().contains("PLEASE RESTART"));
+        let requested = AtomicBool::new(false);
+        menu.restart(Some(&|| requested.store(true, Ordering::Relaxed)));
+        assert!(requested.load(Ordering::Relaxed));
+        assert!(menu.lines(ROWS).last().unwrap().contains("RESTARTING"));
     }
 
     #[test]

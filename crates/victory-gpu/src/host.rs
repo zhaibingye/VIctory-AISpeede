@@ -3912,6 +3912,7 @@ mod fence_native;
 mod font;
 mod menu;
 mod panel;
+pub use menu::install_settings_restart;
 mod place;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};

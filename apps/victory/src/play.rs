@@ -249,6 +249,16 @@ fn title_path(explicit: Option<&Path>, game_dir: Option<&Path>, here: &Path, exi
     })
 }
 
+/// Restarts through the normal settings layer, not through a shell. Runtime
+/// command line overrides must not mask the newly saved F1 choices.
+fn settings_restart_args(exe: &Path, legacy_flag: bool) -> Vec<std::ffi::OsString> {
+    let mut args = vec!["play".into(), exe.as_os_str().to_owned()];
+    if legacy_flag {
+        args.push("--no-framegen-ready".into());
+    }
+    args
+}
+
 /// Returns the title's path, puts the settings into the environment and names
 /// the log file (`VICTORY_LOG_FILE`). Called first thing, before any thread of
 /// ours is started and before logging is set up.
@@ -273,22 +283,7 @@ pub(crate) fn prepare(
     let model = console_model(console, &menu);
     let mut s = resolve_settings(o, &menu, adapter::probe, locate_dlss)?;
     s.insert("VICTORY_MENU_CONSOLE".to_owned(), model.arg().to_owned());
-    // Where the menu saves, and how it starts the title again (`--set` is not carried over).
-    let quoted = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
-    // Normal run and play restart through the same entry. Debug runs with
-    // custom loader or title arguments must be restarted manually, lest F1
-    // silently discard those arguments.
-    if auto_restart {
-        s.insert("VICTORY_MENU_PLAY".to_owned(), program.to_string_lossy().into_owned());
-        s.insert(
-            "VICTORY_MENU_ARGS".to_owned(),
-            format!("play {}{}", quoted(&exe), if o.no_framegen_ready { " --no-framegen-ready" } else { "" }),
-        );
-    } else {
-        s.remove("VICTORY_MENU_PLAY");
-        s.remove("VICTORY_MENU_ARGS");
-    }
     let log = log_file(&home.join("logs"))?;
     let line: Vec<String> = s.iter().map(|(k, v)| format!("{k}={v}")).collect();
     std::fs::write(&log, format!("# console={} build=release switches: {}\n", model.arg(), line.join(" ")))
@@ -312,6 +307,12 @@ pub(crate) fn prepare(
             std::env::set_var(k, v);
         }
     }
+    // Custom loader and title arguments still require a manual restart.
+    if auto_restart {
+        victory_hle::modules::lifecycle::enable_settings_restart(settings_restart_args(
+            &exe, o.no_framegen_ready,
+        ));
+    }
     Ok((exe, model))
 }
 
@@ -329,6 +330,17 @@ pub(crate) fn hold_window() {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn restart_passes_the_title_path_as_one_native_argument() {
+        let exe = Path::new(r"D:\游戏 O'Brien & co\game.exe");
+        let args = settings_restart_args(exe, true);
+        assert_eq!(args.len(), 3);
+        assert_eq!(args[0], "play");
+        assert_eq!(args[1], exe.as_os_str());
+        assert_eq!(args[2], "--no-framegen-ready");
+        assert_eq!(settings_restart_args(exe, false), args[..2]);
+    }
 
     #[test]
     fn title_resolution_honours_explicit_selection_and_rejects_wrong_roots() {
