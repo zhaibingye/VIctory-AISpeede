@@ -1,6 +1,6 @@
 # Series S：按需分块的不可变缓冲上传
 
-这是 [`.26` 预发布](releases.md#上一预发布beta0126)（`021f32b3`；当时的主线集成为 `d3ac4ba0`）的限定分块实验与发布记录。**自 `.28` 起**，正常启动配套设定 `VICTORY_STREAM_SEND=1`：具备真实 flight Fence 退役资格、且大于 8 MiB 的包可分块，不再以取整能省空间为额外条件。绕过启动器并保持变量未设时，仍按引擎 [`stream_policy`](../crates/victory-gpu/src/host/send.rs) 分流。下列数据只适用当时的限定策略，不是当前默认带 BVH 的结果。
+这是 [`.26` 预发布](releases.md#上一预发布beta0126)（`021f32b3`；当时的主线集成为 `d3ac4ba0`）的限定分块实验与发布记录。**自 `.28` 起**，正常启动配套设定 `VICTORY_STREAM_SEND=1`：具备真实 flight Fence 退役资格、且大于 8 MiB 的包可分块，不再以取整能省空间为额外条件。绕过启动器并保持变量未设时，仍按引擎 [`stream_policy`](../crates/victory-gpu/src/host/send.rs) 分流。下列数据只适用当时的限定策略，不是现行默认的收益，也不是 `.28` 默认开启 BVH 时的测量。
 
 ## .26 采用的路径与边界
 

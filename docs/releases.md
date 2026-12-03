@@ -2,6 +2,8 @@
 
 普通发布包和诊断包分开。公开附件与构建目录不是同一回事：发布只用指定版本的普通构建，不从包含存档、缓存和日志的运行目录打包。未经用户授权不发布、替换或下架。
 
+未发布的开发版单列在[主线状态](main-status.md)，不作为公开包下载或验收记录。
+
 ## 当前下载：beta.0.1.30
 
 - [GitHub 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.30-beta) · [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.30-beta/Victory-AISpeed-XSS-beta.0.1.30-windows-x64.zip) · [ZIP 校验文件](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.30-beta/SHA256SUMS.txt)。

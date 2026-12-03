@@ -6,9 +6,11 @@
 
 超分只接管游戏原有的 FidelityFX upscale dispatch。DX12 合成夹具使用 320×192 的场景颜色、深度和运动矢量写出 640×384 纹理：对应调用只执行一次 PC 超分，游戏原超分不再执行；Present 之前的 Fence 回读即得到重建后的色块。帧生成独立使用真实提交的帧输入；缺新输入就不插，不复制旧帧凑数。
 
-Windows / RTX 3060 Laptop / Series S、BVH 关闭的两次隔离实游戏 `play` 均到宿舍画面。手选 FSR 超分及 FSR 插帧时，游戏实际请求 1280×720 → 1920×1080，PC provider 3.1.6 在游戏命令列表执行；各周期日志合计 **364** 次成功的 FSR 生成回调与对应代理 Present。相同设置改为两个后端自动，且 NVIDIA 组件在场时，实际是 **DLSS 质量超分 + FSR 插帧**，相同的内外分辨率；合计 **474** 次确认。两轮均有界结束。计数不代表显示器实际扫描输出次数、原生渲染帧率翻倍或画质等价，未覆盖 Series X、AMD 显卡或全流程稳定性。
+此前 Windows / RTX 3060 Laptop / Series S、BVH 关闭的两次隔离实游戏 `play` 均到宿舍画面。手选 FSR 超分及 FSR 插帧时，游戏实际请求 1280×720 → 1920×1080，PC provider 3.1.6 在游戏命令列表执行；各周期日志合计 **364** 次成功的 FSR 生成回调与对应代理 Present。相同设置改为两个后端自动，且 NVIDIA 组件在场时，实际是 **DLSS 质量超分 + FSR 插帧**，相同的内外分辨率；合计 **474** 次确认。两轮均有界结束。计数不代表显示器实际扫描输出次数、原生渲染帧率翻倍或画质等价，未覆盖 Series X、AMD 显卡或全流程稳定性。
 
-### DLSS 显存预算告警与 FSR 插帧连续性（.28 之后的主线）
+主线开发验收优先用普通 `play` 的自动质量超分，只显式加 `--framegen 2 --fg-type fsr`，不强选 FSR 超分。[渲染精简实测](renderer-cleanup.md#验证边界)提供不同于下列历史样本的构建和日志范围。`fsr_generated_presents` 统计生成回调和代理呈现都成功的帧；`fsr_prepares` 只统计成功准备。玩家未启用时仍关闭插帧。
+
+### DLSS 显存预算告警与 FSR 插帧连续性（.28 后的历史样本）
 
 在 .28 的 BVH 开启样本中，`slEvaluateFeature` 先成功，随后 600 次返回 39。固定版本 [v2.14.16 的 sl.common](https://github.com/NVIDIA-RTX/Streamline/blob/625db07d4bca5abc67d781c42af7e7fb0761f1b6/source/plugins/sl.common/commonInterface.cpp#L549-L565) 只在派发成功**之后**，才可能把成功改报为“超出显存预算”。旧代码将其当失败，漏记输出、没有恢复宿主命令列表状态，也不再给 FSR 新一帧的深度和运动矢量。现在仅对这项调用区分“成功并告警”和真正错误。不会重做一次超分，不把 SDK 分配失败算作成功。
 

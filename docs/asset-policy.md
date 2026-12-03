@@ -40,7 +40,7 @@ Keep title files, persistent data and derived outputs outside the source tree.
 [`victory.example.toml`](../victory.example.toml) separates `game_dir`,
 `test_titles`, disposable `cache_dir` (default `%LOCALAPPDATA%\victory\cache`)
 and persistent `data_dir` (default `%LOCALAPPDATA%\victory\data`). Keep saves
-out of the cache, and keep capture folders, logs and crash dumps private.
+out of the cache. The launcher rejects resolved data directories inside the cache before creating them. Keep capture folders, logs and crash dumps private.
 Use the [launcher's separate settings rules](development.md#入口设置与排查)
 for F1 and explicit game entry selection.
 
@@ -60,6 +60,7 @@ for F1 and explicit game entry selection.
 
 ## If something slips through
 
-A follow-up commit is not enough. Rewrite history
-(`git filter-repo --path <file> --invert-paths`), force-push, and have
-everyone re-clone.
+A follow-up commit is not enough: also check tracked history, local bundles
+and any published attachments. Stop sharing the affected material and notify
+the owner. Coordinate any history rewrite, replacement of published artifacts
+and re-clone with explicit authorization; do not force-push as routine cleanup.

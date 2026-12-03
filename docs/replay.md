@@ -10,7 +10,7 @@ only a usable `frame.bin` plus its companion data can replay that frame.
 ## Recording
 
 Off unless `VICTORY_RECORD` is set. Build with
-`cargo build --locked --profile diag -p victory --features diagnostics`.
+`cargo build --locked --offline --target x86_64-pc-windows-msvc --profile diag -p victory --features diagnostics,blake3/pure`. Reuse the [shared build cache](development.md#复用构建缓存).
 The normal launcher clears inherited diagnostic variables, so pass them as
 `--set NAME=VALUE` to `play` / normal `run --execute`, or inherit them through
 `run --execute --engine-defaults` (which ignores F1 and other launcher defaults).
@@ -65,7 +65,7 @@ with the presented one.
 |---|---|
 | `--compare` | runs the frame unchanged and with the experiments turn by turn, and prints the difference |
 | `--skip-clamps` | no argument clamps and no barriers of their scratch buffers; draws read arguments kept from a first run |
-| `--batch-clamps` / `--batch-clamps 2` | argument clamps in batches, as `VICTORY_INDIRECT_BATCH=2` / `=1` does |
+| `--batch-clamps` / `--batch-clamps 2` | batches argument clamps during replay only; the old live override is retired |
 | `--skip-hash-passes` | no compare/rehash passes over card buffers |
 | `--no-barriers` | no unordered-access barriers |
 | `--merge-barriers` | joins barrier calls with no work between them |
