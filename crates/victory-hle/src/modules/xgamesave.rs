@@ -6,9 +6,9 @@
 //! An update is all or nothing, as documented: each one writes a complete
 //! new version of the container (`v<N>.new/`, unchanged blobs hard-linked
 //! from the previous version), flushed to disk, and one directory rename
-//! commits it (`v<N>`); the highest committed version is the container.
-//! A crash leaves the old version or the new one, never a mix; leftovers
-//! are removed on sight. Deleting a container renames it away first.
+//! commits it (`v<N>`). Readers select the newest complete version without
+//! deleting recovery data. Only a successful update retires its predecessor;
+//! deleting a container renames it away first.
 //!
 //! Names are exact: a version's `manifest` holds the container's name, its
 //! display name and the blob names (blob `i` is the file `i`), so case,
@@ -141,8 +141,8 @@ struct Version {
     highest: u64,
     name: String,
     display: String,
-    /// Blob names; blob `i` is the file `i`.
-    blobs: Vec<String>,
+    /// Blob names and lengths; blob `i` is the file `i`.
+    blobs: Vec<(String, u64)>,
 }
 
 impl Version {
@@ -150,10 +150,8 @@ impl Version {
         self.dir.join(i.to_string())
     }
 
-    fn sizes(&self) -> Vec<(String, u64)> {
-        let size = |i| std::fs::metadata(self.blob(i)).map_or(0, |m| m.len());
-        let blobs = self.blobs.iter().enumerate();
-        blobs.map(|(i, n)| (n.clone(), size(i))).collect()
+    fn total_size(&self) -> u64 {
+        self.blobs.iter().map(|(_, size)| size).sum()
     }
 }
 
@@ -187,66 +185,67 @@ fn version_number(file: &str) -> Option<u64> {
     (n > 0 && format!("v{n}") == file).then_some(n)
 }
 
-/// The names in version folder `dir`: container, display, blobs; `None` if
-/// its manifest is missing or does not parse.
-fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
-    let bytes = match std::fs::read(dir.join(MANIFEST)) {
-        Ok(bytes) => bytes,
+/// Validates the manifest and the complete set of files it refers to.
+/// Missing or malformed entries are incomplete; unrelated I/O errors are
+/// reported instead of treating inaccessible data as absent.
+fn load_version(dir: PathBuf, number: u64, highest: u64) -> std::io::Result<Option<Version>> {
+    let manifest_path = dir.join(MANIFEST);
+    match std::fs::symlink_metadata(&manifest_path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Ok(None),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
-    };
+    }
+    let bytes = std::fs::read(manifest_path)?;
     let Some(mut names) = parse_manifest(&bytes) else {
         return Ok(None);
     };
-    let blobs = names.split_off(2);
+    let blob_names = names.split_off(2);
     let [name, display] = <[String; 2]>::try_from(names).expect("two names, checked by the parser");
-    Ok(Some((name, display, blobs)))
+    let mut version = Version {
+        dir,
+        number,
+        highest,
+        name,
+        display,
+        blobs: Vec::with_capacity(blob_names.len()),
+    };
+    for (i, name) in blob_names.into_iter().enumerate() {
+        match std::fs::symlink_metadata(version.blob(i)) {
+            Ok(meta) if meta.is_file() => version.blobs.push((name, meta.len())),
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Some(version))
 }
 
-/// The container's newest readable committed version, if any. Removes what
-/// a crash left: unfinished versions, and versions older than that one.
-/// An unreadable newer folder (a stray, or a broken manifest) is neither
-/// taken nor removed, and never costs the version below it.
+/// Looks up the newest complete committed version, without mutating storage.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     let mut highest = 0;
-    for entry in std::fs::read_dir(dir)?.flatten() {
-        let file = entry.file_name();
-        let file = file.to_string_lossy();
-        if file.ends_with(".new") {
-            std::fs::remove_dir_all(entry.path())?;
-        } else if let Some(n) = version_number(&file) {
-            highest = highest.max(n);
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                committed.push(n);
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if let Some(number) = version_number(&entry.file_name().to_string_lossy()) {
+            highest = highest.max(number);
+            if entry.file_type()?.is_dir() {
+                committed.push(number);
             }
         }
     }
-    committed.sort_unstable_by(|a, b| b.cmp(a));
     if committed.is_empty() {
         return Ok(None);
     }
-    for (at, &number) in committed.iter().enumerate() {
-        let version = dir.join(format!("v{number}"));
-        let Some((name, display, blobs)) = load(&version)? else {
-            continue;
-        };
-        for old in &committed[at + 1..] {
-            std::fs::remove_dir_all(dir.join(format!("v{old}")))?;
+    committed.sort_unstable_by(|a, b| b.cmp(a));
+    for number in committed {
+        if let Some(version) = load_version(dir.join(format!("v{number}")), number, highest)? {
+            return Ok(Some(version));
         }
-        return Ok(Some(Version {
-            dir: version,
-            number,
-            highest,
-            name,
-            display,
-            blobs,
-        }));
     }
-    // Versions exist but none reads: keep them all, and refuse.
     Err(std::io::Error::new(
         std::io::ErrorKind::InvalidData,
-        "no save version has a readable manifest",
+        "no complete committed save version",
     ))
 }
 
@@ -309,65 +308,80 @@ fn commit(
     Ok(())
 }
 
-/// The containers under a provider's root, by exact name; containers in
-/// the old one-file-per-blob layout are converted first.
-fn containers(root: &Path) -> Vec<(String, PathBuf)> {
-    let mut out = Vec::new();
-    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
-        let path = entry.path();
-        let file = entry.file_name().to_string_lossy().into_owned();
-        if !path.is_dir() {
-            continue;
-        }
-        if file.ends_with(".gone") {
-            let _ = std::fs::remove_dir_all(&path);
-        } else if file.contains('~') {
-            if let Ok(Some(v)) = current(&path) {
-                out.push((v.name, path));
-            }
-        } else if let Some(name) = decode(&file)
-            && let Some(dir) = migrate(root, &name, &path)
-        {
-            out.push((name, dir));
-        }
-    }
-    out.sort();
-    out
+/// Lists the active versions without migrating or pruning anything.
+/// Quota and enumeration share each version's already validated metadata.
+fn active_versions(root: &Path) -> Vec<Version> {
+    let mut versions: Vec<_> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|entry| {
+            let path = entry.path();
+            container_token(&path)?;
+            current(&path).ok().flatten()
+        })
+        .collect();
+    versions.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    versions
 }
 
-/// Moves a container of the old layout (blob files named by encoded name,
-/// a `.display` file) into a committed version, then removes it.
-fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
-    let dir = container_dir(root, name);
-    let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
-    if !done {
-        let display = std::fs::read_to_string(old.join(".display")).unwrap_or_default();
-        let mut blobs: Vec<(String, Vec<u8>)> = std::fs::read_dir(old)
-            .ok()?
-            .flatten()
-            .filter_map(|e| {
-                let blob = decode(e.file_name().to_str()?)?;
-                Some((blob, std::fs::read(e.path()).ok()?))
-            })
-            .collect();
-        blobs.sort();
-        let sources: Vec<_> = blobs
-            .iter()
-            .map(|(n, d)| (n.as_str(), Source::Data(d)))
-            .collect();
-        commit(&dir, 1, name, &display, &sources).ok()?;
+/// Converts legacy containers at provider open, before returning a handle.
+/// No partial source is committed or removed if a legacy file fails to read.
+fn migrate_legacy(root: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let file = entry.file_name();
+        if let Some(name) = file.to_str().filter(|s| !s.contains('~')).and_then(decode) {
+            migrate(root, &name, &entry.path())?;
+        }
     }
-    std::fs::remove_dir_all(old).ok()?;
+    Ok(())
+}
+
+fn migrate(root: &Path, name: &str, old: &Path) -> std::io::Result<()> {
+    let dir = container_dir(root, name);
+    if current_named(&dir, name)?.is_some() {
+        // This could be a leftover after committing or a separate recovery.
+        // Keep it, but move it out of the legacy namespace so that a later
+        // deletion of the active container cannot cause it to be reimported.
+        let backup = old.with_extension("legacy");
+        if std::fs::exists(&backup)? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "legacy save backup already exists",
+            ));
+        }
+        return std::fs::rename(old, backup);
+    }
+    let display = match std::fs::read_to_string(old.join(".display")) {
+        Ok(display) => display,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let mut blobs = Vec::new();
+    for entry in std::fs::read_dir(old)? {
+        let entry = entry?;
+        if let Some(blob) = entry.file_name().to_str().and_then(decode) {
+            blobs.push((blob, std::fs::read(entry.path())?));
+        }
+    }
+    blobs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let sources: Vec<_> = blobs
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), Source::Data(bytes)))
+        .collect();
+    commit(&dir, 1, name, &display, &sources)?;
+    std::fs::remove_dir_all(old)?;
     tracing::info!(container = name, "game save moved to the versioned layout");
-    Some(dir)
+    Ok(())
 }
 
 fn used_bytes(root: &Path) -> u64 {
-    containers(root)
-        .iter()
-        .filter_map(|(name, dir)| current_named(dir, name).ok().flatten())
-        .map(|v| v.sizes().iter().map(|(_, size)| size).sum::<u64>())
-        .sum()
+    active_versions(root).iter().map(Version::total_size).sum()
 }
 
 struct Provider {
@@ -412,7 +426,7 @@ impl Provider {
             .join(file_name(config));
         std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
         let _saves = saves_lock();
-        containers(&root); // converts old containers now
+        migrate_legacy(&root).map_err(|e| io_error(&root, &e))?;
         Ok(Provider { root })
     }
 
@@ -482,7 +496,7 @@ impl Update {
             .iter()
             .flat_map(|v| {
                 let kept = v.blobs.iter().enumerate();
-                kept.map(|(i, n)| (n.as_str(), Source::Kept(v.blob(i))))
+                kept.map(|(i, (name, _))| (name.as_str(), Source::Kept(v.blob(i))))
             })
             .collect();
         for (name, data) in &self.changes {
@@ -503,9 +517,11 @@ impl Update {
             return UPDATE_TOO_BIG;
         }
         let replaced: u64 = current.as_ref().map_or(0, |v| {
-            let sizes = v.sizes();
-            let changed = sizes.iter().filter(|(n, _)| self.changes.iter().any(|(c, _)| c == n));
-            changed.map(|(_, size)| size).sum()
+            v.blobs
+                .iter()
+                .filter(|(name, _)| self.changes.iter().any(|(changed, _)| changed == name))
+                .map(|(_, size)| size)
+                .sum()
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
         let free = storage::disk_free(root);
@@ -514,11 +530,14 @@ impl Update {
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
-        let number = current.as_ref().map_or(1, |v| v.highest + 1);
+        let Some(number) = current.as_ref().map_or(0, |v| v.highest).checked_add(1) else {
+            return NO_ACCESS;
+        };
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
-        // The old version is garbage now; a crash here leaves it for later.
+        // A failed commit leaves the old version untouched. After a successful
+        // commit, retire only the version we actually replaced.
         if let Some(old) = &current {
             let _ = std::fs::remove_dir_all(&old.dir);
             step();
@@ -582,20 +601,29 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<(u64, Blobs), ReadE
         .map_err(read_io_error)
         .and_then(|v| v.ok_or(BLOB_NOT_FOUND))
         .map_err(|hr| ReadError { hr, version: None })?;
-    let names = names.unwrap_or_else(|| version.blobs.clone());
-    names
-        .into_iter()
-        .map(|name| {
-            let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
-            let data = std::fs::read(version.blob(i)).map_err(read_io_error)?;
-            Ok((name, data))
-        })
-        .collect::<Result<_, _>>()
-        .map(|blobs| (version.number, blobs))
-        .map_err(|hr| ReadError {
-            hr,
-            version: Some(version.number),
-        })
+    let read_blob = |i, name| {
+        let data = std::fs::read(version.blob(i)).map_err(read_io_error)?;
+        Ok((name, data))
+    };
+    let blobs = match names {
+        Some(names) => names
+            .into_iter()
+            .map(|name| {
+                let i = version.blobs.iter().position(|(n, _)| *n == name).ok_or(BLOB_NOT_FOUND)?;
+                read_blob(i, name)
+            })
+            .collect::<Result<_, _>>(),
+        None => version
+            .blobs
+            .iter()
+            .enumerate()
+            .map(|(i, (name, _))| read_blob(i, name.clone()))
+            .collect(),
+    };
+    blobs.map(|blobs| (version.number, blobs)).map_err(|hr| ReadError {
+        hr,
+        version: Some(version.number),
+    })
 }
 
 fn container_token(dir: &Path) -> Option<&str> {
@@ -670,17 +698,16 @@ pub struct BlobInfo {
 fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callback: ContainerCallback) {
     let infos: Vec<(CString, CString, u32, u64, i64)> = {
         let _saves = saves_lock();
-        containers(root)
+        active_versions(root)
             .into_iter()
-            .filter(|(name, _)| keep(name))
-            .filter_map(|(name, dir)| current_named(&dir, &name).ok().flatten())
+            .filter(|v| keep(&v.name))
             .map(|v| {
                 let modified = std::fs::metadata(v.dir.join(MANIFEST))
                     .and_then(|m| m.modified())
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_secs() as i64);
-                let size = v.sizes().iter().map(|(_, s)| s).sum();
+                let size = v.total_size();
                 let count = v.blobs.len() as u32;
                 (cstring(&v.name), cstring(&v.display), count, size, modified)
             })
@@ -834,7 +861,7 @@ extern "system" fn enumerate_blobs(
     let blobs = {
         let _saves = saves_lock();
         let version = current_named(&c.dir, &c.name).ok().flatten();
-        version.map(|v| v.sizes()).unwrap_or_default()
+        version.map(|v| v.blobs).unwrap_or_default()
     };
     for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
         let name = cstring(&name);
@@ -1166,6 +1193,8 @@ mod tests {
                 let _ = child.kill();
                 child.wait().unwrap();
                 let left = state(root);
+                let active = active_versions(root);
+                assert_eq!(active.len(), usize::from(left.is_some()), "{op}, killed at step {stop}");
                 if left == old_state() {
                     seen.0 += 1;
                 } else {
@@ -1246,7 +1275,7 @@ mod tests {
             assert_eq!(u.submit(), S_OK, "{container}");
         }
         let _saves = saves_lock();
-        let names: Vec<String> = containers(dir.path()).into_iter().map(|c| c.0).collect();
+        let names: Vec<String> = active_versions(dir.path()).into_iter().map(|v| v.name).collect();
         drop(_saves);
         assert_eq!(names, ["SAVE/CON.x", "Save", "save"]);
         for container in ["Save", "save", "SAVE/CON.x"] {
@@ -1521,18 +1550,21 @@ mod tests {
         }
     }
 
-    /// A newer version folder that does not read (an empty folder, a file,
-    /// a broken manifest) neither hides the committed save, nor removes it,
-    /// nor blocks the next update, which goes above it.
+    /// A newer incomplete version must not hide or remove the last complete version.
     #[test]
     fn an_unreadable_newer_version_does_not_cost_the_save() {
         type Make = fn(&Path);
-        let strays: [(&str, Make); 3] = [
+        let strays: [(&str, Make); 4] = [
             ("empty folder", |p| std::fs::create_dir(p).unwrap()),
             ("file", |p| std::fs::write(p, b"not a version").unwrap()),
             ("broken manifest", |p| {
                 std::fs::create_dir(p).unwrap();
                 std::fs::write(p.join(MANIFEST), [9, 0, 0, 0, b'x']).unwrap();
+            }),
+            ("missing blob", |p| {
+                std::fs::create_dir(p).unwrap();
+                std::fs::write(p.join(MANIFEST), manifest("Slot", "partial", &["a", "b"])).unwrap();
+                std::fs::write(p.join("0"), b"new a").unwrap();
             }),
         ];
         for (what, make) in strays {
@@ -1560,6 +1592,52 @@ mod tests {
             // Read again: the new version stays the container.
             assert_eq!(state(root), after, "{what}: second read");
         }
+    }
+
+    #[test]
+    fn looking_up_a_save_never_retires_recovery_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert_eq!(update(root, "one", &[("a", Some("old a"))]), S_OK);
+        let c = Provider { root: root.into() }.container("Slot");
+        commit(&c.dir, 2, "Slot", "two", &[("a", Source::Data(b"new a"))]).unwrap();
+        std::fs::create_dir(c.dir.join("v3.new")).unwrap();
+
+        assert_eq!(read(&c, None).unwrap(), (2, vec![("a".into(), b"new a".to_vec())]));
+        assert!(c.dir.join("v1/0").is_file());
+        assert!(c.dir.join("v3.new").is_dir());
+    }
+
+    #[test]
+    fn a_legacy_blob_error_aborts_migration_without_deleting_the_source() {
+        let saves = tempfile::tempdir().unwrap();
+        let root = saves.path().join(format!("{:016X}", xuser::XUID)).join("scid");
+        let old = root.join("Player");
+        // A name that decodes as a blob, but can't be read as a file.
+        std::fs::create_dir_all(old.join("broken")).unwrap();
+        std::fs::write(old.join("progress"), b"keep").unwrap();
+
+        assert!(Provider::open(saves.path(), Some("scid")).is_err());
+        assert_eq!(std::fs::read(old.join("progress")).unwrap(), b"keep");
+        assert!(old.join("broken").is_dir());
+        assert!(!container_dir(&root, "Player").exists());
+    }
+
+    #[test]
+    fn an_ambiguous_legacy_copy_is_preserved_but_never_reimported_after_delete() {
+        let saves = tempfile::tempdir().unwrap();
+        let p = Provider::open(saves.path(), Some("scid")).unwrap();
+        assert_eq!(update(&p.root, "current", &[("a", Some("new"))]), S_OK);
+        let old = p.root.join("Slot");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("a"), b"old").unwrap();
+
+        let p = Provider::open(saves.path(), Some("scid")).unwrap();
+        assert_eq!(state(&p.root), Some(("current".into(), vec![("a".into(), "new".into())])));
+        assert_eq!(delete(&p.root, "Slot"), S_OK);
+        let p = Provider::open(saves.path(), Some("scid")).unwrap();
+        assert!(active_versions(&p.root).is_empty());
+        assert_eq!(std::fs::read(old.with_extension("legacy").join("a")).unwrap(), b"old");
     }
 
     /// With no readable version at all, reads and updates fail and nothing

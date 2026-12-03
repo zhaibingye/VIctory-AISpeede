@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use crate::policy::ensure_outside_repo;
+use crate::policy::{ensure_outside_repo, resolve};
 
 #[derive(Debug, Default, Clone)]
 pub struct Config {
@@ -91,6 +91,15 @@ impl Config {
         let data_dir = env_path("VICTORY_DATA_DIR")
             .or(file.data_dir)
             .map_or_else(|| default_dir("data"), Ok)?;
+        // Check the effective paths, not their spelling or config source.
+        let cache = resolve(&cache_dir)?;
+        let data = resolve(&data_dir)?;
+        anyhow::ensure!(
+            !data.ancestors().any(|ancestor| same_path(ancestor, &cache)),
+            "data directory {} must not be inside the disposable cache {}",
+            data_dir.display(),
+            cache_dir.display(),
+        );
         Ok(Config {
             game_dir: env_path("VICTORY_GAME_DIR").or(file.game_dir),
             cache_dir,
@@ -117,6 +126,26 @@ impl Config {
     pub fn data_subdir(&self, sub: &str) -> Result<PathBuf> {
         subdir(&self.data_dir, sub)
     }
+}
+
+// The canonical prefix may be followed by directories that don't exist
+// yet. Compare those names using the host's Windows ordinal case folding.
+#[cfg(windows)]
+fn same_path(a: &Path, b: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+
+    let a: Vec<u16> = a.as_os_str().encode_wide().collect();
+    let b: Vec<u16> = b.as_os_str().encode_wide().collect();
+    // SAFETY: Both arguments are live UTF-16 slices with explicit lengths.
+    unsafe {
+        CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) == CSTR_EQUAL
+    }
+}
+
+#[cfg(not(windows))]
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b
 }
 
 /// The config file explicitly named by the environment, if any. An empty
@@ -160,6 +189,31 @@ mod tests {
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-env"));
         assert_eq!(cfg.cache_dir, PathBuf::from("cache-from-file"));
+    }
+
+    #[test]
+    fn persistent_data_cannot_be_inside_the_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let sibling = temp.path().join("cache-data");
+        let cfg = |data: &Path| {
+            let file = FilePaths { cache_dir: Some(cache.clone()), ..Default::default() };
+            Config::resolve(file, None, |key| {
+                (key == "VICTORY_DATA_DIR").then(|| data.as_os_str().to_owned())
+            })
+        };
+        for data in [
+            cache.clone(),
+            cache.join("data"),
+            temp.path().join("missing/../cache/data"),
+            #[cfg(windows)]
+            temp.path().join("CACHE/data"),
+        ] {
+            let error = cfg(&data).unwrap_err();
+            assert!(error.to_string().contains("inside the disposable cache"), "{error:#}");
+        }
+        assert!(cfg(&sibling).is_ok());
+        assert!(!cache.exists());
     }
 
     #[test]

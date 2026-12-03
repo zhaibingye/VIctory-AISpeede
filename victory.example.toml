@@ -10,7 +10,7 @@ game_dir = 'D:\victory-data\game'
 # Derived data. Default: %LOCALAPPDATA%\victory\cache.   env: VICTORY_CACHE_DIR
 # cache_dir = 'D:\victory-data\cache'
 
-# What titles save (persistent local storage), kept apart from the cache.
+# Persistent title data. Do not put this directory in the disposable cache.
 # Default: %LOCALAPPDATA%\victory\data.   env: VICTORY_DATA_DIR
 # data_dir = 'D:\victory-data\data'
 

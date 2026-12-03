@@ -7,9 +7,6 @@
 //! if publication fails.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_STAGING: AtomicU64 = AtomicU64::new(0);
 
 /// Writes `bytes` to `path` unless it is already there, using a staging file
 /// unique to this process and call.
@@ -17,21 +14,7 @@ pub fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
         return Ok(());
     }
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("image");
-    let sequence = NEXT_STAGING.fetch_add(1, Ordering::Relaxed);
-    let staging = path.with_file_name(format!(
-        ".{name}.{}.{sequence}.tmp",
-        std::process::id()
-    ));
-    std::fs::write(&staging, bytes)?;
-    if let Err(error) = std::fs::rename(&staging, path) {
-        let _ = std::fs::remove_file(&staging);
-        return Err(error);
-    }
-    Ok(())
+    victory_core::atomic_file::replace(path, bytes)
 }
 
 #[cfg(test)]
@@ -63,14 +46,14 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_publication_removes_its_staging_file() {
+    fn an_unchanged_image_keeps_its_file_identity() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("missing-parent").join("image.bin");
-        assert!(write_if_changed(&path, b"bytes").is_err());
-        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .collect();
-        assert!(leftovers.is_empty(), "no staging file survives an error");
+        let path = dir.path().join("image.bin");
+        let alias = dir.path().join("alias");
+        std::fs::write(&path, b"bytes").unwrap();
+        std::fs::hard_link(&path, &alias).unwrap();
+        write_if_changed(&path, b"bytes").unwrap();
+        std::fs::write(alias, b"changed").unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"changed");
     }
 }

@@ -480,9 +480,16 @@ impl Menu {
             self.note = Some(text::NO_FILE);
             return false;
         };
-        let mut kept: Vec<(String, String)> = std::fs::read_to_string(path)
-            .unwrap_or_default()
-            .lines()
+        let saved = match std::fs::read_to_string(path) {
+            Ok(saved) => saved,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                tracing::warn!(error = %e, "settings menu: could not read the previous settings");
+                self.note = Some(text::SAVE_FAILED);
+                return false;
+            }
+        };
+        let mut kept: Vec<(String, String)> = saved.lines()
             .filter_map(|l| {
                 l.split_once('=')
                     .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
@@ -513,7 +520,7 @@ impl Menu {
         for (k, v) in &kept {
             text.push_str(&format!("{k}={v}\r\n"));
         }
-        match std::fs::write(path, text) {
+        match victory_core::atomic_file::replace(path, text.as_bytes()) {
             Ok(()) => {
                 tracing::info!(path = %path.display(), "settings menu: saved");
                 self.baseline.clone_from(&self.values);
@@ -918,6 +925,19 @@ mod tests {
         assert_eq!(fps_text(27.5, Last(2)), "FPS: 27.5  EST SHOWN: 55.0");
         assert_eq!(fps_text(27.5, Last(6)), "FPS: 27.5  EST SHOWN: 165.0");
         assert!(fps_text(1000.0, Last(6)).len() <= FPS_COLUMNS as usize);
+    }
+
+    #[test]
+    fn saving_does_not_overwrite_unreadable_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("victory-settings.txt");
+        let invalid_utf8 = b"VICTORY_CUSTOM=\xff";
+        std::fs::write(&path, invalid_utf8).unwrap();
+        let mut menu = menu("zh-CN");
+        menu.change(0, 1);
+
+        assert!(!menu.save_to(Some(&path)));
+        assert_eq!(std::fs::read(&path).unwrap(), invalid_utf8);
     }
 
     #[test]
