@@ -282,20 +282,6 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
         .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
 }
 
-/// `VICTORY_BVH_QUARANTINE=1`: what the structure builder's stages store
-/// stays in the host's copies and is not copied back into title memory. A
-/// check for a first run of the whole builder: a stage that stores where
-/// it should not can then not reach the title's own objects (run 98), and
-/// the programs that walk the structures read the host's copies anyway.
-/// shortcut: not a way to run: the title also reads results back (sizes,
-/// counters) and gets none, and a copy's pages are overwritten from title
-/// memory when the title writes them.
-#[cfg(windows)]
-pub(crate) fn builder_quarantined(this: This) -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    is_builder(this) && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
-}
-
 /// Whether the title's pipeline `this` is one of the structure builder's.
 #[cfg(windows)]
 pub(crate) fn is_builder(this: This) -> bool {

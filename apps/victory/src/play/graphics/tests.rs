@@ -119,10 +119,12 @@ fn retired_renderer_choices_are_not_forwarded_from_f1_or_cli() {
         upscaler: Some("off".into()),
         ..Default::default()
     };
-    o.more = vec!["victory_water_light=0".into(), "VICTORY_RT_RESOLVE=1".into()];
+    o.more = ["victory_water_light=0", "VICTORY_RT_RESOLVE=1", "VICTORY_BVH_QUARANTINE=1"]
+        .map(str::to_owned)
+        .into();
     let s = only_want(
         &o,
-        "VICTORY_WATER_LIGHT=1\nVICTORY_LEAVE_OUT=old\nVICTORY_AMBIENT_AIR=1.5\nVICTORY_AMBIENT_ONCE=1\nVICTORY_AMBIENT_SHADE=0,0\nVICTORY_ACTIVATE_RAYS=0",
+        "VICTORY_WATER_LIGHT=1\nVICTORY_LEAVE_OUT=old\nVICTORY_AMBIENT_AIR=1.5\nVICTORY_AMBIENT_ONCE=1\nVICTORY_AMBIENT_SHADE=0,0\nVICTORY_ACTIVATE_RAYS=0\nVICTORY_LATE_WAITS=1",
         None,
         NONE,
         NONE,
@@ -135,6 +137,8 @@ fn retired_renderer_choices_are_not_forwarded_from_f1_or_cli() {
         "VICTORY_AMBIENT_SHADE",
         "VICTORY_ACTIVATE_RAYS",
         "VICTORY_RT_RESOLVE",
+        "VICTORY_BVH_QUARANTINE",
+        "VICTORY_LATE_WAITS",
     ] {
         assert!(!s.contains_key(k), "{k}");
     }

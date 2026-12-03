@@ -273,6 +273,8 @@ fn preferences(o: &LaunchOptions, menu: &[(String, String)]) -> Result<(Preferen
                 | "VICTORY_RELAY"
                 | "VICTORY_INDIRECT_BATCH"
                 | "VICTORY_LEAVE_OUT"
+                | "VICTORY_BVH_QUARANTINE"
+                | "VICTORY_LATE_WAITS"
         )
     });
     if let Some(fps) = fps {
