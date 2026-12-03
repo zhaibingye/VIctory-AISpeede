@@ -313,9 +313,8 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
         a.value += 1;
         a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
-            a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
+        if a.fence.GetCompletedValue() != a.value {
+            wait_for_fence(&a.fence, a.value, a.event)?;
         }
     }
     let us = started.elapsed().as_micros() as u64;
@@ -3585,28 +3584,29 @@ fn grow_relay_fetch<T>(
     Some((old, size))
 }
 
-fn wait_relay_fetch(fence: &ID3D12Fence, sent: u64, event: HANDLE) -> windows::core::Result<()> {
+/// The caller owns the live event and has scheduled the target on this fence.
+/// A wakeup alone cannot authorize reuse or publication: device removal also wakes it.
+fn wait_for_fence(fence: &ID3D12Fence, target: u64, event: HANDLE) -> windows::core::Result<()> {
     use windows::Win32::Foundation::{E_FAIL, WAIT_FAILED, WAIT_OBJECT_0};
-    // SAFETY: the fence is signalled on the fetch's own queue, and the event
-    // belongs to this landing thread. An event alone is not a completed copy:
-    // the removed-device sentinel also wakes its waiters.
+    // SAFETY: live fence and the caller's live event, used exclusively for this wait.
     unsafe {
-        fence.SetEventOnCompletion(sent, event)?;
-        #[cfg(feature = "diagnostics")]
-        let _card = crate::timeline::card_wait(None);
+        fence.SetEventOnCompletion(target, event)?;
         let result = WaitForSingleObject(event, INFINITE);
         if result == WAIT_FAILED {
             return Err(windows::core::Error::from_thread());
         }
-        if result != WAIT_OBJECT_0 {
-            return Err(windows::core::Error::new(E_FAIL, "unexpected relay fetch wait result"));
-        }
         let completed = fence.GetCompletedValue();
-        if completed < sent || completed == u64::MAX {
-            return Err(windows::core::Error::new(E_FAIL, "relay fetch fence did not confirm completion"));
+        if result != WAIT_OBJECT_0 || completed < target || completed == u64::MAX {
+            return Err(windows::core::Error::new(E_FAIL, "host fence did not confirm completion"));
         }
     }
     Ok(())
+}
+
+fn wait_relay_fetch(fence: &ID3D12Fence, sent: u64, event: HANDLE) -> windows::core::Result<()> {
+    #[cfg(feature = "diagnostics")]
+    let _card = crate::timeline::card_wait(None);
+    wait_for_fence(fence, sent, event)
 }
 
 /// The thread that lands flights ([`relay`]): as soon as the card has run
@@ -3674,13 +3674,7 @@ fn relay_worker() {
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
-                // SAFETY: the host's fence and this thread's event.
-                let waited = unsafe {
-                    host.fence.SetEventOnCompletion(target, event).map(|()| {
-                        WaitForSingleObject(event, INFINITE);
-                    })
-                };
-                if waited.is_err() {
+                if wait_for_fence(&host.fence, target, event).is_err() {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -3913,6 +3907,8 @@ mod consumer_topology;
 #[cfg(any(feature = "consumer-audit", test))]
 mod readback_shape;
 pub(crate) mod indirects;
+#[cfg(test)]
+mod fence_native;
 mod font;
 mod menu;
 mod panel;
@@ -5370,12 +5366,7 @@ impl Host {
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
-                    self.fence.SetEventOnCompletion(*submitted, self.event)?;
-                    let was_working = working(false);
-                    WaitForSingleObject(self.event, INFINITE);
-                    stood(waiting);
-                    working(was_working);
-                    Ok(())
+                    self.wait_submission(*submitted, waiting)
                 })()
             };
             if let Err(e) = ran {
@@ -5563,13 +5554,13 @@ impl Host {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation).
-        let publish_inputs = |sent: bool| {
+        let publish_inputs = || {
             for run in runs {
                 if let Some(note) = run.take_upscale() {
-                    crate::streamline::submitted(sent.then_some(note));
+                    crate::streamline::submitted(note);
                 }
                 let id = run.take_hudless();
-                if sent && id != 0 {
+                if id != 0 {
                     crate::streamline::hudless_submitted(id);
                 }
             }
@@ -5775,7 +5766,9 @@ impl Host {
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
-            publish_inputs(true);
+            // Successful submission on the same Direct queue is the frontier
+            // for ordered async present; no new CPU/GPU wait is needed here.
+            publish_inputs();
             split.part(5);
             let mut texture_back_ranges = Vec::new();
             for list in runs {
@@ -5809,33 +5802,25 @@ impl Host {
         submitting(2, runs.len());
         let compare_at = title_end_from_first.map(|n| firsts.last().copied().unwrap_or(0) + n);
         let mut group_base = 0;
-        let mut signalled_all = true;
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
-            // SAFETY: closed lists; the fence and event are ours.
-            unsafe {
+            // SAFETY: closed lists on the Direct queue, and the host fence.
+            let signalled = unsafe {
                 for part in compare_groups(group, group_base, compare_at) {
                     self.queue.ExecuteCommandLists(part);
                 }
                 group_base += group.len();
                 self.card_sent();
-                let signalled = self.queue.Signal(&self.fence, *submitted);
-                signalled_all &= signalled.is_ok();
-                let waited = signalled.and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
-                #[cfg(feature = "diagnostics")]
-                crate::timeline::sent(sending, *submitted, stamp, _kind == Some(D3D12_COMMAND_LIST_TYPE_COMPUTE.0 as u32));
-                match waited {
-                    Ok(()) => {
-                        working(false);
-                        #[cfg(feature = "diagnostics")]
-                        let _card = crate::timeline::card_wait(Some(*submitted));
-                        WaitForSingleObject(self.event, INFINITE);
-                        stood(started);
-                        working(true);
-                    }
-                    Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
-                }
+                self.queue.Signal(&self.fence, *submitted)
+            };
+            #[cfg(feature = "diagnostics")]
+            crate::timeline::sent(sending, *submitted, stamp, _kind == Some(D3D12_COMMAND_LIST_TYPE_COMPUTE.0 as u32));
+            if let Err(e) = signalled.and_then(|()| self.wait_submission(*submitted, started)) {
+                fail(format_args!(
+                    "cannot confirm synchronous host submission of {} lists ({e}){}{}",
+                    runs.len(), self.removal_data(runs), last_notes(runs),
+                ));
             }
             // With timing on each group is one of `runs` (and the compare
             // of copies in the card's memory, with the last): every
@@ -5863,7 +5848,6 @@ impl Host {
             }
             let _ = (i, started);
         }
-        publish_inputs(signalled_all);
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
@@ -5896,6 +5880,8 @@ impl Host {
                 last_notes(runs)
             ));
         }
+        // Every group has a confirmed Direct fence; publish only these inputs.
+        publish_inputs();
         submitting(3, runs.len());
         stage.next("submit: copying back");
         // What shaders wrote goes back before the bottom-of-pipe writes,
@@ -5904,7 +5890,7 @@ impl Host {
         // passes declare the same big ranges dozens of times).
         let copying = std::time::Instant::now();
         // Do not mistake a later readback signal for the signal of this submission.
-        let direct_value = signalled_all.then_some(*submitted);
+        let direct_value = *submitted;
         // For copies in the card's memory the compare has run there: the
         // pieces that differ are fetched and merged.
         if let Some(card) = &card {
@@ -5912,7 +5898,7 @@ impl Host {
         }
         hand_back(&declared);
         if let Some(card) = card {
-            self.card_done(card, direct_value);
+            self.card_done(card, Some(direct_value));
         }
         #[cfg(feature = "diagnostics")]
         if !declared.is_empty() {
@@ -5949,6 +5935,19 @@ impl Host {
         batch.give_back();
         working(was_working);
         None
+    }
+
+    /// The Direct queue's event is protected by the submission lock.
+    fn wait_submission(&self, target: u64, started: std::time::Instant) -> windows::core::Result<()> {
+        let was_working = working(false);
+        let result = {
+            #[cfg(feature = "diagnostics")]
+            let _card = crate::timeline::card_wait(Some(target));
+            wait_for_fence(&self.fence, target, self.event)
+        };
+        stood(started);
+        working(was_working);
+        result
     }
 
     /// With `VICTORY_D3D12_DRED`: the faulting address and the allocations

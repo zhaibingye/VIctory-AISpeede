@@ -42,52 +42,28 @@ pub(crate) fn counts() -> (u64, u64) {
 /// what it was told of the host. Not our executable: a rebuild of anything
 /// else used to translate every shader again.
 fn build() -> [u8; 32] {
-    // The view heap's null slot differs by host GPU: a translation cached
-    // without the clamp must not be served (`host_settings` below).
+    // The view heap's null slot differs by host GPU.
     crate::descriptor::host::probe_view_limit();
-    static FIXED: OnceLock<Vec<u8>> = OnceLock::new();
-    let fixed = FIXED.get_or_init(|| {
+    static NOTICE: std::sync::Once = std::sync::Once::new();
+    NOTICE.call_once(|| {
         let limit = victory_shader::emit::loop_limit();
         if limit != victory_shader::emit::DEFAULT_LOOP_LIMIT {
-            tracing::warn!(
-                limit,
-                "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
-            );
+            tracing::warn!(limit, "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner");
         }
-        let mut bytes = env!("VICTORY_TRANSLATOR").as_bytes().to_vec();
-        bytes.extend_from_slice(&limit.to_le_bytes());
-        // Which group barriers wait is part of the translation too.
-        bytes.push(victory_shader::emit::group_sync());
-        // So are the switches that still change emitted code, including wave64 paths.
-        for name in [
-            "VICTORY_WAVE_DEEP_SKIPS",
-            "VICTORY_WAVE_OWN_BITS",
-            "VICTORY_WAVE_LOCAL",
-            "VICTORY_HELPER_OWN",
-            "VICTORY_FIRST_HALF",
-            "VICTORY_STRICT_JOINS",
-            "VICTORY_MESH_OUTPUT_STRICT",
-            "VICTORY_BVH_FENCES",
-            "VICTORY_BVH_BOUNDS",
-            "VICTORY_THREAD_TICKET",
-        ] {
-            bytes.extend_from_slice(name.as_bytes());
-            bytes.push(b'=');
-            if let Some(value) = std::env::var_os(name) {
-                bytes.extend_from_slice(value.as_encoded_bytes());
-            }
-            bytes.push(0);
-        }
-        // And which clean-up passes ran over the translated code.
-        bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
-        bytes
     });
-    translation_digest(fixed)
+    translation_digest()
 }
 
-fn translation_digest(fixed: &[u8]) -> [u8; 32] {
+fn translation_digest() -> [u8; 32] {
+    static FIXED: OnceLock<blake3::Hash> = OnceLock::new();
+    let fixed = FIXED.get_or_init(|| {
+        let mut hash = blake3::Hasher::new();
+        hash.update(env!("VICTORY_TRANSLATOR").as_bytes());
+        hash.update(victory_shader::emit::translation_switches());
+        hash.finalize()
+    });
     let mut hash = blake3::Hasher::new();
-    hash.update(fixed);
+    hash.update(fixed.as_bytes());
     for value in victory_shader::emit::translation_host_settings() {
         hash.update(&value.to_le_bytes());
     }
@@ -385,37 +361,57 @@ mod tests {
     // Reuse a single disk directory, as a real warm restart does. Never probe
     // a device or use a real shader here.
     #[test]
-    fn warm_cache_separates_effective_wave32_forms() {
+    fn warm_cache_tracks_translation_settings() {
         const CHILD: &str = "VICTORY_TEST_WAVE_FORM_CACHE";
         if let Some(dir) = std::env::var_os(CHILD) {
             let case = std::env::var("VICTORY_TEST_WAVE_CASE").unwrap();
-            let (width, hit) = case.split_once(':').unwrap();
+            let (width, expected) = case.split_once(':').unwrap();
             victory_shader::emit::set_host_max_wave(width.parse().unwrap());
-            let key = translation_digest(b"fixture");
+            let key = translation_digest();
             let ran = AtomicBool::new(false);
-            cached(&Cache::open(dir).unwrap(), &key, b"same container", |_| {
+            cached(&Cache::open(dir).unwrap(), &key, b"same test container", |_| {
                 ran.store(true, Ordering::Relaxed);
                 Ok(shader())
             }).unwrap();
-            assert_eq!(!ran.load(Ordering::Relaxed), hit == "hit");
+            assert_eq!(!ran.load(Ordering::Relaxed), expected == "hit");
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        for (tiles, loops, case) in [
-            (None, None, "32:miss"), (Some("0"), None, "32:miss"),
-            (None, Some("0"), "32:miss"), (Some("0"), Some("0"), "32:miss"),
-            (Some("1"), Some("1"), "32:hit"), (Some("0"), None, "32:hit"),
-            (None, None, "64:miss"), (Some("0"), Some("0"), "64:hit"),
+        let keys = [
+            "VICTORY_WAVE_LOOP_SKIPS",
+            "VICTORY_LDS_START",
+            "VICTORY_MEMORY_NEAR",
+            "VICTORY_STRICT_JOINS",
+            "VICTORY_WATER_TILE_SLOTS", // historical: no longer controls the repair
+        ];
+        for (settings, case) in [
+            ([None, None, None, None, None], "32:miss"),
+            ([Some("0"), None, None, None, None], "32:miss"),
+            ([Some("1"), None, None, None, None], "32:hit"),
+            ([None, Some("0"), None, None, None], "32:miss"),
+            ([None, None, Some("0"), None, None], "32:miss"),
+            ([None, None, None, Some(""), None], "32:miss"),
+            ([None, None, None, None, Some("0")], "32:hit"),
+            ([None, None, None, None, None], "32:hit"),
+            ([None, None, None, None, None], "64:miss"),
+            ([Some("0"), None, None, None, Some("0")], "64:hit"),
         ] {
             let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-            cmd.args(["--exact", "shader_cache::tests::warm_cache_separates_effective_wave32_forms"])
-                .env(CHILD, dir.path()).env("VICTORY_TEST_WAVE_CASE", case);
-            for (key, value) in [("VICTORY_WATER_TILE_SLOTS", tiles), ("VICTORY_WAVE_LOOP_SKIPS", loops)] {
-                if let Some(v) = value { cmd.env(key, v); } else { cmd.env_remove(key); }
+            cmd.args(["--exact", "shader_cache::tests::warm_cache_tracks_translation_settings"])
+                .env(CHILD, dir.path())
+                .env("VICTORY_TEST_WAVE_CASE", case);
+            for (key, value) in keys.into_iter().zip(settings) {
+                if let Some(value) = value {
+                    cmd.env(key, value);
+                } else {
+                    cmd.env_remove(key);
+                }
             }
             let out = cmd.output().unwrap();
-            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
-                "{tiles:?}/{loops:?}/{case}: {}", String::from_utf8_lossy(&out.stdout));
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && stdout.contains("1 passed"),
+                "{settings:?}/{case}: {stdout}\n{stderr}");
         }
     }
 

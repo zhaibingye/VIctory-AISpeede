@@ -1063,9 +1063,9 @@ static PRESENTED_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Only published at actual queue submission (not record/close). Resetting or
 /// abandoning an unsubmitted list drops its note with the deferred metadata.
-pub(crate) fn submitted(noted: Option<Noted>) {
+pub(crate) fn submitted(noted: Noted) {
     // GPU execution follows submission order, not cross-list recording IDs.
-    *lock(&SUBMITTED) = noted;
+    *lock(&SUBMITTED) = Some(noted);
 }
 
 /// DLSS in place of the title's upscaling, recorded into `host` (where the

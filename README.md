@@ -11,7 +11,7 @@ VIctory 是在 Windows 进程内运行 Xbox Series 游戏代码的兼容层：�
    .\victory.exe play "D:\你的游戏目录\game_scarlett_master.exe"
    ```
 
-3. 出现账户提示后按画面提示确认。也可以把解压后的 `victory.exe`、`Play-VIctory.cmd` 和整个 `fidelityfx` 目录放在游戏入口旁，双击 `Play-VIctory.cmd`。`.30` 修复只用 DLSS 超分、不开插帧时 Streamline 收不到呈现通知的问题。见[本版说明及已知限制](docs/release-0.1.30.md)。
+3. 出现账户提示后按画面提示确认；提示按 Xbox 手柄 `A` 时，可按键盘 `Enter`。也可以把解压后的 `victory.exe`、`Play-VIctory.cmd` 和整个 `fidelityfx` 目录放在游戏入口旁，双击 `Play-VIctory.cmd`。`.30` 修复只用 DLSS 超分、不开插帧时 Streamline 收不到呈现通知的问题。见[本版说明及已知限制](docs/release-0.1.30.md)。
 
 **公开 `.30` 和后续开发源码的默认值不同。** 两者均默认 Series S、超分自动（质量档）、插帧关；可用 `--console series-x` 或 F1 选择 Series X。公开 `.30` 默认开原 Xbox BVH；后续开发源码默认关，自动补一层间接光与反射估算。后者不等价于原版光追；需要 BVH 时，可在 F1 开启后保存重启，或本次传 `--set VICTORY_BVH_BUILDER=1`。保留已有明确的 BVH 选择，无需清设置、缓存或存档。
 
@@ -22,6 +22,38 @@ VIctory 是在 Windows 进程内运行 Xbox Series 游戏代码的兼容层：�
 支持的 NVIDIA 功能缺组件时才询问，只有同意才下载。先从官方 GitHub 获取；失败后经 `https://gh-proxy.com/` 重试一次，仍须通过相同的校验。拒绝、无交互或失败时尝试对应的 FSR 功能。手选 FSR 不为该功能下载 NVIDIA 组件。NVIDIA 默认 DLL 目录是 `%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64`；[已核验的 AMD 运行库及许可证](docs/fidelityfx-runtime.md)放在 EXE 旁的 `fidelityfx\`，移动程序时请一起复制。
 
 **F1 设置菜单默认简体中文。** 在首行“语言 / Language”用左右键即时切换到 English；选择“保存设置供下次启动使用”即可记住选择。这只影响 F1 界面，不改变游戏语言或输入法。
+
+## 操作方法
+
+### 键盘操作
+
+让游戏窗口保持在前台。即使没接手柄，也能用键盘模拟 Xbox 手柄；游戏显示手柄按键提示时，可按下表对应的键。
+
+| 键盘 | Xbox 手柄 / 用途 |
+|---|---|
+| `W` / `A` / `S` / `D` | 左摇杆：前 / 左 / 后 / 右移动 |
+| `I` / `J` / `K` / `L` | 右摇杆：上 / 左 / 下 / 右转视角 |
+| `Enter` / `Backspace` | `A` / `B`（通常是确认 / 返回） |
+| `X` / `Y` | `X` / `Y` |
+| `↑` / `↓` / `←` / `→` | 十字方向键 |
+| `Q` / `E` | 左 / 右肩键（`LB` / `RB`） |
+| `Z` / `C` | 左 / 右扳机（`LT` / `RT`） |
+| `F` / `H` | 按下左 / 右摇杆（`LS` / `RS`） |
+| `Esc` / `Tab` | 菜单键（Menu）/ 视图键（View） |
+
+按 `F1` 打开 VIctory 设置：`↑` / `↓` 选项目，`←` / `→` 改选项，`Enter` 执行操作，`F1` 或 `Esc` 关闭。
+
+### 开启鼠标控制
+
+鼠标捕获默认关闭。按 `F1`，选中 **捕获鼠标（Mouse Capture）**，用左右键切到 **开**，再选择 **保存并立即重启** 并按 `Enter`。也可选 **保存设置供下次启动使用**，之后手动重启。要关闭则切回 **关**，保存并重启。
+
+开启后，光标在游戏窗口内隐藏并锁定；按 `Alt+Tab` 切到其他窗口即可释放。鼠标移动和按键由游戏处理，不会模拟手柄右摇杆；如果游戏不响应鼠标，仍可用 `I` / `J` / `K` / `L` 转动视角。
+
+也可以在启动时仅为本次运行开启：
+
+```powershell
+.\victory.exe play "D:\你的游戏目录\game_scarlett_master.exe" --set VICTORY_MOUSE_CAPTURE=1
+```
 
 ## 开发目标
 

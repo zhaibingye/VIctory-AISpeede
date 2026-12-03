@@ -255,6 +255,7 @@ fn preferences(o: &LaunchOptions, menu: &[(String, String)]) -> Result<(Preferen
         !matches!(
             key.as_str(),
             "VICTORY_WATER_LIGHT"
+                | "VICTORY_WATER_TILE_SLOTS"
                 | "VICTORY_AMBIENT"
                 | "VICTORY_AMBIENT_AIR"
                 | "VICTORY_AMBIENT_ONCE"

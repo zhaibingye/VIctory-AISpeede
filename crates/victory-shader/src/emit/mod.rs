@@ -307,33 +307,32 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
     parsed.map_or(unset, |n| n & all)
 }
 
-/// Everything a translation depends on besides the container: the
-/// translator's own source (hashed at build time), the value of every
-/// `VICTORY_*` switch it reads, the host facts the device hands it (widest
-/// wave, view heap limit) and the settings above. The shader cache keys on
-/// this instead of on the whole executable, so a rebuild that leaves the
-/// translator alone keeps its translations. Call it after the device is made.
-pub fn translation_fingerprint() -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
-    out.push(u8::from(cfg!(feature = "diagnostics")));
-    out.push(u8::from(cfg!(debug_assertions)));
-    for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
-        out.extend_from_slice(name.as_bytes());
-        out.push(b'=');
-        if let Some(value) = std::env::var_os(name) {
-            out.extend_from_slice(value.as_encoded_bytes());
+/// Process-wide part of a translation cache key. The switch list is derived
+/// from this crate's source. Combine it with `translation_host_settings`
+/// after making the device, including the effective wave32 forms and limits.
+pub fn translation_switches() -> &'static [u8] {
+    static SWITCHES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    SWITCHES.get_or_init(|| {
+        let mut out = vec![
+            u8::from(cfg!(feature = "diagnostics")),
+            u8::from(cfg!(debug_assertions)),
+        ];
+        for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
+            if name == wave32_forms::LOOP_SKIPS {
+                continue;
+            }
+            out.extend_from_slice(name.as_bytes());
+            out.push(b'=');
+            let value = std::env::var_os(name);
+            // Some switches treat even an empty value as enabled.
+            out.push(u8::from(value.is_some()));
+            if let Some(value) = value {
+                out.extend_from_slice(value.as_encoded_bytes());
+            }
+            out.push(0);
         }
-        out.push(0);
-    }
-    out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
-    out.extend_from_slice(&lower::host_rdna().to_le_bytes());
-    out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
-    out.extend_from_slice(&shader::raw_views().to_le_bytes());
-    out.extend_from_slice(&loop_limit().to_le_bytes());
-    out.push(group_sync());
-    out.extend_from_slice(&shader_opt().to_le_bytes());
-    out
+        out
+    })
 }
 
 /// `VICTORY_SHADER_OPT`'s value; every pass when it is unset or
@@ -441,7 +440,6 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
     lower::host_max_wave() == 32
         && c.digest == water_tile_slots::CONTAINER
-        && wave32_forms::current().tile_slots
         && water_tile_slots::rewrite(native)
 }
 
