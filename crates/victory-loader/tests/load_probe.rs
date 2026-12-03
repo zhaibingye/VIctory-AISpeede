@@ -128,6 +128,17 @@ fn loads_binds_and_calls_probe() {
     let dir = tempfile::tempdir().unwrap();
     let image = victory_loader::load(&prepared, dir.path()).unwrap();
 
+    for ordinal in [1, 128] {
+        assert_eq!(
+            image.export_symbol(&ImportSymbol::Ordinal(ordinal)).unwrap(),
+            image.export("probe_pid").unwrap(),
+        );
+    }
+    let hole = (2..128)
+        .find(|&ordinal| !image.info().exports.iter().any(|export| export.ordinal == ordinal))
+        .expect("fixture has a sparse export table");
+    assert_eq!(image.export_symbol(&ImportSymbol::Ordinal(hole)), None);
+
     // The "title" ships victory-probe-title.dll: any real DLL will do.
     let title_dir = tempfile::tempdir().unwrap();
     std::fs::copy(

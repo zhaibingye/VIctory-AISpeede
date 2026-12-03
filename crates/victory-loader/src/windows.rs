@@ -209,9 +209,16 @@ impl LoadedImage {
     pub fn export_symbol(&self, symbol: &ImportSymbol) -> Option<usize> {
         match symbol {
             ImportSymbol::Name { name, .. } => self.export(name),
-            // SAFETY: MAKEINTRESOURCE-style ordinal lookup on a valid module.
-            ImportSymbol::Ordinal(o) => unsafe { GetProcAddress(self.module, *o as usize as _) }
-                .map(|f| f as *const () as usize),
+            ImportSymbol::Ordinal(ordinal) => {
+                // Windows can return a non-null address for a hole in a
+                // sparse export table. The parsed table identifies real slots.
+                if !self.info.exports.iter().any(|export| export.ordinal == *ordinal) {
+                    return None;
+                }
+                // SAFETY: lookup by ordinal on a valid module (also resolves forwarders).
+                unsafe { GetProcAddress(self.module, *ordinal as usize as _) }
+                    .map(|f| f as *const () as usize)
+            }
         }
     }
 

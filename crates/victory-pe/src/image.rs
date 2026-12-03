@@ -410,25 +410,35 @@ fn parse_tls(
     let callbacks_va = layout::read_u64(tls, layout::TLS64_ADDRESS_OF_CALLBACKS)
         .ok_or_else(|| PeError::Malformed("truncated TLS directory".into()))?;
 
-    let mut callback_rvas = Vec::new();
-    if callbacks_va != 0 {
+    let callback_rvas = if callbacks_va == 0 {
+        Vec::new()
+    } else {
         let array_rva = va_to_rva(callbacks_va, image_base)?;
         let array = sections
             .pe_data_at(data, array_rva)
             .ok_or_else(|| PeError::Malformed("TLS callback array outside of sections".into()))?;
-        for slot in array.as_chunks::<8>().0.iter().take(MAX_TLS_CALLBACKS) {
-            let va = u64::from_le_bytes(*slot);
-            if va == 0 {
-                break;
-            }
-            callback_rvas.push(va_to_rva(va, image_base)?);
-        }
-    }
+        parse_tls_callbacks(array, image_base)?
+    };
     Ok(Some(TlsInfo {
         directory_rva,
         callbacks_va,
         callback_rvas,
     }))
+}
+
+fn parse_tls_callbacks(array: &[u8], image_base: u64) -> Result<Vec<u32>, PeError> {
+    let mut callbacks = Vec::new();
+    for slot in array.as_chunks::<8>().0.iter().take(MAX_TLS_CALLBACKS + 1) {
+        let va = u64::from_le_bytes(*slot);
+        if va == 0 {
+            return Ok(callbacks);
+        }
+        if callbacks.len() == MAX_TLS_CALLBACKS {
+            return Err(PeError::Malformed("too many TLS callbacks".into()));
+        }
+        callbacks.push(va_to_rva(va, image_base)?);
+    }
+    Err(PeError::Malformed("unterminated TLS callback array".into()))
 }
 
 fn va_to_rva(va: u64, image_base: u64) -> Result<u32, PeError> {
@@ -440,6 +450,19 @@ fn va_to_rva(va: u64, image_base: u64) -> Result<u32, PeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_callbacks_require_a_terminator_even_at_the_limit() {
+        let base = 0x400000u64;
+        let rvas: Vec<_> = (1..=MAX_TLS_CALLBACKS as u32).collect();
+        let mut slots: Vec<u8> = rvas
+            .iter()
+            .flat_map(|&rva| (base + u64::from(rva)).to_le_bytes())
+            .collect();
+        assert!(parse_tls_callbacks(&slots, base).is_err());
+        slots.extend_from_slice(&0u64.to_le_bytes());
+        assert_eq!(parse_tls_callbacks(&slots, base).unwrap(), rvas);
+    }
 
     /// The test binary itself is a real MSVC-linked PE32+ image.
     fn own_image() -> Vec<u8> {
