@@ -4,7 +4,14 @@
 
 源码、构建与真游戏验收的区别见[主线状态](main-status.md)。本地交付另记，不作为公开下载入口。
 
-## 当前下载：beta.0.1.32
+## 当前下载：beta.0.1.34
+
+- [GitHub 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.34-beta) · [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.34-beta/Victory-AISpeed-XSS-beta.0.1.34-windows-x64.zip) · [ZIP 校验文件](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.34-beta/SHA256SUMS.txt)。
+- **源码标签** `v0.1.34-beta` → `62b530094147d519a83a2f61c3c1dca59d358c7d`。从公开链接回下载两件附件，确认 ZIP、17 项白名单和包内实测 EXE 一致。
+- **ZIP SHA-256** `3df4b32a702a10b6b0dd2e826eaef6949bd753cff66573e7fe78a8c7c8dd9103`；**EXE SHA-256** `be1961a4f22217605604342b815b83459cceb7783bcc4d2235b36f1023671cda`。
+- 随包部署 Agility SDK 1.620.2，DLSS 下载显示进度；不含 NVIDIA DLL 或游戏资料。仅验证 D3D12 加载、离线下载和控制台进度，未用本版运行游戏。见[本版验证范围](release-0.1.34.md#验证范围)。
+
+## 上一预发布：beta.0.1.32
 
 - [GitHub 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.32-beta) · [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.32-beta/Victory-AISpeed-XSS-beta.0.1.32-windows-x64.zip) · [ZIP 校验文件](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.32-beta/SHA256SUMS.txt)。
 - **源码标签** `v0.1.32-beta` → `7a3e5b8268d2cd89d96b34a966b0da0b938622e4`。发布时从公开地址回下载 ZIP，核对了 13 项文件清单、包内校验值及 `build-info.txt`。
@@ -13,14 +20,10 @@
 
 ## 本地交付与校验
 
-以下是已生成的 Windows x64 release 包，**未公开发布或打公开标签**。按包内 `build-info.txt` 核对原构建，不拿当前源码重建的 EXE 代替。各 ZIP 均校验了 17 项白名单文件，包含 Agility SDK 1.620.2 与 AMD FSR 运行库及许可，不含 NVIDIA DLL、游戏、存档、日志或缓存。
+[`beta.0.1.33`](release-0.1.33.md) 是仅本地的 Windows x64 release，构建提交 `8d252b00a91ad804781bc0b506d1effae75bb529`，未公开发布。按包内 `build-info.txt` 核对原构建，不拿当前源码重建的 EXE 代替。校验了 17 项白名单，运行验证只覆盖 D3D12 设备及 DLL 加载。
 
-| 本地包 | 构建提交 | ZIP SHA-256 | EXE SHA-256 |
-|---|---|---|---|
-| [beta.0.1.34](release-0.1.34.md) | `62b530094147d519a83a2f61c3c1dca59d358c7d` | `3df4b32a702a10b6b0dd2e826eaef6949bd753cff66573e7fe78a8c7c8dd9103` | `be1961a4f22217605604342b815b83459cceb7783bcc4d2235b36f1023671cda` |
-| [beta.0.1.33](release-0.1.33.md) | `8d252b00a91ad804781bc0b506d1effae75bb529` | `3a358b7a4ba2f5e35567401c20eabe42d694e22d118b50f803741a5b5630c855` | `ae426daf6888bcfbdb9b446d16635f849c13a02fac7bebe6802a543ce6ec240a` |
-
-证据只覆盖 `.33` 的 D3D12 设备及 DLL 加载、`.34` 的离线下载流程和控制台进度；没有新的真游戏验收。
+- **ZIP SHA-256** `3a358b7a4ba2f5e35567401c20eabe42d694e22d118b50f803741a5b5630c855`。
+- **EXE SHA-256** `ae426daf6888bcfbdb9b446d16635f849c13a02fac7bebe6802a543ce6ec240a`。
 
 ## 上一预发布：beta.0.1.31
 

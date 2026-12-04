@@ -17,7 +17,7 @@
 
 项目不分发 NVIDIA DLL。安装器下载固定的 [Streamline v2.14.16](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16) 完整 x64 ZIP（276,016,170 字节，约 263 MiB），只安装所需组件。默认 DLL 目录为 `%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64`，也可用 `VICTORY_STREAMLINE_DIR` 指定。正常启动只有在所需功能受支持、缺组件且用户同意时才下载；拒绝或不能交互时不自动下载。主动安装可运行 `victory get-dlss` 或源码中的 [`Get-NVIDIA-DLSS.cmd`](../Get-NVIDIA-DLSS.cmd)。
 
-先从官方 GitHub 下载；传输失败或 ZIP 大小、SHA-256 不符才经 gh-proxy.com 重试一次。已校验的 ZIP 若后续签名不符，不安装也不重下。[本地 `.34`](release-0.1.34.md) 起在控制台显示来源、已下载 / 总 MiB 和百分比，切换到代理时从 0% 重算。100% 只表示收到了预期字节，不代表安装成功。输出重定向时不绘制进度条；公开 `.32` 不含此进度显示。
+先从官方 GitHub 下载；传输失败或 ZIP 大小、SHA-256 不符才经 gh-proxy.com 重试一次。已校验的 ZIP 若后续签名不符，不安装也不重下。从[公开 `.34`](release-0.1.34.md)起在控制台显示来源、已下载 / 总 MiB 和百分比，切换到代理时从 0% 重算。100% 只表示收到了预期字节，不代表安装成功。输出重定向时不绘制进度条；公开 `.32` 不含此进度显示。
 
 ## 看什么才能确认工作
 
