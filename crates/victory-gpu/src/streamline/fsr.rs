@@ -852,6 +852,9 @@ pub(crate) fn presented(chain: &IDXGISwapChain3, frame: u64) {
     #[cfg(all(test, feature = "diagnostics"))]
     display::study::presented(live, confirmed);
     if confirmed {
+        if live.generator.as_ref().is_some_and(|g| g.callback.last_samples.load(Acquire) == 2) {
+            once!(info, frame, sdk = live.id, "FSR3 confirmed generation using sampled scene and UI");
+        }
         CONFIRMED.fetch_add(1, Relaxed);
         once!(
             info,
