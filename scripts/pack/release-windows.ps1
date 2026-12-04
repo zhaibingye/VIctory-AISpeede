@@ -5,10 +5,11 @@ Package an already built and tested Windows x64 Release; no build, launch, downl
 .DESCRIPTION
 Run the script IN the clean worktree at ExpectedCommit. Supply the SHA-256 recorded for the
 reviewed/tested victory.exe (do not derive the expected hash from a new untested binary).
-PackageRoot is an existing, dedicated local output directory. Cache is the flat pinned AMD
-cache described in docs/fidelityfx-runtime.md. PowerShell 7.4+ is only a packager dependency.
+PackageRoot is an existing, dedicated local output directory. Cache is the pinned AMD
+cache (docs/fidelityfx-runtime.md); AgilityCache is the pinned NuGet cache
+(docs/agility-sdk.md). PowerShell 7.4+ is only a packager dependency.
 .EXAMPLE
-.\scripts\pack\release-windows.ps1 -Version 0.1.27 -ExpectedCommit $sourceCommit -Exe $testedExe -ExpectedExeSha256 $testedSha -PackageRoot $packageRoot -Cache $amdCache
+.\scripts\pack\release-windows.ps1 -Version 0.1.33 -ExpectedCommit $sourceCommit -Exe $testedExe -ExpectedExeSha256 $testedSha -PackageRoot $packageRoot -Cache $amdCache -AgilityCache $agilityCache
 #>
 [CmdletBinding()]
 param(
@@ -17,7 +18,8 @@ param(
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$ExpectedExeSha256,
     [Parameter(Mandatory)][string]$PackageRoot,
-    [Parameter(Mandatory)][string]$Cache
+    [Parameter(Mandatory)][string]$Cache,
+    [Parameter(Mandatory)][string]$AgilityCache
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -33,7 +35,7 @@ function Assert-Source {
     if ((Invoke-RepoGit rev-parse --is-inside-work-tree) -ne 'true' -or (Invoke-RepoGit rev-parse --show-prefix) -or
         (Invoke-RepoGit rev-parse HEAD) -ne $ExpectedCommit) { throw 'Run the committed script from the specified release worktree.' }
     if (@(Invoke-RepoGit status --porcelain=v1 --untracked-files=all --ignore-submodules=none).Count) { throw 'Dirty worktree; refusing to package.' }
-    $null = Invoke-RepoGit ls-files --error-unmatch -- LICENSE Play-VIctory.cmd $notes scripts/pack/stage-fidelityfx.ps1 scripts/pack/release-windows.ps1
+    $null = Invoke-RepoGit ls-files --error-unmatch -- LICENSE Play-VIctory.cmd $notes scripts/pack/stage-paths.ps1 scripts/pack/stage-fidelityfx.ps1 scripts/pack/stage-agility.ps1 scripts/pack/release-windows.ps1
 }
 function Get-LocalInput([string]$Path, [bool]$Directory) {
     if ($Path -notmatch '^[a-z]:[\\/]' -or $Path.Substring(2) -match '[:*?"<>|]') { throw 'Supply absolute paths on local drives.' }
@@ -57,9 +59,10 @@ $zipName = "Victory-AISpeed-XSS-beta.$Version-windows-x64.zip"
 $Exe = Get-LocalInput $Exe $false
 $PackageRoot = Get-LocalInput $PackageRoot $true
 $Cache = Get-LocalInput $Cache $true
+$AgilityCache = Get-LocalInput $AgilityCache $true
 if ([IO.Path]::GetFileName($Exe) -ine 'victory.exe' -or (Get-Sha $Exe) -ne $ExpectedExeSha256) { throw 'Expected tested victory.exe and SHA-256 do not match.' }
 # Never create even a temporary stage inside a previous package, cache, executable directory or this checkout.
-foreach ($parent in @($repo, $Cache, [IO.Path]::GetDirectoryName($Exe))) {
+foreach ($parent in @($repo, $Cache, $AgilityCache, [IO.Path]::GetDirectoryName($Exe))) {
     if (($PackageRoot + '\').StartsWith(($parent + '\'), [StringComparison]::OrdinalIgnoreCase)) { throw 'Use a separate package root.' }
 }
 if ($PackageRoot -match '(?:^|\\)victory-xss-[^\\]+-(?:release|diag)(?:\\|$)') { throw 'Output inside an existing package is forbidden.' }
@@ -72,6 +75,7 @@ foreach ($old in [IO.Directory]::EnumerateDirectories($PackageRoot, 'victory-xss
 
 # These are ZIP member names, not globs. Never archive a directory tree (even the staging directory).
 $payload = @('victory.exe', 'Play-VIctory.cmd', 'LICENSE', 'README.md', 'build-info.txt',
+    'D3D12/D3D12Core.dll', 'D3D12/d3d12SDKLayers.dll', 'D3D12/LICENSE.txt', 'D3D12/distributable-files.txt',
     'fidelityfx/amd_fidelityfx_loader_dx12.dll', 'fidelityfx/amd_fidelityfx_upscaler_dx12.dll',
     'fidelityfx/amd_fidelityfx_framegeneration_dx12.dll', 'fidelityfx/AMD-FSR-SDK-LICENSE.md',
     'fidelityfx/AMD-FidelityFX-LICENSE.md', 'fidelityfx/3rdpartynotice.md', 'fidelityfx/VERSION.txt')
@@ -85,6 +89,7 @@ try {
     $null = [IO.Directory]::CreateDirectory($bundle)
     $amd = @{ Destination = (Join-Path $bundle 'fidelityfx'); Cache = $Cache; DownloadMissing = $false }
     & (Join-Path $PSScriptRoot 'stage-fidelityfx.ps1') @amd
+    & (Join-Path $PSScriptRoot 'stage-agility.ps1') -Destination (Join-Path $bundle 'D3D12') -Cache $AgilityCache
     [IO.File]::Copy($Exe, (Join-Path $bundle 'victory.exe'))
     foreach ($name in 'Play-VIctory.cmd', 'LICENSE') { [IO.File]::Copy((Join-Path $repo $name), (Join-Path $bundle $name)) }
     [IO.File]::Copy((Join-Path $repo $notes), (Join-Path $bundle 'README.md'))

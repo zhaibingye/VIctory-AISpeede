@@ -8,6 +8,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'This stage requires Windows Authenticode.' }
+. (Join-Path $PSScriptRoot 'stage-paths.ps1')
 
 $commit = '7539ae8b6568ad29ed78a753404351daf3b5cca7'
 $base = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/$commit"
@@ -24,32 +25,10 @@ $files = [ordered]@{
 $manifest = "AMD FSR (FidelityFX) SDK v2.4.0 | Windows x64 DX12`nhttps://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/$commit`n" +
     (($files.Keys | ForEach-Object { "$($files[$_][1])  $_  <- $($files[$_][0])" }) -join "`n") + "`n"
 
-function Assert-NotLink([string]$Path) {
-    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Ignore
-    if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Reparse point: $Path" }
-}
-function Get-IsolatedPath([string]$Path) {
-    if ($Path -notmatch '^[a-z]:[\\/]' -or $Path.Substring(2) -match '[:*?\"<>|]') { throw "Expected absolute local path: $Path" }
-    $full = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($Path))
-    if ($full -eq [IO.Path]::GetPathRoot($full) -or $full -match '(?:[. ](?:\\|$)|(?:^|\\)\.git(?:\\|$))') { throw "Invalid folder: $Path" }
-    if ([IO.DriveInfo]::new($full.Substring(0, 3)).DriveType -eq 'Network') { throw "Not a local drive: $Path" }
-    for ($dir = [IO.DirectoryInfo]::new($full); $dir; $dir = $dir.Parent) {
-        Assert-NotLink $dir.FullName
-        # The project's ignored dependency tree may contain BOTH build outputs and other worktrees.
-        $project = Test-Path -LiteralPath (Join-Path $dir.FullName '.victory-root') -PathType Leaf
-        if ($project -or (Test-Path -LiteralPath (Join-Path $dir.FullName '.git'))) {
-            $deps = (Join-Path $dir.FullName '依赖') + '\'
-            if (-not $project -or -not $full.StartsWith($deps, [StringComparison]::OrdinalIgnoreCase)) { throw "Inside source tree: $Path" }
-        }
-    }
-    return $full
-}
 $Destination = Get-IsolatedPath $Destination
 $Cache = Get-IsolatedPath $Cache
 if ([IO.Path]::GetFileName($Destination) -ne 'fidelityfx') { throw 'Destination must be the fidelityfx folder beside the isolated build EXE.' }
-foreach ($pair in @(@($Cache, $Destination), @($Destination, $Cache))) {
-    if (($pair[0] + '\').StartsWith(($pair[1] + '\'), [StringComparison]::OrdinalIgnoreCase)) { throw 'Cache and destination must be disjoint.' }
-}
+Assert-DisjointPaths $Cache $Destination
 
 # WinVerifyTrust's cache-only policy also prevents Windows fetching a certificate/CRL during
 # offline staging. Check the embedded file signature (not a catalog) with the local trust store.

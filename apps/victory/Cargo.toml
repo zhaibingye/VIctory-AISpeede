@@ -1,7 +1,7 @@
 [package]
 name = "victory"
 description = "Command-line front end: inspect, census, convert, run."
-version = "0.1.32-beta"
+version = "0.1.33-beta"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -22,7 +22,7 @@ clap.workspace = true
 walkdir.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi"] }
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_System_LibraryLoader"] }
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,

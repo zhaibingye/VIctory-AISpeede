@@ -96,7 +96,7 @@ $env:PATH = "$(Join-Path $env:CARGO_HOME 'bin');$env:PATH"
 cargo build --locked --offline --target x86_64-pc-windows-msvc --release -p victory --features blake3/pure
 ```
 
-有明确诊断需求时用同一 target，把 `--release` 换成 `--profile diag`，把特性换成 `diagnostics,blake3/pure`；普通验收不用带插桩的 EXE。固定目标、profile 与特性，不例行清构建缓存。要回测旧构建，另存校验过的 EXE，不把被重建覆盖的 target 文件当成原样旧基线。
+有明确诊断需求时用同一 target，把 `--release` 换成 `--profile diag`，把特性换成 `diagnostics,blake3/pure`；普通验收不用带插桩的 EXE。源码构建不下载 DirectX，运行图形入口前按 [Agility SDK 准备步骤](agility-sdk.md)将固定运行库放到该 EXE 同级的 `D3D12\`。固定目标、profile 与特性，不例行清构建缓存。要回测旧构建，另存校验过的 EXE，不把被重建覆盖的 target 文件当成原样旧基线。
 
 ## 本地维护
 

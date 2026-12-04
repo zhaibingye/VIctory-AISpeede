@@ -11,13 +11,15 @@ VIctory 是在 Windows 进程内运行 Xbox Series 游戏代码的兼容层：�
    .\victory.exe play "D:\你的游戏目录\game_scarlett_master.exe"
    ```
 
-3. 出现账户提示后按画面提示确认；提示按 Xbox 手柄 `A` 时，可按键盘 `Enter`。也可以把解压后的 `victory.exe`、`Play-VIctory.cmd` 和整个 `fidelityfx` 目录放在游戏入口旁，双击 `Play-VIctory.cmd`。见[本版说明及已知限制](docs/release-0.1.32.md)。
+3. 出现账户提示后按画面提示确认；提示按 Xbox 手柄 `A` 时，可按键盘 `Enter`。也可以把解压后的 `victory.exe`、`Play-VIctory.cmd` 和整个 `fidelityfx` 目录放在游戏入口旁；新版包若有 `D3D12` 目录也一起复制，再双击 `Play-VIctory.cmd`。见[本版说明及已知限制](docs/release-0.1.32.md)。
 
 **`.32` 在没有已保存的 F1 设置时，默认 Series S、自动质量档超分、关闭插帧和原 Xbox BVH。** 未请求 BVH 时使用间接光与反射估算，不等价于原版 BVH；修复后的水体体积光照不依赖此开关。已有 F1 选择继续生效，可手动开 BVH，也可用 F1 或 `--console series-x` 选 Series X。
 
 **超分和帧生成独立选择。** 超分替代游戏把内部渲染分辨率重建到输出分辨率的那一次调用，不再放大最终画面。例如在上面的 `play` 命令末尾加 `--framegen 2 --fg-type fsr`，就只请求 FSR 2× 帧生成，不会把超分改成 FSR。`.32` 在双平面路径上保留带完整 UI 的基础帧，等中间场景生成后再合成一次 UI，避免半透明边缘透出错误时刻的背景。这是呈现修正，不是基础帧提速。其它后端及回退见[图形设置](docs/dlss.md)。
 
 仅在请求的 NVIDIA 功能受支持且缺组件时询问下载；未经同意不下载。详见 [DLSS 设置与回退](docs/dlss.md)。已核验的 [AMD 运行库及许可证](docs/fidelityfx-runtime.md)放在 EXE 旁的 `fidelityfx\`，移动程序时请一起复制。
+
+**从 .33 起，Windows x64 包自带 [DirectX 12 Agility SDK 1.620.2](docs/agility-sdk.md)。** 保留 EXE 同级的 `D3D12\`，无需往系统目录装 DLL。它避免受较旧的系统 D3D12 运行库限制，但不能提升显卡和驱动本身支持的 Shader Model。可用 `victory.exe d3d12-check` 查询。
 
 **F1 设置菜单默认简体中文。** 在首行“语言 / Language”用左右键即时切换到 English；选择“保存设置供下次启动使用”即可记住选择。这只影响 F1 界面，不改变游戏语言或输入法。
 

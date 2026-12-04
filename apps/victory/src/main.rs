@@ -3,6 +3,8 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+#[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+mod agility;
 mod census;
 mod inspect;
 #[cfg(windows)]
@@ -175,6 +177,13 @@ enum Command {
     Replay(replay::Replay),
     /// Show the resolved configuration and check it.
     Config,
+    /// Show the loaded D3D12 runtime and Shader Model of the default adapter without a game.
+    #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+    D3d12Check {
+        /// Also load and enable the matching debug layer in this process only.
+        #[arg(long)]
+        debug_layer: bool,
+    },
     /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
     /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`,
     /// `VICTORY_DLSS_PRESET`): what loads and what this GPU supports; with
@@ -376,6 +385,8 @@ fn dispatch(cli: Cli) -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
+        #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+        Command::D3d12Check { debug_layer } => agility::check(debug_layer),
         #[cfg(windows)]
         Command::UpscalerCheck { output, device, present } => {
             let size = output
