@@ -39,10 +39,18 @@ accepted.
 Keep title files, persistent data and derived outputs outside the source tree.
 [`victory.example.toml`](../victory.example.toml) separates `game_dir`,
 `test_titles`, disposable `cache_dir` (default `%LOCALAPPDATA%\victory\cache`)
-and persistent `data_dir` (default `%LOCALAPPDATA%\victory\data`). Keep saves
-out of the cache. The launcher rejects resolved data directories inside the cache before creating them. Keep capture folders, logs and crash dumps private.
+and persistent `data_dir` (default `%LOCALAPPDATA%\victory\data`). Keep saves out of the cache. The launcher rejects resolved data directories
+inside the cache before creating them. Keep capture folders, logs and crash
+dumps private. [Shader and pipeline caches](shader-cache.md) are game-derived
+data; do not commit, share or package them.
 Use the [launcher's separate settings rules](development.md#入口设置与排查)
 for F1 and explicit game entry selection.
+
+Verified third-party runtime dependencies such as
+[Agility SDK](agility-sdk.md) and [AMD FSR](fidelityfx-runtime.md)
+stay outside tracked source. Only allowlisted redistributable files and their
+notices go into a bundle, under their own terms; this does not permit bundling
+game files or [NVIDIA DLLs](dlss.md).
 
 ## Enforcement
 

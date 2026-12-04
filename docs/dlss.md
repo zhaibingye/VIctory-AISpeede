@@ -15,9 +15,9 @@
 
 要请求 DLSS 插帧，用 `--framegen 2 --fg-type dlss`；选择不代表运行时一定可用。`--upscaler off` 只关宿主超分。自动选择和 NVIDIA 组件不可用时的回退按功能独立处理：能用 DLSS 超分时仍可搭配 [FSR 插帧](fidelityfx-runtime.md)，否则尝试对应 AMD 提供程序；没有合适提供程序就保留游戏自身路径和普通呈现。手选 FSR 不为对应的功能要求 NVIDIA SDK。
 
-项目不分发 NVIDIA DLL。安装器固定使用 [Streamline v2.14.16](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16)，默认目录为 `%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64`，也可用 `VICTORY_STREAMLINE_DIR` 指定实际 DLL 目录。支持的功能缺组件且用户同意时才下载；先官方 GitHub，失败后经 gh-proxy.com 重试一次，校验不放宽。拒绝或不能交互时不下载。主动安装可运行 `victory get-dlss` 或源码中的 [`Get-NVIDIA-DLSS.cmd`](../Get-NVIDIA-DLSS.cmd)。
+项目不分发 NVIDIA DLL。安装器下载固定的 [Streamline v2.14.16](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16) 完整 x64 ZIP（276,016,170 字节，约 263 MiB），只安装所需组件。默认 DLL 目录为 `%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64`，也可用 `VICTORY_STREAMLINE_DIR` 指定。正常启动只有在所需功能受支持、缺组件且用户同意时才下载；拒绝或不能交互时不自动下载。主动安装可运行 `victory get-dlss` 或源码中的 [`Get-NVIDIA-DLSS.cmd`](../Get-NVIDIA-DLSS.cmd)。
 
-在控制台下载时，进度条显示来源、已下载 / 总 MiB 和百分比。若切换到代理，会从 0% 重算；传输结束后另行提示校验和安装。输出重定向时不绘制进度条。
+先从官方 GitHub 下载；传输失败或 ZIP 大小、SHA-256 不符才经 gh-proxy.com 重试一次。已校验的 ZIP 若后续签名不符，不安装也不重下。[本地 `.34`](release-0.1.34.md) 起在控制台显示来源、已下载 / 总 MiB 和百分比，切换到代理时从 0% 重算。100% 只表示收到了预期字节，不代表安装成功。输出重定向时不绘制进度条；公开 `.32` 不含此进度显示。
 
 ## 看什么才能确认工作
 

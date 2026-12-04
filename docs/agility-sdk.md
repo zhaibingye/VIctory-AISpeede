@@ -1,6 +1,6 @@
 # DirectX 12 Agility SDK（Windows x64）
 
-VIctory 固定打包微软 [Microsoft.Direct3D.D3D12 1.620.2](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2) 的 x64 运行库。保留 `victory.exe` 同级的 `D3D12\` 目录；启动时不下载或安装 DirectX，也不改系统目录。
+从 [`.33` 本地验证包](release-0.1.33.md)起，Windows x64 包固定部署微软 [Microsoft.Direct3D.D3D12 1.620.2](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2)。公开 `.32` 不包含该目录或 `d3d12-check`。使用新版时保留 `victory.exe` 同级的 `D3D12\`；启动时不下载或安装 DirectX，也不改系统目录。
 
 `victory.exe` 按[微软的应用本地加载协议](https://devblogs.microsoft.com/directx/gettingstarted-dx12agility/)导出 `D3D12SDKVersion=620` 和 `D3D12SDKPath=.\D3D12\`。系统 `D3D12.dll` 从 EXE 所在目录解析路径（不是当前工作目录或游戏目录），在首次探测或创建设备时选择运行库。Windows 自带运行库已同版或更新时，由系统按其规则选择，不降级。随包的 `d3d12SDKLayers.dll` 仅在请求 D3D12 调试层时使用，普通运行不启用。
 
