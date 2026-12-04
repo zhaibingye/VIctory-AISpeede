@@ -1,11 +1,21 @@
-# 项目记忆：接续开发先看这一页
+# 项目记忆：下次从哪里接续
 
-先读 [README](README.md)、[当前主线状态](docs/main-status.md)和[开发原则](docs/development.md)。不要用工作区未提交内容、实验分支或旧包推定主线行为；用 `git worktree list` 找到实际的 `main`。本机原目录 `archive/main-wip` 仍有保留的未提交改动，不覆盖或代提交。旧实验的独立提交可从本地归档包恢复，不把已退役路径加回主线。
+**已发布的基线是 `v0.1.32-beta@7a3e5b82`，不是待合并候选。** 用 `git worktree list` 找实际的 `main`；本机原目录 `archive/main-wip` 有保留的未提交改动，不覆盖、不代提交。复现发布版时核对[源码标签和 ZIP／EXE 的 SHA-256](docs/releases.md)，再核最终生效设置，不拿今天的工作树或重建的 EXE 代替旧制品。
 
-## 核对版本、验收和所有者
+## 已交付
 
-- **三项身份分开：** 源码提交、实测 EXE SHA-256、最终生效设置。[公开发布记录](docs/releases.md)的 `.30` 不含后续渲染精简、存档修复和 F1 重启重构；精简阶段的有界 FSR 真游戏轮次也不是 .31 的发布构建。看[主线验证边界](docs/main-status.md#已合入分别验证了什么)，不要把宿舍可见当成已可操控。
-- **优先真实画面与消费者。** [画面验收](docs/xss-render-correctness.md)区分紫纸、人物腕臂、拉伸几何、过场及 BVH 高压。隔离测试优先最新 `main` 普通 `play`，只额外开 FSR 2×；实际渲染与生成帧分报。[运行架构](docs/xss-runtime-architecture.md)和[缓冲阶段记录](docs/buffer-sync.md)用于确认真实写入者、下一消费者和同步边界。排队、GPU 完成、CPU 可见、移出目录、销毁和物理驻留降低都不等价。
-- **历史证据不要当默认配置。** 旧可控镜头与性能试验见[启动历史](docs/launch-render-history.md)、[可写缓冲](docs/writable-placement-study.md)和[分块上传](docs/stream-upload-study.md)。共享中转和描述符规范化的分项证据见[渲染精简](docs/renderer-cleanup.md)，不外推到整帧。旧快照可查 [`.30` 标签的接续笔记](https://github.com/zhaibingye/VIctory-AISpeede/blob/v0.1.30-beta/MEMORY.md)。
-- **本地构建和启动隔离。** 复用固定 [Cargo target](docs/development.md#复用构建缓存)，不把重建的 EXE 当旧基线。不在真玩家档、F1 文件或缓存上试跑新构建；分离配置、数据、缓存和 `LOCALAPPDATA`，不清系统驱动缓存。源码、私有记录与已有安装包按[资料管理规则](docs/asset-policy.md)隔离。
-- **当前代码审计**见[问题、修复和定向证据](docs/main-code-audit.md)；复合队列终止及 Direct 至 CPU 可见的竞态尚需证据。没有新复现，不重试已淘汰的方案。
+- `.32` 合入 FSR 半透明 HUD 合成、显示平面的资源状态和单平面副本的提交顺序修正；另修普通 DXGI 后缓冲退役。空 F1 仍是 Series S、自动质量档超分、插帧关、原 Xbox BVH 关。[发布验收](docs/release-0.1.32.md#验证范围)区分了合成像素、真实游戏和仍未覆盖的路线；[呈现路径](docs/xss-runtime-architecture.md#4-超分合成与显示)说明各阶段由谁负责。
+- 玩家反馈这一版改善明显，**没有等负载的基础帧提速或净内存收益证据**。实机确认使用双平面生成，与证明运动背景下某个半透明游戏像素比旧版更准，是两件事。不要把静止轮有 UI 的点与转镜头轮没有 UI 的背景拼成一次对照。
+
+## 暂停项与恢复条件
+
+| 问题 | 接续点 |
+|---|---|
+| 基础帧性能和内存 | 未合入性能实验。[176 B Fill 记录](docs/buffer-sync.md#176-b-fill)列出诊断分支、已见等待与缺的证据；有明确恢复任务时先验复核器，再查同批剩余依赖，不移植 480 B 的快照方案。描述符镜像的单任务采样不支持改锁或删发布。 |
+| A102 门口与公区拉伸 | A102 已找到超分前的深度写者，仍缺新鲜同机位坏／好输入；公区未证同因。见[画面问题与止损条件](docs/xss-render-correctness.md)。B35 人物材质、过场黑帧和手开 BVH 高压也不在 `.32` 已修项内。 |
+| 队列与可见性审计 | 复合队列终止和 Direct 提交到 CPU 可见的竞态仍待独立复现，不与普通 DXGI 后缓冲退役混为一项。见[代码审计](docs/main-code-audit.md)。 |
+| 更广的兼容性 | 默认 `play` 到宿舍不等于全流程可控；手开 BVH 到宿舍不等于公区高压通过。Series X、其它 GPU 和长时间模式切换各需独立验证。 |
+
+## 工作约定
+
+按[开发原则](docs/development.md)固定提交、EXE 和场景；基础呈现、成功准备、确认生成及 GPU 完成分别记。性能只比同机、同画质、同工作量的基础帧。复用[构建缓存](docs/development.md#复用构建缓存)，实测时隔离存档、F1、应用缓存和 `LOCALAPPDATA`，不清驱动缓存。按[资料规则](docs/asset-policy.md)让截图、原始日志和存档留在本机。历史实测查[启动记录](docs/launch-render-history.md)；受监督的宿舍操作按[实机对照](docs/development.md#实机对照)核新图与输入权限。本页是接续索引，不因整理文档自动恢复暂停任务或发版。

@@ -13,9 +13,9 @@ VIctory 是在 Windows 进程内运行 Xbox Series 游戏代码的兼容层：�
 
 3. 出现账户提示后按画面提示确认；提示按 Xbox 手柄 `A` 时，可按键盘 `Enter`。也可以把解压后的 `victory.exe`、`Play-VIctory.cmd` 和整个 `fidelityfx` 目录放在游戏入口旁，双击 `Play-VIctory.cmd`。见[本版说明及已知限制](docs/release-0.1.32.md)。
 
-**`.32` 沿用默认 Series S、自动质量档超分、插帧关。** 本版修正平面呈现、FSR 生成图的半透明 UI 合成以及普通交换链退役，不以此宣称整帧提速。 用 F1 或 `--console series-x` 可选 Series X。与 `.30` 不同，`.31` 默认关原 Xbox BVH，启用间接光与反射估算，并始终保留修复后的水体体积光照。估算不等价于原版 BVH；可在 F1 手动开 BVH，已有明确偏好继续生效。详见[主线状态](docs/main-status.md#现在会怎样启动)。
+**`.32` 在没有已保存的 F1 设置时，默认 Series S、自动质量档超分、关闭插帧和原 Xbox BVH。** 未请求 BVH 时使用间接光与反射估算，不等价于原版 BVH；修复后的水体体积光照不依赖此开关。已有 F1 选择继续生效，可手动开 BVH，也可用 F1 或 `--console series-x` 选 Series X。
 
-**超分和帧生成独立选择。** 超分替代游戏把内部渲染分辨率重建到输出分辨率的那一次调用，不再放大最终画面。`--upscaler auto|dlss|fsr|off` 可指定超分后端；要插帧，使用 `--framegen 2 --fg-type auto|dlss|fsr`（示例只选一个后端）。自动优先用实际渲染卡支持的 DLSS 功能，不支持就分别尝试 FSR；例如 RTX 3060 Laptop 可用 DLSS 超分搭配 FSR 2× 帧生成。生成帧不是游戏多渲染了一帧，二者的帧率分别统计。
+**超分和帧生成独立选择。** 超分替代游戏把内部渲染分辨率重建到输出分辨率的那一次调用，不再放大最终画面。例如在上面的 `play` 命令末尾加 `--framegen 2 --fg-type fsr`，就只请求 FSR 2× 帧生成，不会把超分改成 FSR。`.32` 在双平面路径上保留带完整 UI 的基础帧，等中间场景生成后再合成一次 UI，避免半透明边缘透出错误时刻的背景。这是呈现修正，不是基础帧提速。其它后端及回退见[图形设置](docs/dlss.md)。
 
 仅在请求的 NVIDIA 功能受支持且缺组件时询问下载；未经同意不下载。详见 [DLSS 设置与回退](docs/dlss.md)。已核验的 [AMD 运行库及许可证](docs/fidelityfx-runtime.md)放在 EXE 旁的 `fidelityfx\`，移动程序时请一起复制。
 

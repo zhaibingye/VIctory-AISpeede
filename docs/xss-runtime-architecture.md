@@ -1,6 +1,6 @@
 # Xbox Series 游戏如何在 Windows 上运行
 
-按本地 `main@93919bfe` 的生产路径核对；公开 `v0.1.30-beta@e58315ea` 与开发版的差别见[主线状态](main-status.md)及[发布记录](releases.md)。本文描述代码如何连起来，不把源码、夹具或历史帧当作当前实机验收。
+启动、加载和缓冲部分依据 `93919bfe` 的生产代码；下文的呈现路径更新至 `v0.1.32-beta@7a3e5b82`。这里说明代码如何工作；哪些路径在游戏里跑过，另见[主线状态](main-status.md)。
 
 **VIctory 是同进程兼容层，不是整机 Xbox 虚拟机，也不把整款游戏重编译成 PC 版本。** CPU 原生执行游戏 x86-64 代码；平台调用由项目的高层兼容实现、获准的宿主 API 或游戏 DLL 接手；Xbox 的 D3D12.X 语义由宿主 D3D12 重建，GFX10 着色器转成 PC DXIL。
 
@@ -44,7 +44,9 @@ F1 只保存设置并提出请求；[`lifecycle`](../crates/victory-hle/src/modu
 ## 4. 超分、合成与显示
 
 - [`fidelityfx.rs::ffxDispatch`](../crates/victory-hle/src/modules/fidelityfx.rs) 区分游戏原有超分与其他效果。DLSS 或 PC FSR 在原派发点接管同一帧的颜色、深度和运动矢量，走不通时按能力和尺寸条件回退，不对不支持的宿主尺寸盲调游戏 DLL。选择和初始化是两步：[`play/adapter.rs`](../apps/victory/src/play/adapter.rs) 用默认 D3D12 设备 LUID 提供下载前提示；运行时还要确认实际设备的 SDK 功能。
-- [`queue::present`](../crates/victory-gpu/src/queue.rs) 接 `PresentX`，[`Host::present_planes`](../crates/victory-gpu/src/host.rs) 取宿主纹理；[`compose.rs`](../crates/victory-gpu/src/compose.rs) 合成场景和 UI，适用的单平面也可复制，再交 DXGI。插帧输入在成功提交后发布：同步路径确认完成，同一 Direct 队列上的异步呈现依赖有序执行。不能把录制完成或已选 2× 当成新输入成功。
+- **排队的是哪张图？** [`queue::present`](../crates/victory-gpu/src/queue.rs) 收到 `PresentX` 时用 [`Queued::pin`](../crates/victory-gpu/src/display_plane.rs) 固定资源代次，不提前保存 `StateBefore`。消费时 `at_present` 读该代次的状态，`record_entry` 把入口交给原提交前导处理迟到的写者。单平面无 HUD 副本由[录下该复制的宿主列表](../crates/victory-gpu/src/host.rs)携带；实际提交或重发时才按执行顺序发布。对象还活着，不等于其内容没有被改写。
+- **UI 混到哪一帧？** 双平面 FSR 路径只有在新输入就绪、格式和 SDK 输出等满足条件时才启用。[基础合成](../crates/victory-gpu/src/compose.rs)同时写完整基础帧、场景和预乘 UI。[生成回调](../crates/victory-gpu/src/streamline/fsr/display.rs)按同一 SDK 帧 ID 和输出资源核对，生成中间场景后在原命令列表混入 UI，再恢复输出状态。基础帧不等回调补 UI；采样不准入时保留原合成路径。
+- **何时能释放？** `Present == S_OK` 不是 GPU 完成通知。普通 DXGI 交换链销毁或调整尺寸前，`Host::native_present_retired` 在最后一次 `Present` **之后**发出并核对同队列 Fence；不能用呈现之前的提交 Fence 代替。此等待不在逐帧路径。FSR 代理继续走自己的退役流程。
 - [`streamline.rs`](../crates/victory-gpu/src/streamline.rs) 自 `.30` 起，在 DLSS SR 已就绪且走原生显示链时默认建立代理以传递呈现通知，失败仍保留原生显示，不重复包裹插帧链。只把 `Present == S_OK` 当成功；成功不证明画面正确，也不等于显示器物理扫描。原版间接光／反射与 [`ambient.rs`](../crates/victory-gpu/src/ambient.rs) 的关 BVH 补偿、以及单独的水体体积光照，不是同一个功能开关。
 
 [旧 `.26` 架构审计与合成验证](https://github.com/zhaibingye/VIctory-AISpeede/blob/v0.1.30-beta/docs/xss-runtime-architecture.md#证据与下一步)保留在发布标签快照中。当前已知实机结论见[项目记忆](../MEMORY.md)及[画面验收](xss-render-correctness.md)；捕获或回放按[诊断工具文档](replay.md)单独进行，不把插桩负载算入正常帧率。

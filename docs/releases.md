@@ -7,12 +7,15 @@
 ## 当前下载：beta.0.1.32
 
 - [GitHub 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.32-beta) · [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.32-beta/Victory-AISpeed-XSS-beta.0.1.32-windows-x64.zip) · [ZIP 校验文件](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.32-beta/SHA256SUMS.txt)。
-- 修正两平面状态交接、单平面无 HUD 副本提交顺序及 FSR 生成图合成，普通 DXGI 调整尺寸和销毁时确认最后呈现已退役。默认不开插帧，不含基础帧性能实验。见[本版说明及限制](release-0.1.32.md)。
+- **源码标签** `v0.1.32-beta` → `7a3e5b8268d2cd89d96b34a966b0da0b938622e4`。发布时从公开地址回下载 ZIP，核对了 13 项文件清单、包内校验值及 `build-info.txt`。
+- **ZIP SHA-256** `6430b914dab7947c849c1c60622e855aeefb08a1a377ca07b40866d733dbc902`；**EXE SHA-256** `ebbc5bc493ba9b12698fc70cefab5c3eb0a82a9b10a34da3340db2ce9c844c88`。
+- 默认不开插帧。修正 FSR 双平面 UI、呈现时的资源状态、单平面副本的提交顺序，以及普通 DXGI 后缓冲的退役。不含基础帧性能实验。见[本版验证范围](release-0.1.32.md#验证范围)。
 
 ## 上一预发布：beta.0.1.31
 
 - [GitHub 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.31-beta) · [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.31-beta/Victory-AISpeed-XSS-beta.0.1.31-windows-x64.zip) · [ZIP 校验文件](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.31-beta/SHA256SUMS.txt)。
-- 来自 `main` 的 `v0.1.31-beta` 源码标签；包内 `build-info.txt` 记准确提交、构建类型和 EXE SHA-256。默认关 BVH，水体光照修复常开，包含纹理别名、描述符、存档恢复和 F1 进程交接修正。见[本版说明及限制](release-0.1.31.md)。
+- **源码标签** `v0.1.31-beta` → `51d0c109f74b33d90ed444dc5c8429dea0177e21`。**ZIP SHA-256** `e03ae2dec8c0413cd0cf1b3f20914bfe855f575c5a42b3878bda66db5485ba5d`；**EXE SHA-256** `32ee792bc8f7db5c1f7b02d9113552e5fd12dfed6fe86bcaa2381ad8aaebdfb2`。
+- 默认关 BVH，水体光照修复常开，包含纹理别名、描述符、存档恢复和 F1 进程交接修正。见[本版说明及限制](release-0.1.31.md)。
 
 ## 上一预发布：beta.0.1.30
 
