@@ -158,6 +158,21 @@ const fn fps_size(scale: u32) -> (u32, u32) {
     )
 }
 
+/// Reconstruct the expected active strip from CPU glyphs in the base-pixel
+/// fixture. Do not hide it, ignore the corner, or sample the GPU output as its own oracle.
+#[cfg(all(test, feature = "diagnostics"))]
+pub(super) fn fixture_fps_strip(width: u32, height: u32) -> (usize, usize, Vec<u8>) {
+    assert!(!Menu::open() && !super::panel::shown().load(Ordering::Relaxed));
+    let line = fps_line().expect("fixture requested a real FPS line");
+    let scale = (height / 540).clamp(1, 4);
+    let w = width.min(((line.len() as u32).min(FPS_COLUMNS) * CELL.0 + 2 * RIM) * scale);
+    let h = height.min(fps_size(scale).1);
+    let rgba = (0..h).flat_map(|y| (0..w).flat_map({ let line = &line; move |x| {
+        if lit(line, x / scale, y / scale) { [255; 4] } else { [0, 0, 0, 255] }
+    }})).collect();
+    (w as usize,h as usize,rgba)
+}
+
 fn lit(line: &str, x: u32, y: u32) -> bool {
     let (Some(x), Some(y)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else {
         return false;

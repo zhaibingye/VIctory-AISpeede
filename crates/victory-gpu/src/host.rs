@@ -9776,7 +9776,7 @@ impl Host {
                 pair.finish_ink(list, &back);
             }
             #[cfg(all(test, feature = "diagnostics"))]
-            crate::streamline::fsr::display::native::observe_base(self, list, &back, frame);
+            crate::streamline::fsr::display::native::observe_base(self, list, &back, frame, || menu::fixture_fps_strip(width, height));
             if composed {
                 list.ResourceBarrier(&[transition(
                     &back,

@@ -6,10 +6,13 @@ struct Snapshot {
     frame: u64,
     buffer: ID3D12Resource,
     layout: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    fps: (usize, usize, Vec<u8>),
 }
 static BASES: Mutex<Option<Vec<Snapshot>>> = Mutex::new(None);
 
 pub(super) fn arm() {
+    // Exercise the enabled host ink even before one second of fixture time.
+    crate::host::METER_FPS_TENTHS.store(600, Relaxed);
     assert!(sl::lock(&BASES).replace(Vec::new()).is_none());
 }
 
@@ -18,6 +21,7 @@ pub(crate) fn observe_base(
     l: &ID3D12GraphicsCommandList,
     back: &ID3D12Resource,
     frame: u64,
+    fps: impl FnOnce() -> (usize, usize, Vec<u8>),
 ) {
     let mut guard = sl::lock(&BASES);
     let Some(bases) = guard.as_mut() else { return };
@@ -33,6 +37,7 @@ pub(crate) fn observe_base(
         frame,
         buffer,
         layout,
+        fps: fps(),
     });
 }
 
@@ -84,7 +89,10 @@ pub(super) fn check(h: &Host, dual: &[bool]) {
                 } else {
                     [32, 32, 128, 255]
                 };
-                let expected = if ui && inside(HUD, px, py) {
+                let expected = if x < s.fps.0 && y < s.fps.1 {
+                    let at = 4 * (y * s.fps.0 + x);
+                    s.fps.2[at..at+4].try_into().unwrap()
+                } else if ui && inside(HUD, px, py) {
                     [255, 0, 64, 255]
                 } else if ui && inside(GLASS, px, py) {
                     let scaled = |c: u8| ((u32::from(c) * 127 + 127) / 255) as u8;
