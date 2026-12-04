@@ -52,19 +52,27 @@ $urls = [Collections.Generic.List[string]]::new()
 $signatures = [Collections.Generic.List[string]]::new()
 $badSigner = ''; $badStatus = ''; $catalog = $false
 $mode = 'unconfigured'
-# Replace the only network primitive, not the download/verification/retry logic.
-function Save-SdkArchive([string]$Url, [string]$Path, [long]$Limit) {
-    $urls.Add($Url)
-    if ([IO.File]::Exists($Path)) { throw 'previous partial download reused!' }
-    if ($mode -eq 'broken' -or ($mode -eq 'proxy' -and $Url -eq $spec.Url)) {
-        [IO.File]::WriteAllText($Path, 'partial bytes, not a ZIP'); throw '模拟网络失败'
-    }
-    if ($mode -eq 'corrupt') {
+# Replace the HTTP response and console renderer, not the streaming copy or retry logic.
+function Get-SdkResponse([Uri]$Uri) {
+    $urls.Add($Uri.AbsoluteUri)
+    if ($mode -eq 'broken') { throw '模拟网络失败' }
+    $stream = if ($mode -eq 'proxy' -and $Uri.AbsoluteUri -eq $spec.Url) {
+        [IO.MemoryStream]::new([byte[]](1,2,3)) # short direct response
+    } elseif ($mode -eq 'corrupt') {
         # SAME length; merely checking the asset name, HTTP status or Content-Length is insufficient.
-        [IO.File]::WriteAllBytes($Path, (New-Object byte[] $Limit)); return
+        [IO.MemoryStream]::new((New-Object byte[] $spec.Bytes))
+    } else {
+        Assert ($mode -in 'direct','proxy') 'unexpected download'
+        [IO.File]::OpenRead($payload)
     }
-    Assert ($mode -in 'direct','proxy') 'unexpected download'
-    [IO.File]::Copy($payload, $Path)
+    $response = [pscustomobject]@{ StatusCode = 200; ResponseUri = $Uri; ContentLength = -1L; Stream = $stream }
+    $response | Add-Member ScriptMethod GetResponseStream { $this.Stream }
+    $response | Add-Member ScriptMethod Dispose { $this.Stream.Dispose() }
+    $response
+}
+$updates = [Collections.Generic.List[object]]::new()
+function Write-SdkDownloadProgress([string]$Status, [int]$PercentComplete, [switch]$Completed) {
+    $updates.Add([pscustomobject]@{ Status = $Status; Percent = $PercentComplete; Done = $Completed.IsPresent })
 }
 function Get-AuthenticodeSignature([string]$LiteralPath, [string]$ErrorAction) {
     $name = [IO.Path]::GetFileName($LiteralPath)
@@ -106,6 +114,19 @@ try {
     Assert ($official.Sha256 -ceq '32041e51db0cab709a271b72a352281b690c2abbd669a827809401a5dd23956b' -and $official.Bytes -eq 276016170) 'official asset pin'
     $direct = 'https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip'
     $pair = "$direct|https://gh-proxy.com/$direct"
+
+    $payload = Join-Path $root 'transfer.bin'
+    [IO.File]::WriteAllBytes($payload, (New-Object byte[] (256KB)))
+    $mode = 'direct'
+    Save-SdkArchive $direct (Join-Path $root 'transfer-ok.bin') (256KB)
+    $percent = @($updates | Where-Object { -not $_.Done }).Percent -join ','
+    Assert ($percent -eq '0,50,100' -and $updates[$updates.Count - 1].Done) 'display uses streamed bytes and the pinned total'
+    $updates.Clear()
+    $over = Join-Path $root 'transfer-over.bin'
+    Expect-Failure { Save-SdkArchive $direct $over (192KB) } '下载超过固定压缩包大小'
+    Assert (([IO.FileInfo]::new($over)).Length -eq 128KB -and $updates[$updates.Count - 1].Done) 'overflow is not written and clears progress'
+    $urls.Clear()
+
     $payload = Join-Path $root 'first.zip'
     $spec = New-Fixture $payload 'old'
     Expect-Failure { Install-Sdk $spec $default -Probe } '缺少文件'
@@ -132,8 +153,14 @@ try {
     [IO.File]::WriteAllText((Join-Path $custom 'keep.txt'), 'user data')
     $payload = Join-Path $root 'second.zip'
     $spec = New-Fixture $payload 'second'
+    $updates.Clear()
     $mode = 'proxy'; Install-Sdk $spec $custom
     Assert (($urls -join '|') -ceq $pair) 'proxy must be a single retry of the same fixed archive'
+    $attempts = foreach ($update in $updates) {
+        if ($update.Done) { 'closed' }
+        elseif ($update.Percent -eq 0 -and $update.Status -like '*正在连接') { $update.Status }
+    }
+    Assert (($attempts -join '|') -ceq 'github.com：正在连接|closed|gh-proxy.com：正在连接|closed') 'retry starts at zero with its own source and closes the old progress'
     foreach ($name in $names) { Assert ([IO.File]::ReadAllText((Join-Path $custom $name)) -eq "synthetic: second --- $name") "stale or mixed: $name" }
     Assert ([IO.File]::ReadAllText((Join-Path $custom 'keep.txt')) -eq 'user data') 'unrelated file clobbered'
 

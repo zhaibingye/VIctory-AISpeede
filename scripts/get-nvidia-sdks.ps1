@@ -65,10 +65,19 @@ function Get-SdkResponse([Uri]$Uri) {
     throw '下载重定向次数过多。'
 }
 
+function Write-SdkDownloadProgress([string]$Status, [int]$PercentComplete, [switch]$Completed) {
+    # ConsoleHost displays the bar without printing each update to redirected logs.
+    if (-not [Console]::IsOutputRedirected) {
+        Write-Progress -Activity '下载 NVIDIA Streamline' @PSBoundParameters
+    }
+}
+
 # One bounded transfer. No script, checksum, URL list or executable from either source is run.
-function Save-SdkArchive([string]$Url, [string]$Path, [long]$Limit) {
-    $response = Get-SdkResponse $Url
+function Save-SdkArchive([Uri]$Url, [string]$Path, [long]$Limit) {
+    $response = $null
     try {
+        Write-SdkDownloadProgress -Status "$($Url.Host)：正在连接" -PercentComplete 0
+        $response = Get-SdkResponse $Url
         if ([int]$response.StatusCode -ne 200 -or $response.ResponseUri.Scheme -ne 'https' -or
             ($response.ContentLength -ge 0 -and $response.ContentLength -ne $Limit)) { throw '服务器未返回预期的完整 HTTPS 文件。' }
         $src = $response.GetResponseStream()
@@ -76,13 +85,26 @@ function Save-SdkArchive([string]$Url, [string]$Path, [long]$Limit) {
         try {
             $buffer = New-Object byte[] 131072
             $timer = [Diagnostics.Stopwatch]::StartNew()
+            $received = 0L
+            $nextUpdate = 0L
             while (($n = $src.Read($buffer, 0, $buffer.Length)) -gt 0) {
-                if ($out.Length + $n -gt $Limit) { throw '下载超过固定压缩包大小。' }
+                if ($received + $n -gt $Limit) { throw '下载超过固定压缩包大小。' }
                 if ($timer.Elapsed.TotalMinutes -gt 20) { throw '下载超时。' }
                 $out.Write($buffer, 0, $n)
+                $received += $n
+                # Use the pinned asset size even if the server omits Content-Length.
+                if ($received -eq $Limit -or $timer.ElapsedMilliseconds -ge $nextUpdate) {
+                    $percent = [int][Math]::Floor(100.0 * $received / $Limit)
+                    $status = '{0}：{1:N1} / {2:N1} MiB（{3}%）' -f $Url.Host, ($received / 1MB), ($Limit / 1MB), $percent
+                    Write-SdkDownloadProgress -Status $status -PercentComplete $percent
+                    $nextUpdate = $timer.ElapsedMilliseconds + 250
+                }
             }
         } finally { $out.Dispose() }
-    } finally { $response.Dispose() }
+    } finally {
+        try { if ($response) { $response.Dispose() } }
+        finally { Write-SdkDownloadProgress -Completed }
+    }
 }
 
 function Open-VerifiedArchive($Release, [string]$Work) {
@@ -92,6 +114,7 @@ function Open-VerifiedArchive($Release, [string]$Work) {
         $stream = $null
         try {
             Save-SdkArchive $url $zip $Release.Bytes
+            Write-Host '正在校验下载文件的大小和 SHA-256…'
             $stream = [IO.File]::OpenRead($zip)
             if ($stream.Length -ne $Release.Bytes -or (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ne $Release.Sha256) {
                 throw '压缩包大小或 SHA-256 与内置的官方发布记录不符。'
@@ -212,7 +235,10 @@ function Install-Sdk($Release, [string]$Bin, [switch]$Probe) {
         [void][IO.Directory]::CreateDirectory($stage)
         try {
             $stream = Open-VerifiedArchive $Release $work
-            try { Expand-SdkFiles $Release $stream $stage } finally { $stream.Dispose() }
+            try {
+                Write-Host '下载校验通过，正在解包并验证许可证和 DLL 签名…'
+                Expand-SdkFiles $Release $stream $stage
+            } finally { $stream.Dispose() }
             Assert-SdkFiles $Release $stage
             Publish-SdkFiles $Release $stage $Bin $backup
             $committed = $true

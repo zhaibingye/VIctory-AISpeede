@@ -17,6 +17,8 @@
 
 项目不分发 NVIDIA DLL。安装器固定使用 [Streamline v2.14.16](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16)，默认目录为 `%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64`，也可用 `VICTORY_STREAMLINE_DIR` 指定实际 DLL 目录。支持的功能缺组件且用户同意时才下载；先官方 GitHub，失败后经 gh-proxy.com 重试一次，校验不放宽。拒绝或不能交互时不下载。主动安装可运行 `victory get-dlss` 或源码中的 [`Get-NVIDIA-DLSS.cmd`](../Get-NVIDIA-DLSS.cmd)。
 
+在控制台下载时，进度条显示来源、已下载 / 总 MiB 和百分比。若切换到代理，会从 0% 重算；传输结束后另行提示校验和安装。输出重定向时不绘制进度条。
+
 ## 看什么才能确认工作
 
 - `victory upscaler-check` 查看 SDK 与当前设备支持；`--device` 用合成纹理检查重建；`--present` 做合成呈现。它们不加载游戏，不能验证人物、运动矢量或玩法稳定性。
