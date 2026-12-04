@@ -2638,8 +2638,8 @@ pub(crate) fn placed_textures() -> u64 {
 
 /// Moves the host texture to `wanted` (a host texture state); the host
 /// resource and the state it leaves, if that is a change.
-#[cfg(windows)]
-pub(crate) fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u32)> {
+#[cfg(all(windows, test))]
+fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u32)> {
     use windows::core::Interface;
     let (host, _) = hosted(this, true)?;
     let before = host
@@ -3519,6 +3519,9 @@ mod tests {
         assert_eq!(family(59), 53);
         assert_eq!(family(66), 66);
     }
+
+    #[cfg(all(windows, feature = "diagnostics"))]
+    mod present_plane_native;
 
     type Release = extern "system" fn(This) -> u32;
     type Map = extern "system" fn(This, u32, *const c_void, *mut *mut u8) -> HRESULT;

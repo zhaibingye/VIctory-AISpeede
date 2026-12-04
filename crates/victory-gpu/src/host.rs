@@ -1308,8 +1308,8 @@ pub(crate) struct HostList {
     /// the present after its submission. Avoid locking Deferred on ordinary lists.
     upscale: std::sync::atomic::AtomicBool,
     /// The copy of the colour without the interface (`crate::streamline`)
-    /// recorded in the list, noted likewise; 0 for none.
-    hudless: std::sync::atomic::AtomicU64,
+    /// belongs to this recording until Reset, even after it is submitted.
+    hudless: std::sync::atomic::AtomicBool,
     /// Left open and empty, as made or reset, for the title's next reset
     /// ([`HostList::leave_open`]): that reset finds nothing to undo. The
     /// list's title calls and epoch then, each plus one (0: not left open).
@@ -2488,6 +2488,8 @@ enum Step {
 struct Deferred {
     /// Real SR inputs recorded on this list, dropped on reset if it never ran.
     upscale_note: Option<Box<crate::streamline::Noted>>,
+    /// Also keeps both native textures alive for the recorded CopyResource.
+    hudless_copy: Option<crate::streamline::HudlessCopy>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -4369,7 +4371,7 @@ impl Host {
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 upscale: std::sync::atomic::AtomicBool::new(false),
-                hudless: std::sync::atomic::AtomicU64::new(0),
+                hudless: std::sync::atomic::AtomicBool::new(false),
                 left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
@@ -5560,9 +5562,8 @@ impl Host {
                 if let Some(note) = run.take_upscale() {
                     crate::streamline::submitted(note);
                 }
-                let id = run.take_hudless();
-                if id != 0 {
-                    crate::streamline::hudless_submitted(id);
+                if let Some(copy) = run.recorded_hudless() {
+                    crate::streamline::hudless_submitted(copy);
                 }
             }
         };
@@ -6440,7 +6441,7 @@ impl HostList {
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         self.upscale.store(false, Ordering::Relaxed);
-        self.hudless.store(0, Ordering::Relaxed);
+        self.hudless.store(false, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7024,6 +7025,7 @@ impl HostList {
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
+                && deferred.hudless_copy.is_none()
                 && deferred.alias_scratch.is_empty()
                 && deferred.memory_slots.is_empty()
                 && deferred.textures.is_empty()
@@ -7529,20 +7531,22 @@ impl HostList {
         self.upscale.swap(false, Ordering::Acquire).then(|| self.deferred().upscale_note.take()).flatten().map(|n| *n)
     }
 
-    /// The list recorded copy `id` of the colour without the interface
-    /// (`crate::streamline`, frame generation).
-    pub(crate) fn mark_hudless(&self, id: u64) {
-        self.hudless.store(id, Ordering::Relaxed);
+    pub(crate) fn mark_hudless(&self, copy: crate::streamline::HudlessCopy) {
+        self.deferred().hudless_copy = Some(copy);
+        self.hudless.store(true, Ordering::Release);
     }
 
-    /// The copy the list recorded (0 for none).
-    pub(crate) fn hudless(&self) -> u64 {
-        self.hudless.load(Ordering::Relaxed)
+    pub(crate) fn has_hudless(&self) -> bool {
+        self.hudless.load(Ordering::Acquire)
     }
 
-    /// As [`HostList::hudless`], taken.
-    pub(crate) fn take_hudless(&self) -> u64 {
-        self.hudless.swap(0, Ordering::Relaxed)
+    /// Every execution repeats the actual GPU write, not just the first.
+    /// Keep the common no-copy submission free of a Deferred lock.
+    fn recorded_hudless(&self) -> Option<crate::streamline::HudlessCopy> {
+        if !self.has_hudless() {
+            return None;
+        }
+        self.deferred().hudless_copy.clone()
     }
 
     /// Runs `work` when the list is submitted, in order with its copies.
@@ -8826,6 +8830,28 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
+/// Copy the already-painted opaque host UI rectangle. Rasterization, upload
+/// and input handling remain single-owner; only the destinations vary.
+fn paint_region(
+    list: &ID3D12GraphicsCommandList,
+    backs: &[&ID3D12Resource],
+    from: &D3D12_TEXTURE_COPY_LOCATION,
+    part: &D3D12_BOX,
+    (x, y): (u32, u32),
+) {
+    // SAFETY: callers keep identically sized/formatted COPY_DEST surfaces and
+    // a live COPY_SOURCE footprint with the clipped rectangle on this list.
+    unsafe {
+        for &back in backs {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(back),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&to, x, y, 0, from, Some(part));
+        }
+    }
+}
 const BUFFERS: u32 = 2;
 
 fn swap_desc(width: u32, height: u32, format: DXGI_FORMAT) -> DXGI_SWAP_CHAIN_DESC1 {
@@ -8841,10 +8867,12 @@ fn swap_desc(width: u32, height: u32, format: DXGI_FORMAT) -> DXGI_SWAP_CHAIN_DE
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PresentBackend { Native, Fsr, Streamline }
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
-    /// FidelityFX owns interpolation and Present; never wrap this chain in Streamline.
-    fsr: bool,
+    backend: PresentBackend,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -9412,8 +9440,22 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        use crate::display_plane::Input;
+        self.present_inputs(
+            Input::fixed(texture, state),
+            overlay.map(|(t, s)| Input::fixed(t, s)),
+            frame,
+        )
+    }
+
+    pub(crate) fn present_inputs(
+        &self,
+        base: crate::display_plane::Input<'_>,
+        overlay: Option<crate::display_plane::Input<'_>>,
+        frame: u64,
+    ) -> Option<bool> {
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
-        let shown = self.try_present_planes(&mut presenter, texture, state, overlay, frame);
+        let shown = self.try_present_planes(&mut presenter, base, overlay, frame);
         if shown.is_none() && crate::streamline::fsr::live_swap_chain() {
             // This title frame ended without a prepare. Its submitted inputs must
             // not be mistaken for a fresh upscaling at the next (e.g. menu) frame.
@@ -9425,11 +9467,15 @@ impl Host {
     fn try_present_planes(
         &self,
         presenter: &mut Option<Presenter>,
-        texture: &ID3D12Resource,
-        state: u32,
-        overlay: Option<(&ID3D12Resource, u32)>,
+        base: crate::display_plane::Input<'_>,
+        over_input: Option<crate::display_plane::Input<'_>>,
         frame: u64,
     ) -> Option<bool> {
+        let (texture, state) = (base.texture, base.state);
+        // Two title handles may still name one native resource. Do not record
+        // two transitions from the same StateBefore or blend a plane over itself.
+        let over_input = over_input.filter(|p| p.texture != texture);
+        let overlay = over_input.map(|p| (p.texture, p.state));
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {
@@ -9468,18 +9514,21 @@ impl Host {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
-                    return self.try_present_planes(presenter, texture, state_u32, None, frame);
+                    return self.try_present_planes(presenter, base, None, frame);
                 }
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
-            if p.fsr {
+            if p.backend == PresentBackend::Fsr {
                 if !crate::streamline::fsr::resizing() {
                     return None;
                 }
             } else {
+                if p.backend == PresentBackend::Native && !self.native_present_retired() {
+                    return None;
+                }
                 crate::streamline::resizing();
             }
             // SAFETY: no back buffer is held; every submission was waited for.
@@ -9489,7 +9538,7 @@ impl Host {
             };
             if let Err(e) = resized {
                 tracing::warn!(error = %e, width, height, "swap chain not resized");
-                if !p.fsr {
+                if p.backend != PresentBackend::Fsr {
                     return None;
                 }
                 // A flip-model window can have only one chain. Retire the FFX
@@ -9506,7 +9555,7 @@ impl Host {
                     .plain_swap_chain(&factory, old.hwnd, &swap_desc(width, height, format))
                     .inspect_err(|e| tracing::warn!(error = %e, "native swap chain fallback failed"))
                     .ok()?;
-                old.fsr = false;
+                old.backend = PresentBackend::Native;
                 p = presenter.insert(old);
             }
             if p.format != format {
@@ -9527,7 +9576,7 @@ impl Host {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
-                    return self.try_present_planes(presenter, texture, state_u32, None, frame);
+                    return self.try_present_planes(presenter, base, None, frame);
                 }
             }
         }
@@ -9570,10 +9619,37 @@ impl Host {
                 None => &p.copy,
             };
             copy.reset();
-            copy.keep(texture);
+            base.record_entry(copy);
+            if let Some(overlay) = over_input.filter(|_| planes.is_some()) {
+                overlay.record_entry(copy);
+            }
             let list = &copy.list;
+            let compose_slot = slot.map_or(0, |i| i + 1);
+            let request = planes.filter(|_| p.backend == PresentBackend::Fsr).and_then(|(over, _, a, b)| {
+                crate::streamline::fsr::display::Input::new(
+                    self, texture, &back, over, [a, b], compose_slot,
+                )
+            });
+            // The standard composite must still be recordable if FSR declines.
+            // Reserve its descriptors before consuming this frame's inputs.
+            let request = request.filter(|_| {
+                p.composer.as_mut().is_some_and(|c| c.reserve_slot(self, compose_slot).is_ok())
+            });
+            let prepared_early = request.is_some();
+            let samples = request.and_then(|req| {
+                crate::streamline::fsr::before_present(
+                    &self.device,
+                    &p.swap_chain,
+                    copy,
+                    [width, height],
+                    format,
+                    (texture, state_u32),
+                    true,
+                    frame,
+                    Some(req),
+                )
+            });
             let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
-                copy.keep(over);
                 if let Some(composer) = p.composer.as_mut() {
                     let mut pre = Vec::with_capacity(3);
                     if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
@@ -9584,8 +9660,9 @@ impl Host {
                     }
                     pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
                     list.ResourceBarrier(&pre);
-                    let compose_slot = slot.map_or(0, |i| i + 1);
-                    if let Err(err) = composer.record(
+                    if let Some(pair) = &samples {
+                        pair.draw(self, copy, &back);
+                    } else if let Err(err) = composer.record(
                         self,
                         compose_slot,
                         list,
@@ -9596,7 +9673,7 @@ impl Host {
                         copy.close();
                         drop(back);
                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
-                        return self.try_present_planes(presenter, texture, state_u32, None, frame);
+                        return self.try_present_planes(presenter, base, None, frame);
                     }
                     static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !ONCE.swap(true, Ordering::Relaxed) {
@@ -9685,8 +9762,21 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
-            p.panel.draw(self, copy, &back, (width, height), format);
-            p.menu.draw(self, copy, &back, (width, height), format);
+            let single = [&back];
+            let both;
+            let paints = if let Some(pair) = &samples {
+                both = [&back, pair.ui()];
+                &both[..]
+            } else {
+                &single[..]
+            };
+            p.panel.draw(self, copy, paints, (width, height), format);
+            p.menu.draw(self, copy, paints, (width, height), format);
+            if let Some(pair) = &samples {
+                pair.finish_ink(list, &back);
+            }
+            #[cfg(all(test, feature = "diagnostics"))]
+            crate::streamline::fsr::display::native::observe_base(self, list, &back, frame);
             if composed {
                 list.ResourceBarrier(&[transition(
                     &back,
@@ -9705,18 +9795,19 @@ impl Host {
                 ));
                 list.ResourceBarrier(&post);
             }
-            if p.fsr {
+            if p.backend == PresentBackend::Fsr && !prepared_early {
                 // Last dispatch: the inputs are back in their title states and
                 // nothing after prepare needs the descriptor heaps it replaces.
                 crate::streamline::fsr::before_present(
                     &self.device,
                     &p.swap_chain,
-                    list,
+                    copy,
                     [width, height],
                     format,
                     (texture, state_u32),
                     composed && overlay.is_some(),
                     frame,
+                    None,
                 );
             }
             copy.close();
@@ -9762,7 +9853,7 @@ impl Host {
             if result != windows::Win32::Foundation::S_OK {
                 return None;
             }
-            if p.fsr {
+            if p.backend == PresentBackend::Fsr {
                 crate::streamline::fsr::presented(&p.swap_chain, frame);
             }
             showing.next("the frame meter");
@@ -9785,11 +9876,35 @@ impl Host {
     pub(crate) fn drop_presenter(&self) -> bool {
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         settle_now(WHY_SYNC);
-        if presenter.as_ref().is_some_and(|p| p.fsr) && !crate::streamline::fsr::drop_swap_chain() {
-            return false;
+        match presenter.as_ref().map(|p| p.backend) {
+            Some(PresentBackend::Fsr) if !crate::streamline::fsr::drop_swap_chain() => return false,
+            Some(PresentBackend::Native) if !self.native_present_retired() => return false,
+            _ => {}
         }
         *presenter = None;
         true
+    }
+
+    /// The host flight's Signal precedes DXGI Present. On this native chain
+    /// the flip itself is a later GPU user of the back buffer. At destruction
+    /// or ResizeBuffers only, fence *after* Present on its creation queue.
+    /// Keep the chain on any failure. No frame-pacing or guest signal change.
+    fn native_present_retired(&self) -> bool {
+        let retire = || -> windows::core::Result<()> {
+            // SAFETY: presenter lock excludes another Present/Resize; a null
+            // event is D3D12's synchronous fence wait. This private marker
+            // cannot advance the host/guest submission or publication frontier.
+            unsafe {
+                let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                self.queue.Signal(&fence, 1)?;
+                fence.SetEventOnCompletion(1, HANDLE::default())?;
+                if fence.GetCompletedValue() != 1 {
+                    return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "native Present not retired"));
+                }
+            }
+            Ok(())
+        };
+        retire().inspect_err(|e| tracing::warn!(%e, "retaining native swap chain")).is_ok()
     }
 
     fn plain_swap_chain(
@@ -9843,21 +9958,21 @@ impl Host {
                     }
                 }
             });
-            let (swap_chain, fsr) = if let Some(chain) = dlssg {
-                (chain, false)
+            let (swap_chain, backend) = if let Some(chain) = dlssg {
+                (chain, PresentBackend::Streamline)
             } else if crate::streamline::start_fsr_proxy()
                 && let Some(chain) = crate::streamline::fsr::swap_chain(&factory, &self.queue, hwnd, &desc)
             {
                 let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
-                (chain, true)
+                (chain, PresentBackend::Fsr)
             } else {
-                (self.plain_swap_chain(&factory, hwnd, &desc)?, false)
+                (self.plain_swap_chain(&factory, hwnd, &desc)?, PresentBackend::Native)
             };
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
-                fsr,
+                backend,
                 width,
                 height,
                 format,

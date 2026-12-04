@@ -1,4 +1,4 @@
-﻿//! Two presented planes as one image: the console's display puts the second
+//! Two presented planes as one image: the console's display puts the second
 //! (the interface) over the first (the scene), each scaled to the screen.
 //! The title presents so on Series S.
 
@@ -23,11 +23,12 @@ V vs(uint id : SV_VertexID) {
     v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return v;
 }
+float4 display(float4 s, float4 o) {
+    return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
+}
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
-    float4 s = scene.SampleLevel(smooth_, v.uv, 0);
-    float4 o = over.SampleLevel(smooth_, v.uv, 0);
-    return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
+    return display(scene.SampleLevel(smooth_, v.uv, 0), over.SampleLevel(smooth_, v.uv, 0));
 }
 "#;
 
@@ -42,14 +43,14 @@ unsafe impl Send for Composer {}
 // SAFETY: as above.
 unsafe impl Sync for Composer {}
 
-fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
+fn compile(source: &str, entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
     let mut code: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; the out pointer is
     // ours.
     unsafe {
         D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
+            source.as_ptr().cast(),
+            source.len(),
             s!("compose"),
             None,
             None,
@@ -66,9 +67,19 @@ fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
 
 impl Composer {
     pub(crate) fn new(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
+        Self::pipeline(host, format, SOURCE, s!("ps"), None, 1)
+    }
+    fn pipeline(
+        host: &Host,
+        format: DXGI_FORMAT,
+        pixel_source: &str,
+        pixel_entry: PCSTR,
+        blend: Option<D3D12_RENDER_TARGET_BLEND_DESC>,
+        targets: usize,
+    ) -> windows::core::Result<Self> {
         let (vs, ps) = (
-            compile(s!("vs"), s!("vs_5_1"))?,
-            compile(s!("ps"), s!("ps_5_1"))?,
+            compile(SOURCE, s!("vs"), s!("vs_5_1"))?,
+            compile(pixel_source, pixel_entry, s!("ps_5_1"))?,
         );
         // SAFETY: the blobs' own bytes, alive through the calls.
         unsafe {
@@ -112,14 +123,17 @@ impl Composer {
                     ..Default::default()
                 },
                 PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                NumRenderTargets: 1,
+                NumRenderTargets: targets as u32,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
                 },
                 ..Default::default()
             };
-            desc.RTVFormats[0] = format;
+            desc.RTVFormats[..targets].fill(format);
+            if let Some(b) = blend {
+                desc.BlendState.RenderTarget[0] = b;
+            }
             desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
                 D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
             let pso = device.CreateGraphicsPipelineState(&desc)?;
@@ -145,6 +159,51 @@ impl Composer {
         back: &ID3D12Resource,
         (width, height): (u32, u32),
     ) -> windows::core::Result<()> {
+        self.bind_pair(host, slot, planes)?;
+        self.draw_bound(host, slot, list, [back], (width, height));
+        Ok(())
+    }
+
+    /// Blend into the provider's *already interpolated* RT; no SRV pointing
+    /// to the destination. Source 1 carries coverage so alpha 1 in source 0
+    /// remains the final alpha, independently of the SDK output alpha.
+    pub(crate) fn on_destination(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
+        let shader = format!(
+            "{SOURCE}\nstruct Layers {{float4 ui:SV_Target0;float4 weight:SV_Target1;}}; [RootSignature(RS)] Layers paint(V v) {{float4 u=over.SampleLevel(smooth_,v.uv,0); Layers p;p.ui=float4(u.rgb,1);p.weight=float4(0,0,0,saturate(u.a));return p;}}"
+        );
+        let blend = D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: true.into(),
+            SrcBlend: D3D12_BLEND_ONE,
+            DestBlend: D3D12_BLEND_INV_SRC1_ALPHA,
+            BlendOp: D3D12_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D12_BLEND_ONE,
+            DestBlendAlpha: D3D12_BLEND_ZERO,
+            BlendOpAlpha: D3D12_BLEND_OP_ADD,
+            LogicOp: D3D12_LOGIC_OP_NOOP,
+            ..Default::default()
+        };
+        Self::pipeline(host, format, &shader, s!("paint"), Some(blend), 1)
+    }
+
+    pub(crate) fn attachments(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
+        let shader = format!(
+            "{SOURCE}\nstruct Planes{{float4 base:SV_Target0;float4 clean:SV_Target1;float4 ui:SV_Target2;}}; [RootSignature(RS)] Planes save(V v){{Planes p; p.clean=scene.SampleLevel(smooth_,v.uv,0);p.ui=over.SampleLevel(smooth_,v.uv,0);p.base=display(p.clean,p.ui);return p;}}"
+        );
+        Self::pipeline(host, format, &shader, s!("save"), None, 3)
+    }
+
+    pub(crate) fn bind_pair(
+        &mut self,
+        host: &Host,
+        slot: usize,
+        planes: [(&ID3D12Resource, DXGI_FORMAT); 2],
+    ) -> windows::core::Result<()> {
+        self.reserve_slot(host, slot)?;
+        self.set_pair(host, slot, planes);
+        Ok(())
+    }
+
+    pub(crate) fn reserve_slot(&mut self, host: &Host, slot: usize) -> windows::core::Result<()> {
         while self.views.len() <= slot {
             let heap = unsafe {
                 host.device
@@ -157,14 +216,14 @@ impl Composer {
             };
             self.views.push(heap);
         }
+        Ok(())
+    }
+    fn set_pair(&self, host: &Host, slot: usize, planes: [(&ID3D12Resource, DXGI_FORMAT); 2]) {
         let views = &self.views[slot];
         // SAFETY: an open list; the views are made in slots no frame in flight
         // reads; live textures.
         unsafe {
-            let (cpu, gpu) = (
-                views.GetCPUDescriptorHandleForHeapStart(),
-                views.GetGPUDescriptorHandleForHeapStart(),
-            );
+            let cpu = views.GetCPUDescriptorHandleForHeapStart();
             for (i, plane) in planes.iter().enumerate() {
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE {
                     ptr: cpu.ptr + (i * self.step as usize),
@@ -183,8 +242,23 @@ impl Composer {
                 host.device
                     .CreateShaderResourceView(Some(plane.0), Some(&desc), at);
             }
-            let rtv = host.rtv(Some(back), None);
-            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+        }
+    }
+
+    pub(crate) fn draw_bound<const N: usize>(
+        &self,
+        host: &Host,
+        slot: usize,
+        list: &ID3D12GraphicsCommandList,
+        backs: [&ID3D12Resource; N],
+        (width, height): (u32, u32),
+    ) {
+        // SAFETY: the caller holds the initialized pair of SRVs through execution.
+        unsafe {
+            let views = &self.views[slot];
+            let gpu = views.GetGPUDescriptorHandleForHeapStart();
+            let rtvs = backs.map(|r| host.rtv(Some(r), None));
+            list.OMSetRenderTargets(N as u32, Some(rtvs.as_ptr()), false, None);
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
@@ -206,7 +280,6 @@ impl Composer {
             }]);
             list.DrawInstanced(3, 1, 0, 0);
         }
-        Ok(())
     }
 }
 

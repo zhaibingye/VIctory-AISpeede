@@ -331,7 +331,7 @@ impl Panel {
         &mut self,
         host: &Host,
         list: &HostList,
-        back: &ID3D12Resource,
+        backs: &[&ID3D12Resource],
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
     ) {
@@ -382,11 +382,6 @@ impl Panel {
                     },
                 },
             };
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(back),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-            };
             let part = D3D12_BOX {
                 left: 0,
                 top: 0,
@@ -395,7 +390,7 @@ impl Panel {
                 bottom: h.min(height),
                 back: 1,
             };
-            list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&part));
+            super::paint_region(list, backs, &from, &part, (0, 0));
         }
         self.cost += began.elapsed();
     }

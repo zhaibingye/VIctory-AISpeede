@@ -301,10 +301,10 @@ enum Job {
     Run(usize, Vec<crate::list::Detached>, Vec<usize>),
     /// A signal of the queue's.
     Signal(usize, u64),
-    /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
+    /// Pinned planes; their entry states are resolved when this job runs.
     Present(
-        Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
-        Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
+        Option<crate::display_plane::Queued>,
+        Option<crate::display_plane::Queued>,
         super::Shown,
     ),
 }
@@ -377,9 +377,8 @@ impl Work for Job {
                 }
             }
             Job::Present(texture, overlay, shown) => {
-                if let Some((texture, state)) = texture {
-                    let over = overlay.as_ref().map(|(ov, ov_state)| (&ov.texture, *ov_state));
-                    super::show_planes(&texture.texture, state, over, shown);
+                if let Some(texture) = texture {
+                    super::show_planes(&texture, overlay.as_ref(), shown);
                 }
                 QUEUED.fetch_sub(1, Relaxed);
             }
@@ -597,12 +596,12 @@ pub(super) fn wait(this: This, fence: This, value: u64) {
     LANE.push_behind(this as usize, always, Job::Wait(fence as usize, value), || {});
 }
 
-/// A present on queue `this` of `texture`, in the state the lists recorded so
-/// far leave it in.
+/// Pin both allocations now. Only the presenting worker knows the state
+/// left by the lists actually submitted ahead of this job.
 pub(super) fn present(
     this: This,
-    texture: Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
-    overlay: Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
+    texture: Option<crate::display_plane::Queued>,
+    overlay: Option<crate::display_plane::Queued>,
     shown: super::Shown,
 ) {
     QUEUED.fetch_add(1, Relaxed);

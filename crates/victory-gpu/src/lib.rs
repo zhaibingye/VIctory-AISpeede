@@ -24,6 +24,8 @@ mod byte_ranges;
 mod capture;
 #[cfg(windows)]
 mod compose;
+#[cfg(windows)]
+mod display_plane;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;

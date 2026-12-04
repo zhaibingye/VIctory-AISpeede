@@ -229,6 +229,13 @@ impl Ffx {
             .any(|(id, name)| provider.matches(id, name))
     }
 
+    pub(super) fn interpolation_output(&self,mut proxy:Context)->Option<Resource>{
+        #[repr(C)] struct Output {header:Header, resource:*mut Resource}
+        let mut out=Resource::NONE;let mut q=Output{header:Header::new(0x0003_0004),resource:&mut out};
+        // Query only. Unlike requesting an interpolation *list*, this does not
+        // register commands or take ownership of the proxy's COM reference.
+        (unsafe{(self.query)(&mut proxy,&mut q.header)}==OK && !out.resource.is_null()).then_some(out)
+    }
     pub(super) fn active(&self, context: &mut Context, provider: Provider) -> bool {
         let mut actual = Actual {
             header: Header::new(GET_PROVIDER_VERSION),

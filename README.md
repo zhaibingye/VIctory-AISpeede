@@ -4,16 +4,16 @@ VIctory 是在 Windows 进程内运行 Xbox Series 游戏代码的兼容层：�
 
 ## 快速开始
 
-1. 打开 [beta.0.1.31 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.31-beta)，下载 Windows x64 的 ZIP 并解压。不要下载页面自动生成的 `Source code` 来当启动器。
+1. 打开 [beta.0.1.32 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.32-beta)，下载 Windows x64 的 ZIP 并解压。不要下载页面自动生成的 `Source code` 来当启动器。
 2. 准备自己合法持有的 Xbox Series 版游戏（本次测试的是 `v1.0.2.1`）。在解压目录打开 PowerShell，替换下面的游戏入口路径后运行：
 
    ```powershell
    .\victory.exe play "D:\你的游戏目录\game_scarlett_master.exe"
    ```
 
-3. 出现账户提示后按画面提示确认；提示按 Xbox 手柄 `A` 时，可按键盘 `Enter`。也可以把解压后的 `victory.exe`、`Play-VIctory.cmd` 和整个 `fidelityfx` 目录放在游戏入口旁，双击 `Play-VIctory.cmd`。见[本版说明及已知限制](docs/release-0.1.31.md)。
+3. 出现账户提示后按画面提示确认；提示按 Xbox 手柄 `A` 时，可按键盘 `Enter`。也可以把解压后的 `victory.exe`、`Play-VIctory.cmd` 和整个 `fidelityfx` 目录放在游戏入口旁，双击 `Play-VIctory.cmd`。见[本版说明及已知限制](docs/release-0.1.32.md)。
 
-**`.31` 默认 Series S、自动质量档超分、插帧关。** 用 F1 或 `--console series-x` 可选 Series X。与 `.30` 不同，`.31` 默认关原 Xbox BVH，启用间接光与反射估算，并始终保留修复后的水体体积光照。估算不等价于原版 BVH；可在 F1 手动开 BVH，已有明确偏好继续生效。详见[主线状态](docs/main-status.md#现在会怎样启动)。
+**`.32` 沿用默认 Series S、自动质量档超分、插帧关。** 本版修正平面呈现、FSR 生成图的半透明 UI 合成以及普通交换链退役，不以此宣称整帧提速。 用 F1 或 `--console series-x` 可选 Series X。与 `.30` 不同，`.31` 默认关原 Xbox BVH，启用间接光与反射估算，并始终保留修复后的水体体积光照。估算不等价于原版 BVH；可在 F1 手动开 BVH，已有明确偏好继续生效。详见[主线状态](docs/main-status.md#现在会怎样启动)。
 
 **超分和帧生成独立选择。** 超分替代游戏把内部渲染分辨率重建到输出分辨率的那一次调用，不再放大最终画面。`--upscaler auto|dlss|fsr|off` 可指定超分后端；要插帧，使用 `--framegen 2 --fg-type auto|dlss|fsr`（示例只选一个后端）。自动优先用实际渲染卡支持的 DLSS 功能，不支持就分别尝试 FSR；例如 RTX 3060 Laptop 可用 DLSS 超分搭配 FSR 2× 帧生成。生成帧不是游戏多渲染了一帧，二者的帧率分别统计。
 

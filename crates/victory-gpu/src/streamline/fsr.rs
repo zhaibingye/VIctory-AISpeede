@@ -24,6 +24,7 @@ mod abi;
 #[path = "fsr_loader.rs"]
 mod loader;
 use abi::*;
+pub(crate) mod display;
 use loader::{Ffx, GENERATOR, PROXY};
 
 static API: OnceLock<Ffx> = OnceLock::new();
@@ -113,12 +114,22 @@ impl Key {
 }
 struct Callback {
     context: Context,
-    armed: AtomicU64,
+    armed: Mutex<Option<Armed>>,
     generated: AtomicU64,
+    // OF/FI history describes either a complete display surface or captured scene samples.
+    last_samples: std::sync::atomic::AtomicU8,
+}
+
+// Take the authorization and its images together; a stale callback cannot
+// consume another frame's data or turn a sampled frame into ordinary FG.
+struct Armed {
+    id: u64,
+    display: Option<display::Frame>,
 }
 
 struct Generator {
     key: Key,
+    samples: OnceLock<Option<std::sync::Arc<display::Storage>>>,
     callback: Box<Callback>, // stable until *after* disable + both queue drains
 }
 
@@ -202,7 +213,7 @@ impl Live {
     fn disarm(&self) {
         LAST_DOUBLE.store(false, Release);
         if let Some(g) = &self.generator {
-            g.callback.armed.store(0, Release);
+            super::lock(&g.callback.armed).take();
         }
     }
 }
@@ -368,10 +379,12 @@ fn create_generator(api: &Ffx, device: &ID3D12Device, key: Key) -> Option<Genera
     );
     Some(Generator {
         key,
+        samples: OnceLock::new(),
         callback: Box::new(Callback {
             context,
-            armed: AtomicU64::new(0),
+            armed: Mutex::new(None),
             generated: AtomicU64::new(0),
+            last_samples: Default::default(),
         }),
     })
 }
@@ -391,22 +404,32 @@ unsafe extern "C" fn generate(params: *mut Generate, user: *mut c_void) -> u32 {
         || p.list.is_null()
         || p.outputs[0].resource.is_null()
         || p.color.resource.is_null()
-        || slot
-            .armed
-            .compare_exchange(p.id, 0, AcqRel, Acquire)
-            .is_err()
     {
         p.count = 0;
         return 6;
     }
+    let Some(armed) = super::lock(&slot.armed).take_if(|armed| armed.id == p.id) else {
+        p.count = 0;
+        return 6;
+    };
     let Some(api) = API.get() else {
         p.count = 0;
         return 1;
     };
     let mut ctx = slot.context;
     // SAFETY: exactly one output, matching prepared/configured frame ID, live provider/command list.
-    let code = unsafe { (api.dispatch)(&mut ctx, &p.header) };
+    let frame = armed.display;
+    let mode = if frame.is_some() { 2 } else { 1 };
+    let reset = p.reset;
+    p.reset |= slot.last_samples.load(Acquire) != mode;
+    let code = if let Some(frame) = frame {
+        frame.dispatch(api, &mut ctx, p)
+    } else {
+        unsafe { (api.dispatch)(&mut ctx, std::ptr::from_mut(p).cast()) }
+    };
+    p.reset = reset;
     if code == OK && p.count == 1 {
+        slot.last_samples.store(mode, Release);
         slot.generated.store(p.id, Release);
         once!(
             info,
@@ -417,10 +440,16 @@ unsafe extern "C" fn generate(params: *mut Generate, user: *mut c_void) -> u32 {
     } else {
         // The pinned swapchain checks numGeneratedFrames even on a callback error.
         p.count = 0;
+        slot.last_samples.store(0, Release);
         once!(warn, code, "FSR3 generation dispatch failed");
         if code == OK { 1 } else { code }
     }
 }
+
+// Successful native configuration only; a fixture checks which optional
+// resource was accepted, independently of prepare and Present success.
+#[cfg(all(test, feature = "diagnostics"))]
+pub(super) static TEST_HUD_CONFIG: Mutex<Option<(u64, usize)>> = Mutex::new(None);
 
 fn configure(api: &Ffx, g: &Generator, live: &Live, on: bool, hudless: Resource) -> bool {
     let size = g.key.display;
@@ -451,6 +480,11 @@ fn configure(api: &Ffx, g: &Generator, live: &Live, on: bool, hudless: Resource)
     let mut ctx = g.callback.context;
     // SAFETY: the callback owns a stable address until disable/drain; inputs pinned.
     let code = unsafe { (api.configure)(&mut ctx, &config.header) };
+    #[cfg(all(test, feature = "diagnostics"))]
+    if code == OK && on {
+        *super::lock(&TEST_HUD_CONFIG) =
+            Some((config.frame_id, config.hudless_color.resource as usize));
+    }
     if code != OK {
         once!(warn, code, "FSR3 configuration failed");
     }
@@ -488,6 +522,8 @@ fn retire(api: &Ffx, live: &mut Live) -> bool {
     {
         return false;
     }
+    #[cfg(all(test, feature = "diagnostics"))]
+    display::study::drained(&live.fence);
     live.generator = None;
     live.refused = None;
     live.pending.clear();
@@ -576,13 +612,14 @@ fn prepare(
     api: &Ffx,
     g: &Generator,
     id: u64,
-    list: &ID3D12GraphicsCommandList,
+    recording: &crate::host::HostList,
     inputs: &super::Inputs,
     depth: Resource,
     motion: Resource,
 ) -> bool {
     let c = inputs.camera;
     let Some(meters) = meter_scale(inputs.meters) else { return false };
+    let list = &recording.list;
     let p = PrepareV2 {
         header: Header::new(DISPATCH_PREPARE_V2),
         frame_id: id,
@@ -610,6 +647,17 @@ fn prepare(
         camera_right: [1., 0., 0.],
         camera_forward: [0., 0., 1.],
     };
+    // Host-owned depth and motion have the same recording/submission gap as
+    // the display planes. Declare the SDK's entry/exit on the actual list.
+    // If a plane already declared this allocation, restore its recorded state.
+    let entry = |owner: &super::Source, state| match owner {
+        super::Source::Host(copy) => recording.transition_copy(copy, state),
+        super::Source::Fixed(_, _) => None,
+    };
+    let previous = [
+        entry(&inputs.owners[0], inputs.depth.1),
+        entry(&inputs.owners[1], inputs.motion.1),
+    ];
     barrier(list, &inputs.depth, false);
     barrier(list, &inputs.motion, false);
     let mut ctx = g.callback.context;
@@ -617,6 +665,11 @@ fn prepare(
     let code = unsafe { (api.dispatch)(&mut ctx, &p.header) };
     barrier(list, &inputs.motion, true);
     barrier(list, &inputs.depth, true);
+    for (owner, previous) in inputs.owners.iter().zip(previous).rev() {
+        if let (super::Source::Host(copy), Some(state)) = (owner, previous) {
+            recording.transition_copy(copy, state);
+        }
+    }
     if code == OK {
         PREPARES.fetch_add(1, Relaxed);
         once!(info, fsr_prepare_id = id, "FSR3 prepare dispatch succeeded");
@@ -631,25 +684,24 @@ fn prepare(
 pub(crate) fn before_present(
     device: &ID3D12Device,
     chain: &IDXGISwapChain3,
-    list: &ID3D12GraphicsCommandList,
+    list: &crate::host::HostList,
     size: [u32; 2],
     format: DXGI_FORMAT,
     base: (&ID3D12Resource, u32),
     two_planes: bool,
     title_frame: u64,
-) {
+    display: Option<display::Input<'_>>,
+) -> Option<display::Frame> {
     if !live_swap_chain() {
-        return;
+        return None;
     }
-    let Some(api) = API.get() else {
-        return;
-    };
+    let api = API.get()?;
     let mut guard = live();
     let Some(live) = guard
         .as_mut()
         .filter(|s| s.chain.as_raw() == chain.as_raw())
     else {
-        return;
+        return None;
     };
     let previous_ok = LAST_DOUBLE.load(Acquire);
     live.disarm();
@@ -681,7 +733,7 @@ pub(crate) fn before_present(
     if live.blocked || !live.submit_pins() {
         live.blocked = true;
         once!(warn, "FSR3 disabled: prior work could not be retired");
-        return;
+        return None;
     }
     live.id += 1;
     let hud = hud.and_then(|(t, s)| {
@@ -736,7 +788,7 @@ pub(crate) fn before_present(
             flags: flags(&i.camera, format),
         };
         if live.generator.as_ref().is_some_and(|g| !g.key.covers(key)) && !retire(api, live) {
-            return;
+            return None;
         }
         if live.generator.is_none() && live.refused != Some(key) {
             live.generator = create_generator(api, device, key);
@@ -748,27 +800,34 @@ pub(crate) fn before_present(
             prepared = prepare(api, g, live.id, list, i, depth, motion);
         }
     }
-    let Some(g) = &live.generator else {
-        return;
-    };
-    if prepared && let Some((t, _)) = hud {
-        live.pending.push(super::Source::Fixed(t, 0));
-    }
-    if configure(
-        api,
-        g,
-        live,
-        prepared,
-        if prepared { hud_res } else { Resource::NONE },
-    ) {
-        if prepared {
-            g.callback.armed.store(live.id, Release);
+    let g = live.generator.as_ref()?;
+    let samples = display
+        .as_ref()
+        .filter(|_| prepared && !hud_res.resource.is_null())
+        .and_then(|input| display::Frame::admit(api, live, g, base.0, input));
+    let sdk_hud = if prepared && samples.is_none() {
+        if let Some((t, _)) = hud {
+            live.pending.push(super::Source::Fixed(t, 0));
         }
-    } else if !configure(api, g, live, false, Resource::NONE) {
+        hud_res
+    } else {
+        Resource::NONE
+    };
+    if configure(api, g, live, prepared, sdk_hud) {
+        if prepared {
+            *super::lock(&g.callback.armed) = Some(Armed {
+                id: live.id,
+                display: samples.clone(),
+            });
+        }
+        return samples;
+    }
+    if !configure(api, g, live, false, Resource::NONE) {
         // An old configuration may still be installed. Its callback is disarmed,
         // returns zero outputs, and both contexts stay alive until a verified drain.
         live.blocked = true;
     }
+    None
 }
 
 /// Call ONLY for DXGI S_OK, not just SUCCEEDED (which includes occlusion).
@@ -790,6 +849,8 @@ pub(crate) fn presented(chain: &IDXGISwapChain3, frame: u64) {
     }
     let confirmed = generated && !live.blocked;
     LAST_DOUBLE.store(confirmed, Release);
+    #[cfg(all(test, feature = "diagnostics"))]
+    display::study::presented(live, confirmed);
     if confirmed {
         CONFIRMED.fetch_add(1, Relaxed);
         once!(
@@ -823,8 +884,9 @@ mod tests {
     fn stale_or_multi_output_callback_is_not_dispatched() {
         let slot = Callback {
             context: null_mut(),
-            armed: AtomicU64::new(7),
+            armed: Mutex::new(Some(Armed { id: 7, display: None })),
             generated: AtomicU64::new(0),
+            last_samples: Default::default(),
         };
         // Zero is valid for all fields of the C descriptor, including pointers and bool.
         let mut p: Generate = unsafe { std::mem::zeroed() };
@@ -836,13 +898,13 @@ mod tests {
             p.id = id;
             p.count = count;
             // The intentionally invalid list must never be passed to the SDK.
-            assert_ne!(
+            assert_eq!(
                 unsafe { generate(&mut p, (&raw const slot).cast_mut().cast()) },
-                OK
+                6
             );
             assert_eq!(p.count, 0);
             assert_eq!(slot.generated.load(Acquire), 0);
-            assert_eq!(slot.armed.load(Acquire), 7);
+            assert_eq!(super::super::lock(&slot.armed).as_ref().map(|v| v.id), Some(7));
         }
     }
 
