@@ -4,7 +4,14 @@
 
 源码、构建与真游戏验收的区别见[主线状态](main-status.md)。本地交付另记，不作为公开下载入口。
 
-## 当前下载：beta.0.1.34
+## 当前下载：beta.0.1.35
+
+- [GitHub 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.35-beta) · [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.35-beta/Victory-AISpeed-XSS-beta.0.1.35-windows-x64.zip) · [ZIP 校验文件](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.35-beta/SHA256SUMS.txt)。
+- **源码标签** `v0.1.35-beta` → `eedfb7c01584b8a3561a93bd0ffce9ce1cfb7f67`。随包 EXE 构建于 `4b4ecc5ff6dfd71f3c8ea225c7ef605cf9f676ae`；至标签只有文档改动。打包校验 17 项白名单，并从公开链接下载两件附件，确认与本地包完全一致。
+- **ZIP SHA-256** `dcca0856959ee16125261607d4fd10088fbbfad54460bb67eb6ef3deaaa0d632`；**EXE SHA-256** `25565b224e97b014bbd883e12c90533cd3bdab6f6e10c138a2467e1388473efb`。
+- 修复宿舍蓝门的几何拉伸，沿用已实机验收的普通 EXE，发布时未重跑游戏。默认不变，保留旧版附件。见[使用及验证范围](release-0.1.35.md)。
+
+## 上一预发布：beta.0.1.34
 
 - [GitHub 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.34-beta) · [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.34-beta/Victory-AISpeed-XSS-beta.0.1.34-windows-x64.zip) · [ZIP 校验文件](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.34-beta/SHA256SUMS.txt)。
 - **源码标签** `v0.1.34-beta` → `62b530094147d519a83a2f61c3c1dca59d358c7d`。从公开链接回下载两件附件，确认 ZIP、17 项白名单和包内实测 EXE 一致。
