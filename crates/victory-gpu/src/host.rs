@@ -2865,6 +2865,36 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     blocked_by(&written, runs, true)
 }
 
+/// Before taking a buffer's CPU view, publish any pending writes made
+/// through *another* backing of its physical pages. A write through the
+/// other address isn't in this copy's pending set: merging under its own
+/// writes cannot order these two replicas. The usual refresh then takes
+/// the other view's publication, before issuing the later GPU work.
+fn wait_buffer_aliases(runs: &[&HostList]) {
+    if line().written.is_empty() { return; }
+    let mut reads = Vec::new();
+    for list in runs {
+        reads.extend(list.deferred().copies.iter().filter_map(|step| match step {
+            Step::Refresh(_,at,len) if *len!=0 => Some((*at,*at+*len)),
+            _ => None,
+        }));
+    }
+    join_ranges(&mut reads,std::iter::empty());
+    loop {
+        let writes=line().written.clone();
+        if writes.is_empty() { return; }
+        let mapping=crate::watch::changes();
+        let mut need=crate::inplace::alias_dependencies(&writes,&reads);
+        if !need.is_empty() {
+            join_ranges(&mut need,std::iter::empty());
+            relay_wait(WHY_READ,|line| !need.iter().any(|&(from,to)|touches(&line.written,from,to)));
+        }
+        // Never hold a mapping lock while landing. If views changed during
+        // the hand-off, recompute against the remaining flights.
+        if crate::watch::changes()==mapping { return; }
+    }
+}
+
 /// Diagnostics: what waited for flights, why a refresh could not merge
 /// under writes, and the range containing the blocked read.
 #[cfg(feature = "diagnostics")]
@@ -5585,6 +5615,7 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
+        if late { wait_buffer_aliases(runs); }
         ahead.part(12);
         // Start the descriptor heap refresh after any flight publication.
         let heaps_synced = crate::descriptor::begin_sync_heaps();

@@ -167,6 +167,60 @@ struct Views {
     whole: Vec<(usize, usize)>,
 }
 
+/// Which pending writes must land before reading a different virtual view
+/// of the same physical bytes. Input ranges are half-open, sorted and joined.
+/// Names from the same view do not enter this dependency: a refresh can
+/// merge CPU changes under that copy's own GPU writes without a hand-off.
+pub(crate) fn alias_dependencies(written: &[(usize, usize)], reads: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    if written.is_empty() || reads.is_empty() { return Vec::new(); }
+    alias_dependencies_in(&views(),written,reads)
+}
+
+fn alias_dependencies_in(v: &Views, written: &[(usize, usize)], reads: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if v.pages_twice == 0 { return out; }
+    for &(lo,hi) in written {
+        let first = v.views.range(..=lo).next_back().map_or(lo, |(&a,_)|a);
+        for (&base,&(len,section,offset)) in v.views.range(first..hi) {
+            let begin = lo.max(base);
+            let end = hi.min(base+len);
+            if begin>=end { continue; }
+            let first = (begin-base)/K64*K64;
+            let last = (end-1-base)/K64*K64;
+            for (&(_,physical),aliases) in v.pages.range((section,offset+first as u64)..=(section,offset+last as u64)) {
+                if aliases.len()<2 { continue; }
+                let writer=base+(physical-offset) as usize;
+                let a=begin.max(writer)-writer;
+                let b=end.min(writer+K64)-writer;
+                for &other in aliases {
+                    if other==writer { continue; }
+                    let from=other+a;
+                    let to=other+b;
+                    let i=reads.partition_point(|r|r.1<=from);
+                    for &(start,stop) in reads[i..].iter().take_while(|r|r.0<to) {
+                        out.push((writer+(from.max(start)-other),writer+(to.min(stop)-other)));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn alias_dependencies_require_overlap_through_another_view() {
+    let p=K64;
+    let v=Views {
+        views:BTreeMap::from([(2*p,(2*p,7,0)),(11*p,(p,7,p as u64)),(13*p,(p,8,p as u64))]),
+        pages:BTreeMap::from([((7,0),vec![2*p]),((7,p as u64), vec![3*p,11*p]),((8,p as u64),vec![13*p])]),
+        pages_twice:1,sections:vec![],whole:vec![],
+    };
+    let writes=[(3*p-4,3*p+32)];
+    assert_eq!(alias_dependencies_in(&v,&writes,&[(11*p+20,11*p+40)]),[(3*p+20,3*p+32)]);
+    assert!(alias_dependencies_in(&v,&writes,&[(3*p,3*p+9),(11*p+32,11*p+36),(13*p,13*p+8)]).is_empty());
+}
+
 /// Read by many threads at once (write faults, landings), changed when the
 /// runtime maps or unmaps.
 static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
