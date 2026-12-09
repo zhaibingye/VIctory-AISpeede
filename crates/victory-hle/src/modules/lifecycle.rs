@@ -354,18 +354,39 @@ fn hook(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
-    // SAFETY: a window this thread just created. The title's procedure is
-    // stored before ours can run.
+    // SAFETY: this thread just created the window and owns its procedure.
+    if !unsafe { install_window_proc(hwnd) } {
+        return;
+    }
+    // SAFETY: querying the same live window.
+    if unsafe { wm::GetParent(hwnd) }.is_null() {
+        fullscreen(hwnd);
+        english_input();
+        capture_mouse(hwnd, true);
+    }
+}
+
+/// Publish the predecessor and install the next procedure as one operation.
+///
+/// SAFETY: call only on the thread that owns this live title window.
+unsafe fn install_window_proc(hwnd: HWND) -> bool {
+    let ours = window_proc as *const () as isize;
+    // SAFETY: the owning thread serializes install and destruction. A
+    // live predecessor must be nonzero, also the success return of Set.
     unsafe {
-        let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
-        wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
-        wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
-        if wm::GetParent(hwnd).is_null() {
-            fullscreen(hwnd);
-            english_input();
-            capture_mouse(hwnd, true);
+        let previous = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
+        if previous == 0 || previous == ours {
+            return false;
+        }
+        if wm::SetPropW(hwnd, TITLE_PROC, previous as *mut c_void) == 0 {
+            return false;
+        }
+        if wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, ours) == 0 {
+            wm::RemovePropW(hwnd, TITLE_PROC);
+            return false;
         }
     }
+    true
 }
 
 extern "system" fn window_proc(
@@ -402,14 +423,18 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
-    // SAFETY: the procedure `hook` stored, called the way the system would.
+    // SAFETY: install_window_proc publishes the predecessor before we can
+    // run, and only this owning window thread consumes it.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
+        let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
+        let result = wm::CallWindowProcW(title, hwnd, message, wparam, lparam);
         if message == wm::WM_NCDESTROY {
+            // The predecessor can send nested messages during destruction.
+            // Keep its binding live through the end of that invocation.
             wm::RemovePropW(hwnd, TITLE_PROC);
         }
-        let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
-        wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
+        result
     }
 }
 
@@ -701,6 +726,10 @@ mod tests {
         // SAFETY: our window; the buffer holds 16 characters.
         unsafe {
             assert_eq!(wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32 & wm::WS_POPUP != 0, enabled("VICTORY_FULLSCREEN"));
+            let title = wm::GetPropW(hwnd, TITLE_PROC);
+            assert!(!title.is_null());
+            assert!(!install_window_proc(hwnd));
+            assert_eq!(wm::GetPropW(hwnd, TITLE_PROC), title);
             wm::SetWindowTextW(hwnd, w!("after"));
             let n = wm::GetWindowTextW(hwnd, text.as_mut_ptr(), 16);
             assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "after");
@@ -722,9 +751,18 @@ mod tests {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        const NESTED: u32 = wm::WM_APP + 17;
+        const ANSWER: LRESULT = 41;
         if message == wm::WM_SYSCOMMAND {
             COMMANDS.with(|c| c.borrow_mut().push(wparam & 0xFFF0));
             return 0;
+        }
+        if message == NESTED {
+            return ANSWER;
+        }
+        if message == wm::WM_NCDESTROY {
+            // SAFETY: the test still owns the HWND during final destruction.
+            assert_eq!(unsafe { wm::SendMessageW(hwnd, NESTED, 0, 0) }, ANSWER);
         }
         // SAFETY: the system's default procedure, called as the system would.
         unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }
@@ -749,11 +787,9 @@ mod tests {
         );
         assert!(!hwnd.is_null());
         // SAFETY: our window, owned by this thread, so each message is
-        // handled before SendMessageW returns. `recording` stands in for the
-        // title's procedure and the original is put back before the window
-        // is destroyed.
+        // handled before SendMessageW returns. `recording` stands in for
+        // the predecessor, including one message reentrant to destruction.
         unsafe {
-            let title = wm::GetPropW(hwnd, TITLE_PROC);
             wm::SetPropW(hwnd, TITLE_PROC, recording as *const () as *mut c_void);
             let command = |c: u32, key: u8| {
                 wm::SendMessageW(hwnd, wm::WM_SYSCOMMAND, c as usize, LPARAM::from(key))
@@ -762,7 +798,6 @@ mod tests {
             command(wm::SC_KEYMENU, b' '); // Alt+Space
             command(wm::SC_KEYMENU | 1, 0); // the low bits are the system's
             command(wm::SC_MINIMIZE, 0);
-            wm::SetPropW(hwnd, TITLE_PROC, title);
             wm::DestroyWindow(hwnd);
         }
         let seen = COMMANDS.with(|c| c.borrow().clone());
