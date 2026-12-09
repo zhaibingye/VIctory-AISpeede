@@ -383,9 +383,13 @@ extern "system" fn window_proc(
         wm::WM_SETFOCUS | wm::WM_MOVE | wm::WM_SIZE => capture_mouse(hwnd, true),
         _ => {}
     }
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+    // The close button and Alt+F4 send SC_CLOSE, but a host may send
+    // WM_CLOSE directly. An Xbox title needs the same suspend sequence
+    // for both; closing a child or owned dialog is not closing the title.
+    if title_close_message(message, wparam)
+        // SAFETY: queries the owner chain of the window receiving this message.
+        && unsafe { wm::GetAncestor(hwnd, wm::GA_ROOTOWNER) } == hwnd
+    {
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
@@ -407,6 +411,11 @@ extern "system" fn window_proc(
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
     }
+}
+
+fn title_close_message(message: u32, wparam: WPARAM) -> bool {
+    message == wm::WM_CLOSE
+        || (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize)
 }
 
 /// Suspends the title as the console does when it ends it, runs `then`
@@ -617,6 +626,57 @@ mod tests {
         ] {
             assert_eq!(parse_window_limit(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn native_close_suspends_the_title_not_an_owned_window() {
+        const CHILD: &str = "VICTORY_NATIVE_CLOSE_TEST_CHILD";
+        const TEST: &str =
+            "modules::lifecycle::tests::native_close_suspends_the_title_not_an_owned_window";
+        if std::env::var_os(CHILD).is_some() {
+            extern "system" fn suspend(_: u8, _: *mut c_void) {
+                eprintln!("native close reached suspend");
+            }
+            let null = std::ptr::null_mut();
+            let window = |owner| {
+                let hwnd = CreateWindowExW(
+                    0, w!("STATIC"), w!("test"), wm::WS_POPUP, 0, 0, 1, 1,
+                    owner, null, null, std::ptr::null(),
+                );
+                assert!(!hwnd.is_null());
+                hwnd
+            };
+            let root = window(null);
+            let owned = window(root);
+            let mut registered = 0;
+            assert_eq!(
+                RegisterAppStateChangeNotification(Some(suspend), null, &mut registered),
+                0,
+            );
+            // SAFETY: this thread created both windows. Owned close must
+            // be left to the window procedure, not end the process.
+            unsafe {
+                wm::SendMessageW(owned, wm::WM_CLOSE, 0, 0);
+                assert_ne!(wm::IsWindow(root), 0);
+                assert_eq!(wm::IsWindow(owned), 0);
+                eprintln!("owned window closed without exit");
+                wm::SendMessageW(root, wm::WM_CLOSE, 0, 0);
+            }
+            std::thread::park_timeout(Duration::from_secs(3));
+            panic!("title close did not end its own test process");
+        }
+        assert!(title_close_message(wm::WM_SYSCOMMAND, (wm::SC_CLOSE | 1) as usize));
+        assert!(!title_close_message(wm::WM_SYSCOMMAND, wm::SC_MINIMIZE as usize));
+        assert!(!title_close_message(wm::WM_DESTROY, 0));
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(stderr.contains("owned window closed without exit"), "{stderr}");
+        assert!(stderr.contains("native close reached suspend"), "{stderr}");
     }
 
     #[test]
