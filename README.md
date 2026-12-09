@@ -4,16 +4,16 @@ VIctory 是在 Windows 进程内运行 Xbox Series 游戏代码的兼容层：�
 
 ## 快速开始
 
-1. 打开 [beta.0.1.35 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.35-beta)，下载 Windows x64 的 ZIP 并完整解压。不要下载页面自动生成的 `Source code` 来当启动器。
+1. 打开 [beta.0.1.38 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.38-beta)，下载 Windows x64 的 ZIP 并完整解压。不要下载页面自动生成的 `Source code` 来当启动器。
 2. 准备自己合法持有的 Xbox Series 版游戏（本次测试的是 `v1.0.2.1`）。在解压目录打开 PowerShell，替换下面的游戏入口路径后运行：
 
    ```powershell
    .\victory.exe play "D:\你的游戏目录\game_scarlett_master.exe"
    ```
 
-3. 出现账户提示后按画面提示确认；提示按 Xbox 手柄 `A` 时，可按键盘 `Enter`。也可以把解压后的 `victory.exe`、`Play-VIctory.cmd`、`D3D12\` 和 `fidelityfx\` 一并放在游戏入口旁，再双击 `Play-VIctory.cmd`。见[本版说明及已知限制](docs/release-0.1.35.md)。
+3. 出现账户提示后按画面提示确认；提示按 Xbox 手柄 `A` 时，可按键盘 `Enter`。也可以把解压后的 `victory.exe`、`Play-VIctory.cmd`、`D3D12\` 和 `fidelityfx\` 一并放在游戏入口旁，再双击 `Play-VIctory.cmd`。见[本版说明及已知限制](docs/release-0.1.38.md)。
 
-**`.35` 修复宿舍蓝门／警卫场景里贯穿人物和墙的几何拉伸。** 警卫前臂彩格仍是独立的已知问题。
+**`.38` 修复直接关闭窗口没有挂起并退出游戏的问题。** 保留 `.35` 的宿舍蓝门几何拉伸修复；警卫前臂彩格仍是独立的已知问题。
 
 **在没有已保存的 F1 设置时，默认 Series S、自动质量档超分、关闭插帧和原 Xbox BVH。** 未请求 BVH 时使用间接光与反射估算，不等价于原版 BVH；修复后的水体体积光照不依赖此开关。已有 F1 选择继续生效，可手动开 BVH，也可用 F1 或 `--console series-x` 选 Series X。
 
@@ -21,7 +21,7 @@ VIctory 是在 Windows 进程内运行 Xbox Series 游戏代码的兼容层：�
 
 **着色器可以手动预编译。** 用 `.\victory.exe shaders "D:\你的游戏目录"` 提前转译扫描到的着色器。正常启动按需使用缓存，不会进行全量预编译。见[着色器和管线预热](docs/shader-cache.md)。
 
-**本版随包部署 [DirectX 12 Agility SDK 1.620.2](docs/agility-sdk.md)，并显示 DLSS 下载进度。** 用 `.\victory.exe d3d12-check` 核对运行库和 Shader Model。微软运行库不适用 VIctory 的 GPL，使用前须同意包内微软许可。[ZIP 校验值及验证范围](docs/releases.md#当前下载beta0135)。
+**本版随包部署 [DirectX 12 Agility SDK 1.620.2](docs/agility-sdk.md)，并显示 DLSS 下载进度。** 用 `.\victory.exe d3d12-check` 核对运行库和 Shader Model。微软运行库不适用 VIctory 的 GPL，使用前须同意包内微软许可。[ZIP 校验值及验证范围](docs/releases.md#当前下载beta0138)。
 
 **F1 设置菜单默认简体中文。** 在首行“语言 / Language”用左右键即时切换到 English；选择“保存设置供下次启动使用”即可记住选择。这只影响 F1 界面，不改变游戏语言或输入法。
 

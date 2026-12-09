@@ -4,7 +4,14 @@
 
 源码、构建与真游戏验收的区别见[主线状态](main-status.md)。本地交付另记，不作为公开下载入口。
 
-## 当前下载：beta.0.1.35
+## 当前下载：beta.0.1.38
+
+- [GitHub 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.38-beta) · [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.38-beta/Victory-AISpeed-XSS-beta.0.1.38-windows-x64.zip) · [ZIP 校验文件](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.38-beta/SHA256SUMS.txt)。
+- **源码标签** `v0.1.38-beta` → `92557e90a6b0ecf604987cf02ab1c225b6a39939`。随包 EXE 构建于 `2e604b154fa13828646c9e3120a06ead65e924ed`，至标签只有发行文档改动。匿名回下载两件附件，确认 17 个 ZIP 成员和包内实测 EXE 一致。
+- **ZIP SHA-256** `b08fa64949c0fcd5491fb9b7b7d41d6e685158d59960f46e618a9bb45b798f6a`；**EXE SHA-256** `f7443fa77d0370ce7e18369385006cdf87b753e4061ffb994a903f91589c5139`。
+- 修复正常窗口关闭及窗口过程的生命周期，不改变渲染和默认配置。和公开 .35 的本机同窗暖对照未测到基础帧回退，不作为提速或所有场景通过的证明。见[本版验证范围](release-0.1.38.md#验证范围)。
+
+## 上一预发布：beta.0.1.35
 
 - [GitHub 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.35-beta) · [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.35-beta/Victory-AISpeed-XSS-beta.0.1.35-windows-x64.zip) · [ZIP 校验文件](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.35-beta/SHA256SUMS.txt)。
 - **源码标签** `v0.1.35-beta` → `eedfb7c01584b8a3561a93bd0ffce9ce1cfb7f67`。随包 EXE 构建于 `4b4ecc5ff6dfd71f3c8ea225c7ef605cf9f676ae`；至标签只有文档改动。打包校验 17 项白名单，并从公开链接下载两件附件，确认与本地包完全一致。
