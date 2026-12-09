@@ -1,6 +1,6 @@
 # Xbox Series 游戏如何在 Windows 上运行
 
-启动、加载和缓冲部分依据 `93919bfe` 的生产代码；下文的呈现路径更新至 `v0.1.32-beta@7a3e5b82`。这里说明代码如何工作；哪些路径在游戏里跑过，另见[主线状态](main-status.md)。
+这里解释模块边界和数据怎样流动，不证明某个版本已通过实机。启动、加载和缓冲部分主要依据 `93919bfe`，呈现说明主要依据 `v0.1.32-beta@7a3e5b82`；较新的发布行为、验证范围和限制见[主线状态](main-status.md)与[代码审计](main-code-audit.md)。
 
 **VIctory 是同进程兼容层，不是整机 Xbox 虚拟机，也不把整款游戏重编译成 PC 版本。** CPU 原生执行游戏 x86-64 代码；平台调用由项目的高层兼容实现、获准的宿主 API 或游戏 DLL 接手；Xbox 的 D3D12.X 语义由宿主 D3D12 重建，GFX10 着色器转成 PC DXIL。
 
@@ -49,4 +49,4 @@ F1 只保存设置并提出请求；[`lifecycle`](../crates/victory-hle/src/modu
 - **何时能释放？** `Present == S_OK` 不是 GPU 完成通知。普通 DXGI 交换链销毁或调整尺寸前，`Host::native_present_retired` 在最后一次 `Present` **之后**发出并核对同队列 Fence；不能用呈现之前的提交 Fence 代替。此等待不在逐帧路径。FSR 代理继续走自己的退役流程。
 - [`streamline.rs`](../crates/victory-gpu/src/streamline.rs) 自 `.30` 起，在 DLSS SR 已就绪且走原生显示链时默认建立代理以传递呈现通知，失败仍保留原生显示，不重复包裹插帧链。只把 `Present == S_OK` 当成功；成功不证明画面正确，也不等于显示器物理扫描。原版间接光／反射与 [`ambient.rs`](../crates/victory-gpu/src/ambient.rs) 的关 BVH 补偿、以及单独的水体体积光照，不是同一个功能开关。
 
-[旧 `.26` 架构审计与合成验证](https://github.com/zhaibingye/VIctory-AISpeede/blob/v0.1.30-beta/docs/xss-runtime-architecture.md#证据与下一步)保留在发布标签快照中。当前已知实机结论见[项目记忆](../MEMORY.md)及[画面验收](xss-render-correctness.md)；捕获或回放按[诊断工具文档](replay.md)单独进行，不把插桩负载算入正常帧率。
+[旧 `.26` 架构审计与合成验证](https://github.com/zhaibingye/VIctory-AISpeede/blob/v0.1.30-beta/docs/xss-runtime-architecture.md#证据与下一步)保留在发布标签快照中。当前已知实机结论见[主线状态](main-status.md)及[画面验收](xss-render-correctness.md)；捕获或回放按[诊断工具文档](replay.md)单独进行，不把插桩负载算入正常帧率。

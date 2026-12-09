@@ -1,4 +1,6 @@
-# 默认 Series S + FSR 2×：恢复绘制目标时不能重读 CPU 描述符
+# 历史实验：Series S + FSR 2× 的输出目标恢复
+
+本页记录 `.34` 对照及其未合入的候选。不要当作 `.38` 的渲染改动、默认插帧设置或当前帧率结果。现状见[主线状态](main-status.md)。
 
 A 是公开包 `.34@62b53009`（EXE SHA-256 `be1961a4f22217605604342b815b83459cceb7783bcc4d2235b36f1023671cda`）。B 是从 `main@f9c9c470` 构建的本地候选 `lab/fsr034-om-bindings@d4dc360e`（EXE SHA-256 `f23cf146f4cb34e85a48087327255f6b2c35f33a26549eb017a8794b15e64ffc`）。A 到候选父提交只有文档变化。B 使用 Windows x64 MSVC release、`blake3/pure`，未改翻译缓存指纹、渲染档位、超分或插帧策略。未更新公开包。
 
