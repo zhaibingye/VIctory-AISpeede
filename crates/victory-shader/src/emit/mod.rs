@@ -691,6 +691,21 @@ pub fn emit(
         if local_on && !exact_only {
             // Last: every mask and lane read per host wave.
             if !strict {
+                // The standalone first-lane planner can be the only reason
+                // a previously host-local program needed a meeting. Prefer
+                // retaining its control flow to rewriting its early-outs.
+                let first_lane = p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                    i.name() == "v_readfirstlane_b32"
+                        && !i.writes.first().is_some_and(|w| res.waterfall.reads.contains(&w.1))
+                });
+                let local = || lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+                if first_lane {
+                    let again = local();
+                    report("local waves (APPROXIMATE, any mask), original control flow", &again);
+                    if done(&again) {
+                        return again.map(|(shader, _)| shader);
+                    }
+                }
                 for (name, f) in &forms {
                     if let Some((p, st, io, res)) = f {
                         let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
@@ -700,10 +715,12 @@ pub fn emit(
                         }
                     }
                 }
-                let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
-                report("local waves (APPROXIMATE, any mask)", &local);
-                if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                if !first_lane {
+                    let again = local();
+                    report("local waves (APPROXIMATE, any mask)", &again);
+                    if done(&again) {
+                        return again.map(|(shader, _)| shader);
+                    }
                 }
             }
         }

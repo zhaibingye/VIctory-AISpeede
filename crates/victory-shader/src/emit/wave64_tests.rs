@@ -384,36 +384,68 @@ fn readfirstlane_of_a_uniform_texture_load_does_not_require_a_divergent_meeting(
     let code = native_of(&varying, true, 128).code;
     let variant = ir::build(&code, true, program.vgprs).unwrap();
     assert!(local(&program, &variant).is_empty());
+    let wide = HashSet::new();
+    // Exact mode still wants the full wave here. Only the existing final
+    // host-local policy can avoid that requirement for a varying source.
+    assert_eq!(lowered_with_wave(&program, &variant, &wide).0, Some(64));
+    let (wave, compat) = lower::with_local_waves_any(|| lowered_with_wave(&program, &variant, &wide));
+    assert_ne!(wave, Some(64));
     let mut writable = program.clone();
     writable.used[1].kind = ResourceType::Uav;
     assert!(local(&writable, &p).is_empty());
-    let shader = lowered_on(&program, &p, &HashSet::new(), 32).expect("uniform texture read needs no exchange");
+    let (wave, texture) = lowered_with_wave(&program, &p, &wide);
+    assert_ne!(wave, Some(64));
+    // An elementwise chain is also constant within the participating lanes
+    // even though its value depends on the SGPR at dispatch time.
+    let mut arithmetic = body;
+    arithmetic[12..17].copy_from_slice(&[
+        0x7e04_2201, // v_cvt_f32_ubyte0 v2, s1
+        0x7e04_5702, // v_rcp_iflag_f32 v2, v2
+        0x0e04_04f6, // v_mul_legacy_f32 v2, 4.0, v2
+        0x7e04_0f02, // v_cvt_u32_f32 v2, v2
+        0xbf80_0000, // s_nop
+    ]);
+    let code = native_of(&arithmetic, true, 128).code;
+    let p = ir::build(&code, true, program.vgprs).unwrap();
+    assert_eq!(local(&program, &p).len(), 1);
+    let (wave, arithmetic) = lowered_with_wave(&program, &p, &wide);
+    assert_ne!(wave, Some(64));
     if let Some(path) = validator::Validator::default_path() {
-        validator::Validator::load(Some(&path)).unwrap().validate(&mut shader.dxil.clone()).unwrap();
+        let mut validator = validator::Validator::load(Some(&path)).unwrap();
+        for shader in [&texture, &arithmetic, &compat] {
+            validator.validate(&mut shader.dxil.clone()).unwrap();
+        }
     }
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(host) = Host::new(false) else {
         eprintln!("no SM 6.6 hardware adapter; skipped GPU readback");
         return;
     };
-    let (root, pso) = host.compute_pipeline(&shader).expect("a texture read with no crossing does not force Wave64");
     let texels = [[2.0f32, 0.0, 0.0, 1.0], [3.0f32, 0.0, 0.0, 1.0]];
-    for (last, x) in [(49, 1), (31, 0), (0, 0), (105, 0), (128, 1)] {
-        let mut ud = vec![0; shader.user_data_dwords().max(1) as usize];
-        for arg in &shader.user_data {
-            if arg.root == RootType::Constants {
-                ud[arg.index as usize] = [last, x, 0, 0][arg.dword as usize];
+    for (shader, tex_read, cases) in [
+        (&texture, true, &[(49, 1), (31, 0), (0, 0), (105, 0), (128, 1)][..]),
+        (&arithmetic, false, &[(49, 0x103), (105, 5)][..]),
+    ] {
+        let (root, pso) = host.compute_pipeline(shader).expect("no cross-half read required");
+        for &(last, input) in cases {
+            let mut ud = vec![0; shader.user_data_dwords().max(1) as usize];
+            for arg in &shader.user_data {
+                if arg.root == RootType::Constants {
+                    ud[arg.index as usize] = [last, input, 0, 0][arg.dword as usize];
+                }
             }
-        }
-        let got = host.dispatch(&root, &pso, &Dispatch {
-            roots: vec![(0, Root::Constants(ud))],
-            views: &[View::RawUav(256), View::Texture(2, 1, &texels)],
-            samplers: &[],
-            groups: [1, 1, 1],
-        }).unwrap();
-        for (lane, pair) in got[0].chunks_exact(2).enumerate() {
-            let want = if lane < last as usize { [texels[x as usize][0].to_bits(), lane as u32] } else { [0, 0] };
-            assert_eq!(pair, want, "last={last}, x={x}, lane={lane}");
+            let got = host.dispatch(&root, &pso, &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[View::RawUav(256), View::Texture(2, 1, &texels)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            }).unwrap();
+            let value = if tex_read { texels[input as usize][0].to_bits() } else { 4 / (input & 0xff) };
+            assert_eq!(got[0].len(), 256);
+            for (lane, pair) in got[0].chunks_exact(2).enumerate() {
+                let want = if lane < last as usize { [value, lane as u32] } else { [0, 0] };
+                assert_eq!(pair, want, "last={last}, input={input}, lane={lane}");
+            }
         }
     }
 }

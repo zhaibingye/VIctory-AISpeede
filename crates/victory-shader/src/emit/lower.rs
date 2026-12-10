@@ -1756,8 +1756,10 @@ impl<'a> Lower<'a> {
             // First-lane reads of real wave data can span both halves of
             // Wave64. A singleton group has no other lane to read, and
             // waterfall descriptor reads are replaced by per-lane loads.
+            // The final, explicitly approximate lowering uses host-local
+            // wave reads already; don't schedule a full-wave meeting in it.
             let first_lane_read = |i: &Inst| {
-                group > 1 && i.name() == "v_readfirstlane_b32"
+                !LOCAL_ANY.get() && group > 1 && i.name() == "v_readfirstlane_b32"
                     && !i.writes.first().is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
                     && !first_lane::is_local(i, &local_first_reads)
             };

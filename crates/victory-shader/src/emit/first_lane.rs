@@ -67,8 +67,8 @@ pub(in crate::emit) fn local_reads(x: &Parts<'_>) -> HashSet<Value> {
                         reads.extend(inst.writes.iter().map(|w| w.1));
                     }
                 }
-                (Fields::Valu(v), "v_mov_b32") if plain_move(v) => {
-                    if v.src.first().is_some_and(uniform) {
+                (Fields::Valu(v), name) if elementwise(name, v) => {
+                    if v.src.iter().all(uniform) {
                         alike.extend(
                             inst.writes
                                 .iter()
@@ -98,14 +98,15 @@ pub(in crate::emit) fn local_reads(x: &Parts<'_>) -> HashSet<Value> {
     reads
 }
 
-fn plain_move(v: &crate::gfx10::Valu) -> bool {
+/// Only operations with no hidden data input (e.g. a MAC's accumulator,
+/// a carry or lane selection) and no destination merge qualify.
+fn elementwise(name: &str, v: &crate::gfx10::Valu) -> bool {
     v.dpp.is_none()
         && v.sdwa.is_none()
-        && v.abs == 0
-        && v.neg == 0
         && v.opsel == 0
-        && !v.clamp
-        && v.omod == 0
+        && matches!(name,
+            "v_mov_b32" | "v_cvt_f32_ubyte0" | "v_rcp_iflag_f32" |
+            "v_mul_legacy_f32" | "v_cvt_u32_f32")
 }
 
 pub(super) fn is_local(inst: &Inst, reads: &HashSet<Value>) -> bool {
