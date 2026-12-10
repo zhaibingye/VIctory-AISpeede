@@ -1506,6 +1506,34 @@ fn bfe_signed_and_unsigned_match_rdna2() {
 }
 
 #[test]
+fn sdwa_half_destination_sign_extends_the_low_word() {
+    // RDNA 2 ISA §13.3.7: DST_U=1 sign-extends above the selected subword
+    // and zeroes below it (it does not pad the entire unused half with zero).
+    for dst in [4u32, 5] {
+        for unused in 0..=2u32 {
+            let add = [
+                vop1(1, 0, vgpr(3)), // start with 0x12345678 in v0
+                (0x32 << 25) | (2 << 9) | 0xf9, // v_add_f16_sdwa v0, v1, v2
+                1 | (dst << 8) | (unused << 11) | (4 << 16) | (4 << 24), // both inputs WORD_0
+            ];
+            let shader = build_valu_cs(&add);
+            let cases = [[0xbc00, 0, 0x1234_5678, 0], [0x3c00, 0, 0x1234_5678, 0]];
+            run_cases(&shader, &cases, |device, _, [result, _, before, _], got| {
+                let want = match (dst, unused) {
+                    (4, 0) => result,
+                    (4, 1) => (result as i16 as i32) as u32,
+                    (4, 2) => (before & 0xffff_0000) | result,
+                    (5, 0 | 1) => result << 16,
+                    (5, 2) => (before & 0x0000_ffff) | (result << 16),
+                    _ => unreachable!(),
+                };
+                assert_eq!(got, want, "{device}: destination {dst}, unused policy {unused}, result {result:#x}");
+            });
+        }
+    }
+}
+
+#[test]
 fn f16_omod_applies_before_clamp() {
     // VOP3 v_add_f16 (0x132 = 0x100 + VOP2 0x32): v0 = (v1 + v2) * omod [clamp]
     let mul2 = build_valu_cs(&vop3_mod(0x132, 0, vgpr(1), vgpr(2), 0, 0, 0, 1, false));
