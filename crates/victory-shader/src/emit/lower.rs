@@ -261,6 +261,7 @@ struct Lower<'a> {
     bad: &'a HashMap<Value, Why>,
     lane_fail: HashMap<Value, Why>,
     half_round: HashMap<Site, half_mode::Round>,
+    floor_denorm_input: HashMap<Site, bool>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
     /// DXIL block per IR block (unreachable: none).
@@ -1741,10 +1742,12 @@ impl<'a> Lower<'a> {
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
-            // First-lane reads of real wave data also span both halves of
-            // Wave64. Waterfall descriptor reads are replaced by per-lane loads.
+            let group = cs.threads.iter().product::<u32>();
+            // First-lane reads of real wave data can span both halves of
+            // Wave64. A singleton group has no other lane to read, and
+            // waterfall descriptor reads are replaced by per-lane loads.
             let first_lane_read = |i: &Inst| {
-                i.name() == "v_readfirstlane_b32"
+                group > 1 && i.name() == "v_readfirstlane_b32"
                     && !i.writes.first().is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
             };
             // Code reading other lanes, masks used as numbers and implicit
@@ -1763,7 +1766,6 @@ impl<'a> Lower<'a> {
                 // (a branch the wave takes together asks the wave)
                 || !x.st.wide.is_empty();
             let mut wave = if x.native.wave64 { 64 } else { 32 };
-            let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves (e.g.
@@ -1977,6 +1979,7 @@ impl<'a> Lower<'a> {
             bad,
             lane_fail: HashMap::new(),
             half_round: half_mode::known_rounding(p),
+            floor_denorm_input: half_mode::known_floor_denorm_input(p),
             vals: HashMap::new(),
             floats: HashMap::new(),
             block: vec![None; p.blocks.len()],
@@ -6925,8 +6928,12 @@ impl<'a> Lower<'a> {
                 let t = self.s.m.cmp(c, p, a, b);
                 (self.s.m.select(c, t, a, b), Some(t))
             }
-            "s_abs_i32" => {
-                let a = src32(self, 0)?;
+            "s_abs_i32" | "s_absdiff_i32" => {
+                let mut a = src32(self, 0)?;
+                if name == "s_absdiff_i32" {
+                    let b = src32(self, 1)?;
+                    a = self.s.m.bin(c, Bin::Sub, a, b);
+                }
                 let z = self.s.m.i32(0);
                 let neg = self.s.m.cmp(c, pred::SLT, a, z);
                 let n = self.s.m.bin(c, Bin::Sub, z, a);
@@ -7788,6 +7795,42 @@ impl<'a> Lower<'a> {
             x = self.s.m.select(c, is, e, x);
         }
         x
+    }
+
+    /// Decode a guest sub-dword buffer load from dword-sized host reads.
+    /// Both raw buffers and CBV rows use little-endian byte addressing.
+    fn narrow_buffer_load(
+        &mut self,
+        byte: V,
+        bits: u32,
+        signed: bool,
+        dword: impl Fn(&mut Self, V) -> V,
+    ) -> V {
+        let c = self.cur;
+        let (k3, four, k8) = (self.s.m.i32(3), self.s.m.i32(4), self.s.m.i32(8));
+        let within = self.s.m.bin(c, Bin::And, byte, k3);
+        let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
+        let shift = self.s.m.bin(c, Bin::Shl, within, k3);
+        let low = dword(self, aligned);
+        let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
+        if bits == 16 {
+            let straddles = self.s.m.cmp(c, pred::EQ, within, k3);
+            let next = self.s.m.bin(c, Bin::Add, aligned, four);
+            let next = self.s.m.select(c, straddles, next, aligned);
+            let high = dword(self, next);
+            let high = self.s.m.bin(c, Bin::Shl, high, k8);
+            let zero = self.s.m.i32(0);
+            let high = self.s.m.select(c, straddles, high, zero);
+            x = self.s.m.bin(c, Bin::Or, x, high);
+        }
+        if signed {
+            let up = self.s.m.i32(32 - bits);
+            let x = self.s.m.bin(c, Bin::Shl, x, up);
+            self.s.m.bin(c, Bin::AShr, x, up)
+        } else {
+            let mask = self.s.m.i32((1 << bits) - 1);
+            self.s.m.bin(c, Bin::And, x, mask)
+        }
     }
 
     /// `channels` channels of the element at byte `off` of raw buffer `h`,
@@ -9512,7 +9555,29 @@ impl<'a> Lower<'a> {
                     let next = self.s.m.bin(c, Bin::Add, base, one);
                     a = self.s.m.select(c, up, next, base);
                 } else if name == "v_cvt_flr_i32_f32" {
-                    a = self.unary(27, a);
+                    let floor = self.unary(27, a);
+                    a = if let Some(&keep) = self.floor_denorm_input.get(&site) {
+                        // Host rounding may flush this input before taking floor.
+                        // For magnitudes below the smallest normal (including ±0),
+                        // the only nonzero result is -1 for a kept negative subnormal.
+                        let bits = self.as_int(a);
+                        let abs = self.s.m.i32(0x7fff_ffff);
+                        let mag = self.s.m.bin(c, Bin::And, bits, abs);
+                        let min_norm = self.s.m.i32(0x0080_0000);
+                        let tiny = self.s.m.cmp(c, pred::IULT, mag, min_norm);
+                        let zero = self.s.m.f32(0);
+                        let small_floor = if keep {
+                            let negative_zero = self.s.m.i32(0x8000_0000);
+                            let neg_nonzero = self.s.m.cmp(c, pred::IUGT, bits, negative_zero);
+                            let minus_one = self.s.m.f32((-1.0f32).to_bits());
+                            self.s.m.select(c, neg_nonzero, minus_one, zero)
+                        } else {
+                            zero
+                        };
+                        self.s.m.select(c, tiny, small_floor, floor)
+                    } else {
+                        floor
+                    };
                 }
                 // D3D's conversions saturate and give 0 for NaN, as the
                 // hardware does (checked on the RX 6700 XT and WARP).
@@ -12674,7 +12739,7 @@ impl<'a> Lower<'a> {
         // min and max, exchange; compare-exchange apart.
         let atomic = match name.strip_prefix("buffer_atomic_") {
             None => None,
-            Some("add") => Some(0),
+            Some("add" | "sub") => Some(0),
             Some("and") => Some(1),
             Some("or") => Some(2),
             Some("xor") => Some(3),
@@ -12794,11 +12859,16 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            for k in 0..count {
-                let four = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, byte, four);
-                let x = self.cbuffer_dword(h, a);
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            if let Some((bits, signed)) = narrow {
+                let x = self.narrow_buffer_load(byte, bits, signed, |l, at| l.cbuffer_dword(h, at));
+                self.write(inst, Reg::V(reg), x, guard);
+            } else {
+                for k in 0..count {
+                    let four = self.s.m.i32(4 * k);
+                    let a = self.s.m.bin(c, Bin::Add, byte, four);
+                    let x = self.cbuffer_dword(h, a);
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
             }
             return Ok(());
         }
@@ -12837,16 +12907,6 @@ impl<'a> Lower<'a> {
                 Some(_) => return Err("a byte or 16-bit buffer access by index"),
             };
             let h = self.handle(site, src, false, (11 | u, 0))?;
-            let k3 = self.s.m.i32(3);
-            let within = self.s.m.bin(c, Bin::And, byte, k3);
-            let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
-            let shift = self.s.m.bin(c, Bin::Shl, within, k3);
-            let four = self.s.m.i32(4);
-            let next = self.s.m.bin(c, Bin::Add, aligned, four);
-            let ones = self.s.m.i32(if bits == 8 { 0xff } else { 0xffff });
-            let zero = self.s.m.i32(0);
-            let k8 = self.s.m.i32(8);
-            let straddles = self.s.m.cmp(c, pred::EQ, within, k3);
             if !store {
                 let mask = self.s.m.i8(1);
                 let align = self.s.m.i32(4);
@@ -12862,26 +12922,22 @@ impl<'a> Lower<'a> {
                     let f = l.s.m.extract(c, r, 0);
                     l.as_int(f)
                 };
-                let low = dword(self, aligned);
-                let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
-                if bits == 16 {
-                    let high = dword(self, next);
-                    let high = self.s.m.bin(c, Bin::Shl, high, k8);
-                    let high = self.s.m.select(c, straddles, high, zero);
-                    x = self.s.m.bin(c, Bin::Or, x, high);
-                }
-                x = self.s.m.bin(c, Bin::And, x, ones);
-                if signed {
-                    let up = self.s.m.i32(32 - bits);
-                    x = self.s.m.bin(c, Bin::Shl, x, up);
-                    x = self.s.m.bin(c, Bin::AShr, x, up);
-                }
+                let x = self.narrow_buffer_load(byte, bits, signed, dword);
                 let Some(Operand::Vector { reg, .. }) = *data else {
                     return Err("a buffer result");
                 };
                 self.write(inst, Reg::V(reg), x, guard);
                 return Ok(());
             }
+            let k3 = self.s.m.i32(3);
+            let within = self.s.m.bin(c, Bin::And, byte, k3);
+            let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
+            let shift = self.s.m.bin(c, Bin::Shl, within, k3);
+            let four = self.s.m.i32(4);
+            let next = self.s.m.bin(c, Bin::Add, aligned, four);
+            let ones = self.s.m.i32(if bits == 8 { 0xff } else { 0xffff });
+            let k8 = self.s.m.i32(8);
+            let straddles = self.s.m.cmp(c, pred::EQ, within, k3);
             let d = data.as_ref().ok_or("buffer store data")?;
             let v = self.vgprs(inst, d, 1)?[0];
             let v = self.s.m.bin(c, Bin::And, v, ones);
@@ -12956,7 +13012,15 @@ impl<'a> Lower<'a> {
             } else {
                 let mut args = vec![h, self.s.m.i32(op)];
                 args.extend(coords);
-                args.push(vals[0]);
+                // DXIL has no atomic subtraction. Add its two's complement
+                // at the same width; the returned old value is unchanged.
+                let value = if name == "buffer_atomic_sub" {
+                    let zero = self.s.m.i32(0);
+                    self.s.m.bin(self.cur, Bin::Sub, zero, vals[0])
+                } else {
+                    vals[0]
+                };
+                args.push(value);
                 self.s
                     .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args)
             };

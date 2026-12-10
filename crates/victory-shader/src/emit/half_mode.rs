@@ -1,5 +1,5 @@
-//! Flow of MODE.FP_ROUND[3:2] to half conversions and fused half arithmetic.
-//! Each bit in the dataflow set is a possible mode; only a singleton is emitted.
+//! Static MODE fields needed by half arithmetic and FP32 floor conversion.
+//! Each bit in a dataflow set represents a possible value of a two-bit field.
 use super::{Fields, Inst, Operand, Program, Site};
 use std::collections::{HashMap, VecDeque};
 
@@ -15,9 +15,9 @@ pub(super) enum Round {
 
 const MODES: [Round; 4] = [Round::Nearest, Round::Up, Round::Down, Round::Zero];
 
-fn transfer(inst: &Inst, before: u8) -> u8 {
+fn transfer(inst: &Inst, before: u8, field: u16, setter: &str, imm_bit: u16) -> u8 {
     match (inst.name(), &inst.fields) {
-        ("s_round_mode", Fields::Sopp { imm }) => 1 << ((imm >> 2) & 3),
+        (name, Fields::Sopp { imm }) if name == setter => 1 << ((imm >> imm_bit) & 3),
         (
             "s_setreg_imm32_b32" | "s_setreg_b32",
             Fields::Sop {
@@ -28,12 +28,12 @@ fn transfer(inst: &Inst, before: u8) -> u8 {
             // leaving the other bit (or both) untouched.
             let shift = (hw >> 6) & 31;
             let size = (hw >> 11) + 1;
-            let mask = (((u32::MAX >> (32 - size)) << shift) >> 2) as u8 & 3;
+            let mask = (((u32::MAX >> (32 - size)) << shift) >> field) as u8 & 3;
             if mask == 0 {
                 return before;
             }
             let value = match src.as_slice() {
-                [Operand::Literal(v)] => Some(((v << shift) >> 2) as u8 & mask),
+                [Operand::Literal(v)] => Some(((v << shift) >> field) as u8 & mask),
                 _ => None,
             };
             let mut after = 0;
@@ -55,12 +55,39 @@ fn transfer(inst: &Inst, before: u8) -> u8 {
 }
 
 pub(super) fn known_rounding(p: &Program) -> HashMap<Site, Round> {
+    known_field(p, 2, "s_round_mode", 2, |name, state| {
+        (matches!(name, "v_cvt_f16_f32" | "v_fma_f16") && state.is_power_of_two())
+            .then(|| MODES[state.trailing_zeros() as usize])
+    })
+}
+
+pub(super) fn known_floor_denorm_input(p: &Program) -> HashMap<Site, bool> {
+    known_field(p, 4, "s_denorm_mode", 0, |name, state| {
+        if name != "v_cvt_flr_i32_f32" {
+            return None;
+        }
+        // FP_DENORM bit 0 controls whether subnormal inputs are allowed.
+        match (state & 0b0101 != 0, state & 0b1010 != 0) {
+            (false, true) => Some(true),
+            (true, false) => Some(false),
+            _ => None,
+        }
+    })
+}
+
+fn known_field<T>(
+    p: &Program,
+    field: u16,
+    setter: &str,
+    imm_bit: u16,
+    at_use: impl Fn(&str, u8) -> Option<T>,
+) -> HashMap<Site, T> {
     let mut out = HashMap::new();
     if !p
         .blocks
         .iter()
         .flat_map(|b| &b.insts)
-        .any(|i| matches!(i.name(), "s_round_mode" | "s_setreg_imm32_b32"))
+        .any(|i| i.name() == setter || i.name() == "s_setreg_imm32_b32")
     {
         return out;
     }
@@ -69,11 +96,12 @@ pub(super) fn known_rounding(p: &Program) -> HashMap<Site, Round> {
     let mut entry = vec![0; p.blocks.len()];
     let mut pending = VecDeque::from([0]);
     entry[0] = ANY;
+    let transfer = |state, inst: &Inst| transfer(inst, state, field, setter, imm_bit);
     while let Some(b) = pending.pop_front() {
         let exit = p.blocks[b]
             .insts
             .iter()
-            .fold(entry[b], |m, i| transfer(i, m));
+            .fold(entry[b], transfer);
         for next in p.blocks[b].exit.successors() {
             if exit & !entry[next] != 0 {
                 entry[next] |= exit;
@@ -83,10 +111,10 @@ pub(super) fn known_rounding(p: &Program) -> HashMap<Site, Round> {
     }
     for (b, mut mode) in entry.into_iter().enumerate().filter(|(_, m)| *m != 0) {
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
-            if matches!(inst.name(), "v_cvt_f16_f32" | "v_fma_f16") && mode.is_power_of_two() {
-                out.insert((b, i), MODES[mode.trailing_zeros() as usize]);
+            if let Some(value) = at_use(inst.name(), mode) {
+                out.insert((b, i), value);
             }
-            mode = transfer(inst, mode);
+            mode = transfer(mode, inst);
         }
     }
     out

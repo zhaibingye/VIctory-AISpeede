@@ -399,6 +399,57 @@ fn float_sign_modifiers_on_selection_and_classification_preserve_payload() {
 }
 
 #[test]
+fn floor_conversion_keeps_a_negative_f32_subnormal() {
+    let cases = [
+        0, 0x8000_0000, 1, 0x8000_0001, 0x807f_ffff, 0x8080_0000, 0xbf00_0000, 0xbfc0_0000,
+    ]
+    .map(|bits| [bits, 0, 0, 0]);
+    for (set, keep) in [
+        (vec![0xba80_0901, 3], true), // s_setreg_imm32_b32 hwreg(MODE, 4, 2), 3
+        (vec![0xbfa5_0001], true),    // s_denorm_mode 1 (allow inputs only)
+        (vec![0xbfa5_0002], false),   // s_denorm_mode 2 (allow outputs only)
+        (vec![0xbfa5_0000], false),
+    ] {
+        let mut body = set;
+        body.push(vop1(0x0d, 0, vgpr(1))); // v_cvt_flr_i32_f32 v0, v1
+        let shader = build_valu_cs(&body);
+        run_cases(&shader, &cases, |backend, _, [bits, ..], got| {
+            let x = f32::from_bits(bits);
+            let x = if x.is_subnormal() && !keep { 0.0 } else { x };
+            let want = (f64::from(x).floor() as i32) as u32;
+            assert_eq!(got, want, "{backend}: floor of f32 {bits:#010x}, keep={keep}");
+        });
+    }
+}
+
+#[test]
+fn scalar_absdiff_takes_abs_after_truncating_and_sets_scc() {
+    // ISA §12.1 distinguishes abs(wrapping_sub(a,b)) from absdiff in
+    // a wider type, notably INT_MIN - 1 giving INT_MAX.
+    let cases = [
+        [2, 5, 0, 0],
+        [9, 9, 0, 0],
+        [5, 2, 0, 0],
+        [u32::MAX, 0, 0, 0],
+        [0x8000_0000, 0, 0, 0],
+        [0x8000_0000, 1, 0, 0],
+        [0x8000_0000, u32::MAX, 0, 0],
+    ];
+    for flag in [false, true] {
+        let shader = build_valu_cs(&[
+            sop2(0x2c, 16, 0, 1), // s_absdiff_i32 s16, s0, s1
+            sop2(0x0a, 17, 129, 128), // s_cselect_b32 s17, 1, 0
+            vop1(1, 0, sgpr(if flag { 17 } else { 16 })),
+        ]);
+        run_cases(&shader, &cases, |backend, _, [a, b, ..], got| {
+            let value = (a as i32).wrapping_sub(b as i32).wrapping_abs() as u32;
+            let want = if flag { u32::from(value != 0) } else { value };
+            assert_eq!(got, want, "{backend}: flag={flag}, operands {a:#x}, {b:#x}");
+        });
+    }
+}
+
+#[test]
 fn whole_wave_half_add_preserves_the_inline_constant() {
     // 240..248 encode f16 floats for V_ADD_F16, not the low word of
     // their f32 representation. Compare ordinary VALU and the symbolic

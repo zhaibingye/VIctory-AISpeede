@@ -231,6 +231,85 @@ fn the_record_count_of_a_structured_buffer_read_by_index() {
     }
 }
 
+#[test]
+fn cbv_narrow_buffer_load_decodes_the_requested_byte_or_halfword() {
+    // The same guest MUBUF load can be hosted in an SRV or a CBV. Use
+    // distinct nonzero neighbours to distinguish a dword read from a byte.
+    let mut data = [0u32; 64];
+    data[0] = 0xfe81_ab12;
+    data[3] = 0x807e_5544;
+    data[4] = 0x0213_2468;
+    let cases = [
+        (12, 0, data[0]), // dword control
+        (8, 1, 0xab),
+        (9, 2, 0xffff_ff81),
+        (10, 2, 0xfe81),
+        (11, 14, 0xffff_807e),
+        (8, 16, 0x68),
+    ];
+    for kind in [ResourceType::Srv, ResourceType::Cbv] {
+        let mut words = TABLE.to_vec();
+        words.extend([0xf408_0201, 0xfa00_0000]); // s_load_dwordx4 s[8:11], s[2:3], 0
+        for (slot, (opcode, offset, _)) in cases.into_iter().enumerate() {
+            words.extend([
+                0xe000_0000 | opcode << 18 | offset,
+                0x8002_0400, // load v4 from s[8:11] with immediate offset
+                0xe070_0000 | (slot as u32 * 4),
+                0x8005_0400,
+            ]);
+        }
+        words.push(0xbf81_0000);
+        let shader = build_with_first_view(&words, kind, (4, 0)).expect("translates");
+        let input = if kind == ResourceType::Cbv {
+            View::Cbv(&data)
+        } else {
+            View::Buffer {
+                data: &data,
+                stride: Stride::Raw,
+            }
+        };
+        let unused = [[0.0; 4]];
+        let outputs = run(
+            &shader,
+            &[input, View::Texture(1, 1, &unused), View::RawUav(cases.len() as u32)],
+        );
+        assert!(!outputs.is_empty());
+        for (backend, got) in outputs {
+            assert_eq!(got, cases.map(|(_, _, want)| want), "{backend} {kind:?}");
+        }
+    }
+}
+
+#[test]
+fn buffer_atomic_sub_stores_wrapped_difference_and_returns_old_value() {
+    let mut words = TABLE.to_vec();
+    words.extend([
+        0x7e08_0283, // v4 = 3
+        0xe070_0000, 0x8005_0400, // buffer_store_dword v4, off, s[20:23], 0
+        0xbbfd_0000, // s_waitcnt_vscnt null, 0
+        0xbf8a_0000, // s_barrier
+        0x7e08_0285, // v4 = 5
+        0xe0cc_4000, 0x8005_0400, // buffer_atomic_sub v4, off, s[20:23], 0 glc
+        0xbf8c_0000, // s_waitcnt 0
+        0xe070_0004, 0x8005_0400, // record the returned old value
+        0x7e08_02c1, // v4 = -1
+        0xe0cc_0000, 0x8005_0400, // subtract another -1, without return
+        0xe070_0008, 0x8005_0400, // record preserved v4
+        0xbf81_0000,
+    ]);
+    let shader = build(&words, (4, 0)).expect("translates");
+    let unused = [[0.0; 4]];
+    let outputs = run(
+        &shader,
+        &[View::Texture(1, 1, &unused), View::Texture(1, 1, &unused), View::RawUav(3)],
+    );
+    assert!(!outputs.is_empty());
+    let want = [3u32.wrapping_sub(5).wrapping_sub(u32::MAX), 3, u32::MAX];
+    for (backend, got) in outputs {
+        assert_eq!(got, want, "{backend}");
+    }
+}
+
 /// An upscaler counts its groups in a texture with atomics and sets the
 /// counter back with a store of one channel, 16 bits wide.
 #[test]
