@@ -123,24 +123,35 @@ struct MouseState {
 }
 const _: () = assert!(size_of::<MouseState>() == 40);
 
-/// Applies one captured mouse sample. While the F1 settings menu is open,
-/// motion deltas are discarded and button bits are cleared while keeping the
-/// virtual mouse connected at its last position (so closing the menu causes
-/// no camera jump and no disconnect/reconnect churn).
-fn apply_mouse_sample(
-    mouse: &mut MouseState,
-    (dx, dy): (i64, i64),
-    buttons: u32,
-    menu_open: bool,
-) -> MouseState {
-    if menu_open {
-        mouse.buttons = 0;
-    } else {
-        mouse.position_x += dx;
-        mouse.position_y += dy;
-        mouse.buttons = buttons;
+/// Owns the guest's cumulative position and button admission. A button
+/// held over a focus or menu boundary is not a new game press.
+#[derive(Default)]
+struct MouseDelivery {
+    state: MouseState,
+    withheld: u32,
+    interrupted: bool,
+}
+
+impl MouseDelivery {
+    fn interrupt(&mut self) -> MouseState {
+        self.interrupted = true;
+        self.state.buttons = 0;
+        self.state
     }
-    *mouse
+
+    fn resume_or_move(&mut self, (dx, dy): (i64, i64), buttons: u32) -> MouseState {
+        if std::mem::take(&mut self.interrupted) {
+            // This delta can span both owners; capture already advanced
+            // the physical baseline for the next game sample.
+            self.withheld = buttons;
+        } else {
+            self.withheld &= buttons;
+            self.state.position_x += dx;
+            self.state.position_y += dy;
+        }
+        self.state.buttons = buttons & !self.withheld;
+        self.state
+    }
 }
 
 /// Host input, or a fake in tests.
@@ -1230,7 +1241,7 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
-        mouse: MouseState,
+        mouse: super::MouseDelivery,
         /// The input snapshot for this poll and the HID connection owning each slot.
         pads: [Option<PadState>; PADS],
         hid_slots: [Option<u64>; PADS],
@@ -1254,16 +1265,17 @@ mod host {
 
     impl Source for Host {
         fn mouse(&mut self) -> Option<MouseState> {
-            let delta = crate::modules::lifecycle::captured_mouse_delta()?;
-            let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
-            let buttons = if menu_open {
-                0
-            } else {
-                [0x01, 0x02, 0x04, 0x05, 0x06].into_iter().enumerate()
-                    // SAFETY: virtual-key state query.
-                    .fold(0, |bits, (i, vk)| bits | ((unsafe { GetAsyncKeyState(vk) } < 0) as u32) << i)
+            let Some(delta) = crate::modules::lifecycle::captured_mouse_delta() else {
+                self.mouse.interrupt();
+                return None;
             };
-            Some(super::apply_mouse_sample(&mut self.mouse, delta, buttons, menu_open))
+            if victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+                return Some(self.mouse.interrupt());
+            }
+            let buttons = [0x01, 0x02, 0x04, 0x05, 0x06].into_iter().enumerate()
+                // SAFETY: virtual-key state query.
+                .fold(0, |bits, (i, vk)| bits | ((unsafe { GetAsyncKeyState(vk) } < 0) as u32) << i);
+            Some(self.mouse.resume_or_move(delta, buttons))
         }
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             // XInput first; HID PS5 pads take the slots XInput leaves free (`VICTORY_DUALSENSE`: 0 off, 1 both).
@@ -1692,18 +1704,24 @@ mod tests {
     }
 
     #[test]
-    fn mouse_motion_and_buttons_are_suppressed_while_settings_menu_is_open() {
-        let mut mouse = MouseState::default();
-        let active = apply_mouse_sample(&mut mouse, (12, -5), 0b11, false);
-        assert_eq!(active, MouseState { position_x: 12, position_y: -5, buttons: 0b11, ..Default::default() });
+    fn mouse_resume_does_not_forward_held_buttons_or_cross_boundary_motion() {
+        let mut mouse = MouseDelivery::default();
+        let active = mouse.resume_or_move((12, -5), 0b11);
+        let frozen = MouseState { buttons: 0, ..active };
+        assert_eq!((active.position_x, active.position_y, active.buttons), (12, -5, 3));
+        assert_eq!(mouse.interrupt(), frozen);
+        assert_eq!(mouse.interrupt(), frozen);
+        assert_eq!(mouse.resume_or_move((40, 25), 0b11), frozen);
 
-        // Opening the F1 menu drops motion deltas and clears buttons while keeping position.
-        let paused = apply_mouse_sample(&mut mouse, (40, 25), 0b01, true);
-        assert_eq!(paused, MouseState { position_x: 12, position_y: -5, buttons: 0, ..Default::default() });
-
-        // Closing the F1 menu resumes cleanly from the preserved position with no jump.
-        let resumed = apply_mouse_sample(&mut mouse, (3, 4), 0b10, false);
-        assert_eq!(resumed, MouseState { position_x: 15, position_y: -1, buttons: 0b10, ..Default::default() });
+        // A new middle-button press passes through while both buttons held
+        // during resume remain blocked. Releasing only left re-arms left.
+        let moved = mouse.resume_or_move((3, 4), 0b111);
+        assert_eq!((moved.position_x, moved.position_y, moved.buttons), (15, -1, 4));
+        assert_eq!(mouse.resume_or_move((0, 0), 0b110).buttons, 0b100);
+        assert_eq!(mouse.resume_or_move((0, 0), 0b111).buttons, 0b101);
+        mouse.interrupt();
+        assert_eq!(mouse.resume_or_move((1, 1), 0).buttons, 0);
+        assert_eq!(mouse.resume_or_move((0, 0), 0b1).buttons, 0b1);
     }
 
     #[test]

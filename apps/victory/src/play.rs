@@ -239,14 +239,35 @@ fn locate_dlss(request: Nvidia, named: Option<&Path>) -> Option<(PathBuf, Nvidia
 /// One resolver for explicit play, double-clicking the EXE, and the CMD
 /// wrapper. A bad explicit path must not silently start another title.
 fn title_path(explicit: Option<&Path>, game_dir: Option<&Path>, here: &Path, exists: impl Fn(&Path) -> bool) -> Result<PathBuf> {
-    let selected = explicit.map(Path::to_path_buf).or_else(|| game_dir.filter(|p| !p.as_os_str().is_empty()).map(|p| p.join(GAME)));
-    if let Some(exe) = selected {
-        anyhow::ensure!(exists(&exe), "找不到游戏入口：{}", exe.display());
+    if let Some(exe) = explicit {
+        anyhow::ensure!(
+            exists(exe),
+            "指定的游戏入口不是可用的文件：{}\n请核对文件路径（不是所在目录）。例如：victory.exe play \"D:\\你的游戏目录\\{GAME}\"",
+            exe.display(),
+        );
+        return Ok(exe.to_path_buf());
+    }
+    if let Some(dir) = game_dir.filter(|p| !p.as_os_str().is_empty()) {
+        let exe = dir.join(GAME);
+        anyhow::ensure!(
+            exists(&exe),
+            "VICTORY_GAME_DIR 指向的目录中找不到可用的游戏入口：{}\n请把 VICTORY_GAME_DIR 改为包含 {GAME} 的目录，或直接运行 victory.exe play \"完整游戏入口路径\"。",
+            exe.display(),
+        );
         return Ok(exe);
     }
-    [here.join(GAME), PathBuf::from(GAME)].into_iter().find(|p| exists(p)).with_context(|| {
-        format!("启动器目录和当前目录中均未找到 {GAME}。请将 VICTORY_GAME_DIR 设为你自己的游戏目录，或运行 `victory play <游戏入口路径>`")
-    })
+    let beside = here.join(GAME);
+    let current = PathBuf::from(GAME);
+    if exists(&beside) {
+        return Ok(beside);
+    }
+    if exists(&current) {
+        return Ok(current);
+    }
+    anyhow::bail!(
+        "找不到游戏入口：已查找 {} 和当前目录中的 {GAME}。\n请指定你的游戏入口，例如：victory.exe play \"D:\\你的游戏目录\\{GAME}\"",
+        beside.display(),
+    )
 }
 
 /// Restarts through the normal settings layer, not through a shell. Runtime
@@ -349,8 +370,17 @@ mod tests {
         let explicit = Path::new("named program");
         assert_eq!(title_path(Some(explicit), Some(root), here, |_| true).unwrap(), explicit);
         assert_eq!(title_path(None, Some(root), here, |_| true).unwrap(), root.join(GAME));
-        assert!(title_path(Some(explicit), Some(root), here, |p| p != explicit).is_err());
-        assert!(title_path(None, Some(root), here, |p| p != root.join(GAME)).is_err());
+        let explicit_error = title_path(Some(explicit), Some(root), here, |p| p != explicit)
+            .unwrap_err().to_string();
+        assert!(explicit_error.contains("指定的游戏入口") && explicit_error.contains("victory.exe play"));
+        assert!(explicit_error.contains(&explicit.display().to_string()));
+        let directory_error = title_path(None, Some(root), here, |p| p != root.join(GAME))
+            .unwrap_err().to_string();
+        assert!(directory_error.contains("VICTORY_GAME_DIR") && directory_error.contains("包含"));
+        assert!(directory_error.contains(&root.join(GAME).display().to_string()));
+        let auto_error = title_path(None, None, here, |_| false).unwrap_err().to_string();
+        assert!(auto_error.contains(&here.join(GAME).display().to_string()));
+        assert!(auto_error.contains("当前目录") && auto_error.contains("victory.exe play"));
         assert_eq!(title_path(None, Some(Path::new("")), here, |_| true).unwrap(), here.join(GAME));
         assert_eq!(title_path(None, None, here, |p| p == Path::new(GAME)).unwrap(), Path::new(GAME));
     }
