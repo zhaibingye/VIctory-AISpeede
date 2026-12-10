@@ -358,6 +358,47 @@ fn alignbyte_uses_the_five_bit_index_into_both_operands() {
 }
 
 #[test]
+fn float_sign_modifiers_on_selection_and_classification_preserve_payload() {
+    // CMP_CLASS needs the pre-arithmetic sign, payload and signalling bit.
+    // CNDMASK selects data, even with its legal abs/neg source modifiers.
+    const NAN: u32 = 0x7f80_0123;
+    let cases = [
+        ([NAN, 0x8000_0001, 1, 0], NAN | 0x8000_0000),
+        ([0x0000_0001, 0x8000_0001, 1, 0], 0x8000_0001),
+        ([0x8000_0000, 0x8000_0001, 1, 0], 0),
+        ([NAN, 0xff80_0321, 0, 0], 0x7f80_0321),
+        ([0, 0x8000_0001, 0, 0], 1),
+    ];
+    let cmp = vop3(0x0c2, 6, vgpr(3), 0x80, 0); // v_cmp_eq_u32 s6, v3, 0
+    let choose = vop3_mod(0x101, 0, vgpr(1), vgpr(2), sgpr(6), 0b10, 0b01, 0, false);
+    let shader = build_valu_cs(&[cmp, choose].concat());
+    let mut failures = Vec::new();
+    run_cases(&shader, &cases.map(|(input, _)| input), |dev, i, _, got| {
+        if got != cases[i].1 {
+            failures.push(format!("{dev}: v_cndmask case {i}: {got:#010x} != {:#010x}", cases[i].1));
+        }
+    });
+
+    let cases = [
+        ([NAN, 1, 0, 0], 1),          // -sNaN stays signalling, not quiet
+        ([NAN, 2, 0, 0], 0),
+        ([0x0000_0001, 1 << 4, 0, 0], 1), // negative subnormal, not negative zero
+        ([0x0000_0001, 1 << 5, 0, 0], 0),
+        ([0, 1 << 5, 0, 0], 1),
+        ([0x8000_0000, 1 << 6, 0, 0], 1),
+    ];
+    let classify = vop3_mod(0x088, 6, vgpr(1), vgpr(2), 0, 0, 1, 0, false);
+    let choose = vop3(0x101, 0, 0x80, 0x81, sgpr(6));
+    let shader = build_valu_cs(&[classify, choose].concat());
+    run_cases(&shader, &cases.map(|(input, _)| input), |dev, i, _, got| {
+        if got != cases[i].1 {
+            failures.push(format!("{dev}: v_cmp_class_f32 case {i}: {got} != {}", cases[i].1));
+        }
+    });
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
 fn scalar_quad_masks_pack_nibbles_and_set_scc() {
     let pack_words = |opcode: u32| {
         [

@@ -4312,10 +4312,18 @@ impl<'a> Lower<'a> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
-        let op = *v.src.get(k).ok_or("a missing operand")?;
         if v.abs >> k & 1 != 0 || v.neg >> k & 1 != 0 {
             return Err("integer operand modifiers");
         }
+        self.src_bits(inst, k)
+    }
+
+    /// Fetch a VALU dword before the floating-point source modifiers.
+    fn src_bits(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let op = *v.src.get(k).ok_or("a missing operand")?;
         match self.src0 {
             Some(x) if k == 0 => Ok(x),
             _ => {
@@ -4326,6 +4334,25 @@ impl<'a> Lower<'a> {
                 })
             }
         }
+    }
+
+    /// Sign-only modifiers for instructions that inspect or select f32
+    /// bits, not FP arithmetic. Using fsub to negate here can quiet a NaN
+    /// or flush a subnormal before the consuming instruction sees it.
+    fn modified_f32_bits(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let mut bits = self.src_bits(inst, k)?;
+        if v.abs >> k & 1 != 0 {
+            let magnitude = self.s.m.i32(0x7fff_ffff);
+            bits = self.s.m.bin(self.cur, Bin::And, bits, magnitude);
+        }
+        if v.neg >> k & 1 != 0 {
+            let sign = self.s.m.i32(0x8000_0000);
+            bits = self.s.m.bin(self.cur, Bin::Xor, bits, sign);
+        }
+        Ok(bits)
     }
 
     fn unary(&mut self, op: u32, f: V) -> V {
@@ -8399,6 +8426,45 @@ impl<'a> Lower<'a> {
         Ok(phi)
     }
 
+    /// Call an image intrinsic with the selected immediate sampler. DXIL
+    /// cannot phi static handles, so branch on the sampler index and join
+    /// the numeric results at the use. Leaves `cur` at the join.
+    fn sampler_arms<T>(
+        &mut self,
+        index: V,
+        regs: &[u32],
+        mut call: impl FnMut(&mut Self, V) -> T,
+    ) -> Vec<(T, usize)> {
+        let merge = self.s.m.new_block();
+        let mut test = self.cur;
+        let mut incoming = Vec::with_capacity(regs.len());
+        for (i, &reg) in regs.iter().enumerate() {
+            self.cur = if i + 1 == regs.len() {
+                test
+            } else {
+                let arm = self.s.m.new_block();
+                let next = self.s.m.new_block();
+                let k = self.s.m.i32(i as u32);
+                let is_sampler = self.s.m.cmp(test, pred::EQ, index, k);
+                self.s.m.terminate(test, Term::CondBr(is_sampler, arm, next));
+                test = next;
+                arm
+            };
+            let handle = self.s.sampler_handle(self.cur, reg);
+            let value = call(self, handle);
+            self.s.m.terminate(self.cur, Term::Br(merge));
+            incoming.push((value, self.cur));
+        }
+        self.cur = merge;
+        incoming
+    }
+
+    fn join_sampler_float<T>(&mut self, arms: &[(T, usize)], field: impl Fn(&T) -> V) -> V {
+        let phi = self.s.m.phi(self.cur, self.s.t.f32);
+        self.s.m.set_phi(phi, arms.iter().map(|(value, arm)| (field(value), *arm)).collect());
+        phi
+    }
+
     /// The bytes per element of the buffer view `src` names, if the program
     /// picks it from the view heap at an index it computes (root type
     /// `ResourceHeap`): read from the host's table by heap slot in the
@@ -9519,14 +9585,19 @@ impl<'a> Lower<'a> {
                     }
                     None => return Err(UNTRACKED),
                 };
-                if v.abs != 0 || v.neg != 0 {
-                    let (a, bb) = (f(self, 0)?, f(self, 1)?);
-                    let r = self.s.m.select(c, cond, bb, a);
-                    return float(self, r);
-                }
-                let (a, bb) = (s(self, 0)?, s(self, 1)?);
+                let modified = v.abs != 0 || v.neg != 0;
+                let (a, bb) = if modified {
+                    (self.modified_f32_bits(inst, 0)?, self.modified_f32_bits(inst, 1)?)
+                } else {
+                    (s(self, 0)?, s(self, 1)?)
+                };
                 let r = self.s.m.select(c, cond, bb, a);
-                int(self, r)
+                if modified && (v.omod != 0 || v.clamp) {
+                    let r = self.as_float(r);
+                    float(self, r)
+                } else {
+                    int(self, r)
+                }
             }
             "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32"
             | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" => {
@@ -11132,8 +11203,7 @@ impl<'a> Lower<'a> {
                     }
                     h
                 } else {
-                    let x = self.fsrc(inst, 0)?;
-                    self.as_int(x)
+                    self.modified_f32_bits(inst, 0)?
                 };
                 let mask = self.src(inst, 1)?;
                 let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -12048,21 +12118,26 @@ impl<'a> Lower<'a> {
                 }
             }
             if op == 81 {
-                // The clamped then the unclamped level of detail.
+                // The clamped then the unclamped level of detail, for the
+                // same sampler the guest selected on this path.
                 let Operand::Vector { reg, .. } = *data else {
                     return Err("an image result");
                 };
-                let f32t = self.s.t.f32;
-                for (k, ch) in (0..2u32).filter(|ch| dmask >> ch & 1 != 0).enumerate() {
-                    let clamped = self.s.m.bool(ch == 0);
-                    let lod = self.s.op(
-                        c,
-                        "calculateLOD.f32",
-                        Attr::ReadOnly,
-                        f32t,
-                        81,
-                        &[h, sh, cs[0], cs[1], cs[2], clamped],
-                    );
+                let channels: Vec<_> = (0..2u32).filter(|&ch| dmask >> ch & 1 != 0).collect();
+                let query = |l: &mut Self, sampler| -> Vec<V> {
+                    channels.iter().map(|&ch| {
+                        let clamped = l.s.m.bool(ch == 0);
+                        l.s.op(l.cur, "calculateLOD.f32", Attr::ReadOnly, l.s.t.f32, 81,
+                            &[h, sampler, cs[0], cs[1], cs[2], clamped])
+                    }).collect()
+                };
+                let values = if let Some((index, ref regs)) = sampler_choice {
+                    let arms = self.sampler_arms(index, regs, query);
+                    (0..channels.len()).map(|k| self.join_sampler_float(&arms, |values| values[k])).collect()
+                } else {
+                    query(self, sh)
+                };
+                for (k, lod) in values.into_iter().enumerate() {
                     let x = self.as_int(lod);
                     self.write(inst, Reg::V(reg + k as u8), x, guard);
                 }
@@ -12118,48 +12193,17 @@ impl<'a> Lower<'a> {
                         .s
                         .op(c, intrinsic, Attr::ReadOnly, l.s.t.res_ret, opcode, args);
                 };
-                let merge = l.s.m.new_block();
-                let mut cur_test = c;
-                let mut per_ch: [Vec<(V, usize)>; 4] = Default::default();
-                let mut last_r = args[0];
-                for (i, &reg) in regs.iter().enumerate() {
-                    let arm = if i + 1 == regs.len() {
-                        cur_test
-                    } else {
-                        let arm = l.s.m.new_block();
-                        let next = l.s.m.new_block();
-                        let k = l.s.m.i32(i as u32);
-                        let cond = l.s.m.cmp(cur_test, pred::EQ, idx, k);
-                        l.s.m.terminate(cur_test, Term::CondBr(cond, arm, next));
-                        cur_test = next;
-                        arm
-                    };
+                let arms = l.sampler_arms(idx, regs, |l, sampler| {
                     let mut arm_args = args.to_vec();
-                    arm_args[1] = l.s.sampler_handle(arm, reg);
-                    let r_i = l.s.op(
-                        arm,
-                        intrinsic,
-                        Attr::ReadOnly,
-                        l.s.t.res_ret,
-                        opcode,
-                        &arm_args,
-                    );
-                    for (ch, slot) in per_ch.iter_mut().enumerate() {
-                        let v = l.s.m.extract(arm, r_i, ch as u32);
-                        slot.push((v, arm));
-                    }
-                    l.s.m.terminate(arm, Term::Br(merge));
-                    last_r = r_i;
-                }
-                let mut phis = [fu; 4];
-                for (ch, incoming) in per_ch.into_iter().enumerate() {
-                    let phi = l.s.m.phi(merge, l.s.t.f32);
-                    l.s.m.set_phi(phi, incoming);
-                    phis[ch] = phi;
-                }
-                *gathered = Some(phis);
-                l.cur = merge;
-                last_r
+                    arm_args[1] = sampler;
+                    let r = l.s.op(l.cur, intrinsic, Attr::ReadOnly, l.s.t.res_ret, opcode, &arm_args);
+                    let channels: [V; 4] = std::array::from_fn(|ch| l.s.m.extract(l.cur, r, ch as u32));
+                    (r, channels)
+                });
+                *gathered = Some(std::array::from_fn(|ch| l.join_sampler_float(&arms, |&(_, values)| values[ch])));
+                // The joined channel values, not this arm's aggregate, are
+                // used by the output path whenever `gathered` is set.
+                arms.last().expect("a sampler choice").0.0
             };
             match op {
                 // Outside a pixel shader there are no screen derivatives:

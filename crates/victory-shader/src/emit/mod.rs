@@ -1661,6 +1661,86 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn lod_query_uses_both_control_flow_sampler_choices() {
+        // A root-constant predicate is uniform, but its value is not known
+        // to the translator. Both valid immediate samplers reach the query.
+        let lower = |distinct: bool, query: bool| {
+            let mut words = vec![
+                0xBE81_0380u32, 0xF40C_0000, 0xFA00_0000, // s[0:7] <- SRV
+                0xBF06_800C, // s_cmp_eq_u32 s12, 0
+                0xBF85_0006, // s_cbranch_scc1 to the second sampler
+                0xBE88_0380, 0xBE89_0380, 0xBE8A_03FF, 0x0400_0000, 0xBE8B_0380,
+                0xBF82_0005, // s_branch to the query
+                0xBE88_0380, 0xBE89_0380, 0xBE8A_03FF,
+                if distinct { 0x0400_0100 } else { 0x0400_0000 }, // second LOD bias = 1, or the same sampler
+                0xBE8B_0380,
+            ];
+            words.extend([
+                0x7E00_02F0, 0x7E02_02F0, // v0 = v1 = 0.5
+                // image_get_lod (xy) or image_sample (xyzw), same sampler join.
+                if query { 0xF180_0308 } else { 0xF080_0F08 }, 0x0040_0300,
+                0xF800_180F, if query { 0x0403_0403 } else { 0x0605_0403 }, 0xBF81_0000,
+            ]);
+            let native = NativeProgram {
+                stage: HwStage::Ps, wave64: false, vgprs: 7,
+                layout: vec![
+                    crate::native::RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
+                    crate::native::RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 12, slot: 1 },
+                ],
+                used: vec![crate::native::UsedResource {
+                    kind: crate::native::ResourceType::Srv, root: RootType::Table,
+                    table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 8, user_data: 0, slot: 0,
+                }],
+                io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, patches: vec![] },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let out = SigElement {
+                name: "SV_Target".into(), index: 0, kind: 16, comp: 9, interp: 0, row: Some(0), col: 0,
+                cols: 4, usage: 15, half: false,
+            };
+            let sig = container::signature(&[out], false);
+            let bytes = crate::dxbc::build(&[(FourCC::OSG1, &sig)]);
+            let container = Container::parse(&bytes).unwrap();
+            let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            emit(&container, &native, &p, &st, &io, &res).unwrap()
+        };
+        for (n, query) in [(1, true), (2, true), (2, false)] {
+            let shader = lower(n == 2, query);
+            assert_eq!(shader.static_samplers.len(), n, "fixture must reach the sampler join");
+            let Some(text) = dump_dxil(&shader.dxil) else { return };
+            if let Some(path) = super::validator::Validator::default_path() {
+                super::validator::Validator::load(Some(&path)).unwrap().validate(&mut shader.dxil.clone()).unwrap();
+            }
+            let (intrinsic, results) = if query {
+                ("call float @dx.op.calculateLOD.f32", 2)
+            } else {
+                ("call %dx.types.ResRet.f32 @dx.op.sample.f32", 4)
+            };
+            let calls: Vec<_> = text.lines().filter(|line| line.contains(intrinsic)).collect();
+            if query {
+                for clamp in ["i1 false)", "i1 true)"] {
+                    assert_eq!(calls.iter().filter(|l| l.contains(clamp)).count(), n, "{clamp}, {n} sampler(s): {calls:?}");
+                }
+            } else {
+                assert_eq!(calls.len(), n, "sample control: {calls:?}");
+            }
+            let handles: std::collections::BTreeSet<_> = calls.iter()
+                .map(|l| l.split("%dx.types.Handle ").nth(2).unwrap().split(',').next().unwrap())
+                .collect();
+            assert_eq!(handles.len(), n, "calls must actually use the different samplers");
+            if n == 2 {
+                // The join must feed both scalar results (or RGBA); merely
+                // declaring the second sampler in the signature is not enough.
+                assert_eq!(text.lines().filter(|l| l.contains(" = phi float ")).count(), results);
+            }
+        }
+    }
+
     /// A wave64 compute program that writes only EXEC's high dword
     /// (`s_mov_b32 exec_hi, 0`) before a vector instruction. The new mask was
     /// opaque and keyed by the unchanged low dword, so building its lane bit
