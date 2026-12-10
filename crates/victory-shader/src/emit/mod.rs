@@ -1610,6 +1610,57 @@ mod tests {
         }
     }
 
+    // DXIL CalculateLOD takes the spatial coordinates, not the array layer.
+    // The validator rejects non-undef operands outside that spatial dimension.
+    #[cfg(windows)]
+    #[test]
+    fn image_get_lod_does_not_pass_array_layer_to_dxil() {
+        let Some(path) = super::validator::Validator::default_path() else {
+            eprintln!("no dxil.dll; CalculateLOD validation skipped");
+            return;
+        };
+        let mut validator = super::validator::Validator::load(Some(&path)).unwrap();
+        let target = SigElement {
+            name: "SV_Target".into(), index: 0, kind: 16, comp: 9, interp: 0,
+            row: Some(0), col: 0, cols: 4, usage: 15, half: false,
+        };
+        let osg1 = container::signature(&[target], false);
+        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+        let container = Container::parse(&bytes).unwrap();
+        let mut failures = Vec::new();
+        for (dim, label) in [(0, "1D"), (1, "2D"), (2, "3D"), (4, "1DArray"), (5, "2DArray")] {
+            let words = [
+                0xBE81_0380u32, 0xF40C_0000, 0xFA00_0000, // SRV s[0:7] from table s[0:1]
+                0xBE88_0380, 0xBE89_0380, 0xBE8A_0380, 0xBE8B_0380, // immediate sampler s[8:11]
+                0x7E00_02F0, 0x7E02_02F2, 0x7E04_02F4, // v0:v2 = 0.5, 1.0, 2.0
+                0xF000_0300 | (0x60 << 18) | (dim << 3), 0x0040_0300, // image_get_lod v[3:4], v0..., dmask xy
+                0xF800_180F, 0x0403_0403, 0xBF81_0000, // exp mrt0 v3,v4,v3,v4; s_endpgm
+            ];
+            let native = NativeProgram {
+                stage: HwStage::Ps, wave64: false, vgprs: 5,
+                layout: vec![crate::native::RootParam {
+                    root: RootType::Table, table_offset_dwords: 0, sgprs: 1,
+                    base_register: 0, user_data: 0, slot: 0,
+                }],
+                used: vec![crate::native::UsedResource {
+                    kind: crate::native::ResourceType::Srv, root: RootType::Table,
+                    table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 8, user_data: 0, slot: 0,
+                }],
+                io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, patches: vec![] },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let mut output = emit(&container, &native, &p, &st, &io, &res).unwrap().dxil;
+            if let Err(e) = validator.validate(&mut output) {
+                failures.push(format!("{label}: {e}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     /// A wave64 compute program that writes only EXEC's high dword
     /// (`s_mov_b32 exec_hi, 0`) before a vector instruction. The new mask was
     /// opaque and keyed by the unchanged low dword, so building its lane bit
