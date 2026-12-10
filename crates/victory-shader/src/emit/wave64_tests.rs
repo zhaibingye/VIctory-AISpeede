@@ -244,6 +244,133 @@ fn bpermute_keeps_wave64_halves_independent() {
     assert!(ran > 0, "no SM 6.6 host with 32- or 64-lane waves");
 }
 
+fn read_lanes_on_wave32(
+    wave64: bool, body: &[u32], inputs: &[u32], mut check: impl FnMut(u32, usize, u32),
+) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("hardware: no SM 6.6 adapter; skipped");
+        return;
+    };
+    let mut caps = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    // SAFETY: OPTIONS1 expects this structure's layout.
+    unsafe {
+        host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1,
+            (&raw mut caps).cast(), size_of_val(&caps) as u32).unwrap();
+    }
+    if !caps.WaveOps.as_bool() || !(caps.WaveLaneCountMin..=caps.WaveLaneCountMax).contains(&32) {
+        eprintln!("hardware: no physical Wave32; skipped");
+        return;
+    }
+    let wave = if wave64 { 64 } else { 32 };
+    let native = native_of(body, wave64, wave);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let shader = lowered_on(&native, &p, &HashSet::new(), 32).expect("lower lane fixture");
+    if let Some(path) = validator::Validator::default_path() {
+        validator::Validator::load(Some(&path)).unwrap().validate(&mut shader.dxil.clone()).unwrap();
+    }
+    let (root, pso) = host.compute_pipeline(&shader).unwrap();
+    for &input in inputs {
+        let mut ud = vec![0; shader.user_data_dwords().max(1) as usize];
+        for arg in &shader.user_data {
+            if arg.root == RootType::Constants && arg.dword == 0 {
+                ud[arg.index as usize] = input;
+            }
+        }
+        let got = host.dispatch(&root, &pso, &Dispatch {
+            roots: vec![(0, Root::Constants(ud))],
+            views: &[View::RawUav(wave)],
+            samplers: &[],
+            groups: [1, 1, 1],
+        }).unwrap();
+        assert_eq!(got[0].len(), wave as usize);
+        for (lane, &word) in got[0].iter().enumerate() {
+            check(input, lane, word);
+        }
+    }
+}
+
+#[test]
+fn standalone_readfirstlane_uses_the_entire_guest_wave() {
+    // No other instruction crosses lanes. Select the first active lane
+    // (or lane 0 for empty EXEC) and broadcast its number after restoring EXEC.
+    let mut failures = Vec::new();
+    for wave64 in [false, true] {
+        let wave = if wave64 { 64 } else { 32 };
+        for masked in [false, true] {
+            let mut body = Vec::new();
+            if masked {
+                body.extend([
+                    0x7d86_0000, // v_cmp_le_u32 vcc, s0, v0
+                    if wave64 { 0xbe8c_246a } else { 0xbe8c_3c6a }, // and_saveexec s12, vcc
+                ]);
+            }
+            body.push(0x7e0c_0500); // v_readfirstlane_b32 s6, v0
+            if masked {
+                body.push(if wave64 { 0xbefe_040c } else { 0xbefe_030c }); // restore EXEC
+            }
+            body.extend([
+                0x7e08_0206, // v_mov_b32 v4, s6
+                0x340a_0082, // v_lshlrev_b32 v5, 2, v0
+                0xe070_1000, 0x8002_0405, // store v4 by lane
+            ]);
+            let inputs = if masked { vec![0, 7, wave - 1, wave] } else { vec![0] };
+            read_lanes_on_wave32(wave64, &body, &inputs, |min, lane, got| {
+                let want = if masked && min < wave { min } else { 0 };
+                if got != want && failures.len() < 12 {
+                    failures.push(format!("Wave{wave} masked={masked}, min={min}, lane {lane}: {got} != {want}"));
+                }
+            });
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn dpp_fetch_inactive_controls_the_source_not_the_destination() {
+    // Choose lane 1 of each quad / octet, including when that source has
+    // EXEC clear. The other active destinations must still write; the
+    // inactive destination must retain its old sentinel.
+    let mut failures = Vec::new();
+    for wave64 in [false, true] {
+        for (group, encoding) in [(4, "DPP16 quad"), (8, "DPP8")] {
+            for fetch in [false, true] {
+                let perm = if group == 4 {
+                    [0x7e06_02fa, 0xff00_5500 | (u32::from(fetch) << 18)]
+                } else {
+                    [0x7e06_02e9 + u32::from(fetch), 0x2492_4900]
+                };
+                let body = [
+                    0x7e06_02ff, 1234, // destination sentinel
+                    0x7d8a_0000, // v_cmp_ne_u32 vcc, s0, v0
+                    if wave64 { 0xbe8c_246a } else { 0xbe8c_3c6a }, // and_saveexec s12, vcc
+                    perm[0], perm[1], // v_mov_b32_dpp v3, v0
+                    if wave64 { 0xbefe_040c } else { 0xbefe_030c }, // restore EXEC
+                    0x340a_0082, // v_lshlrev_b32 v5, 2, v0
+                    0xe070_1000, 0x8002_0305, // store v3 by lane
+                ];
+                let inputs = if wave64 { &[1, 41, 42] } else { &[1, 9, 10] };
+                read_lanes_on_wave32(wave64, &body, inputs, |disabled, lane, got| {
+                    let lane = lane as u32;
+                    let src = lane / group * group + 1;
+                    let want = if lane == disabled {
+                        1234
+                    } else if src == disabled && !fetch {
+                        0
+                    } else {
+                        src
+                    };
+                    if got != want {
+                        failures.push(format!("wave64={wave64} {encoding} FI={fetch}, disabled={disabled}, lane {lane}: {got} != {want}"));
+                    }
+                });
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// `program()` for a host of 32-lane waves, with the branches closing `wide` taken wave-wide.
 fn lowered(native: &NativeProgram, p: &ir::Program, wide: &HashSet<usize>) -> Result<HostShader, ShaderError> {
     lowered_on(native, p, wide, 32)

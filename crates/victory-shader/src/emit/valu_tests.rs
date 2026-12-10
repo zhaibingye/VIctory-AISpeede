@@ -399,6 +399,79 @@ fn float_sign_modifiers_on_selection_and_classification_preserve_payload() {
 }
 
 #[test]
+fn div_fixup_handles_zero_and_infinity_before_a_provisional_nan() {
+    // RDNA 2 ISA §12.12: V_DIV_FIXUP_F32 takes {quotient, denominator,
+    // numerator}. The quotient is provisional and must not override 0/y or x/inf.
+    let shader = build_valu_cs(&vop3(0x15f, 0, vgpr(1), vgpr(2), vgpr(3)));
+    const QNAN: u32 = 0x7fc0_0000;
+    const INF: u32 = 0x7f80_0000;
+    const SIGN: u32 = 0x8000_0000;
+    const ONE: u32 = 0x3f80_0000;
+    let cases = [
+        ([QNAN, ONE, SIGN, 0], SIGN),               // -0 / 1
+        ([QNAN, INF | SIGN, ONE, 0], SIGN),         // 1 / -inf
+        ([QNAN, ONE | SIGN, SIGN, 0], 0),           // -0 / -1
+        ([QNAN, 0, ONE | SIGN, 0], INF | SIGN),     // -1 / 0
+        ([QNAN, INF, INF, 0], QNAN | SIGN),         // inf/inf stays invalid
+        ([QNAN, SIGN, 0, 0], QNAN | SIGN),          // 0/0 stays invalid
+        ([QNAN, INF, 0x7f80_0123, 0], 0x7fc0_0123), // numerator NaN takes precedence
+        ([ONE, ONE | SIGN, ONE, 0], ONE | SIGN),    // ordinary quotient sign
+    ];
+    let mut failures = Vec::new();
+    run_cases(&shader, &cases.map(|(input, _)| input), |backend, i, _, got| {
+        let want = cases[i].1;
+        if got != want {
+            failures.push(format!("{backend} DIV_FIXUP case {i}: {got:#010x} != {want:#010x}"));
+        }
+    });
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn packed_half_integer_add_sub_clamps_each_result_only_when_requested() {
+    // RDNA 2 ISA §§6.5, 12.10: CLAMP saturates the result to its
+    // representable integer range. Each packed computation is independent.
+    let cases = [
+        [0x8000_7fff, 0xffff_0001, 0, 0],
+        [0x7fff_8000, 0xffff_0001, 0, 0],
+        [0xffff_0000, 0x0001_0001, 0, 0],
+        [0x0033_0009, 0x0011_0003, 0, 0],
+    ];
+    for clamp in [false, true] {
+        for (opcode, signed, sub) in [(2, true, false), (3, true, true), (10, false, false), (11, false, true)] {
+            // Normal low/high half selection and no input modifiers.
+            let shader = build_valu_cs(&[
+                0xcc00_4000 | opcode << 16 | (u32::from(clamp) << 15),
+                0x1802_0501, // src0 = v1, src1 = v2
+            ]);
+            run_cases(&shader, &cases, |backend, _, [a, b, ..], got| {
+                let reference = |shift: u32| -> u32 {
+                    let a = (a >> shift) as u16;
+                    let b = (b >> shift) as u16;
+                    if signed {
+                        let (a, b) = (a as i16, b as i16);
+                        u32::from(match (clamp, sub) {
+                            (true, true) => a.saturating_sub(b),
+                            (true, false) => a.saturating_add(b),
+                            (false, true) => a.wrapping_sub(b),
+                            (false, false) => a.wrapping_add(b),
+                        } as u16)
+                    } else {
+                        u32::from(match (clamp, sub) {
+                            (true, true) => a.saturating_sub(b),
+                            (true, false) => a.saturating_add(b),
+                            (false, true) => a.wrapping_sub(b),
+                            (false, false) => a.wrapping_add(b),
+                        })
+                    }
+                };
+                assert_eq!(got, reference(0) | (reference(16) << 16), "{backend} packed op {opcode}, clamp={clamp}");
+            });
+        }
+    }
+}
+
+#[test]
 fn v_mov_b32_sign_only_preserves_float_bits() {
     // v_mov_b32_e64 v0, -|v1|: a move with sign modifiers, not FP arithmetic.
     let shader = build_valu_cs(&vop3_mod(0x181, 0, vgpr(1), 0, 0, 1, 1, 0, false));

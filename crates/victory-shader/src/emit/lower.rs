@@ -1746,9 +1746,14 @@ impl<'a> Lower<'a> {
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
-            // Code reading other lanes needs the console's wave size and
-            // lane order; so do lane masks read as numbers, and LDS shared
-            // within one wave, where the console compiler leaves out barriers.
+            // First-lane reads of real wave data also span both halves of
+            // Wave64. Waterfall descriptor reads are replaced by per-lane loads.
+            let first_lane_read = |i: &Inst| {
+                i.name() == "v_readfirstlane_b32"
+                    && !i.writes.first().is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
+            };
+            // Code reading other lanes, masks used as numbers and implicit
+            // wave-local LDS ordering need the guest's lane assignment.
             console_lanes = insts().any(|i| {
                 let n = i.name();
                 n.starts_with("ds_swizzle")
@@ -1756,6 +1761,7 @@ impl<'a> Lower<'a> {
                     || n.starts_with("v_permlane")
                     || n.starts_with("v_mbcnt")
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
+                    || first_lane_read(i)
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                     || reads_mask_as_data(x.st, i)
             }) || lane_constant_masks(x.st)
@@ -1774,6 +1780,7 @@ impl<'a> Lower<'a> {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
                         || matches!(n, "v_readlane_b32" | "v_writelane_b32")
+                        || first_lane_read(i)
                         || n.starts_with("ds_permute")
                         || reads_mask_as_data(x.st, i)
                 }) || lane_constant_masks(x.st)
@@ -1839,6 +1846,8 @@ impl<'a> Lower<'a> {
                             "v_readlane"
                         } else if n == "v_writelane_b32" {
                             "v_writelane"
+                        } else if first_lane_read(i) {
+                            "v_readfirstlane"
                         } else if n.starts_with("ds_permute") {
                             "ds_permute"
                         } else if reads_mask_as_data(x.st, i) {
@@ -8761,7 +8770,7 @@ impl<'a> Lower<'a> {
         }
         let mut guard = self.guard(b, i)?;
         if let Some(d) = v.dpp {
-            let (x, enable) = self.dpp(inst, d)?;
+            let (x, enable) = self.dpp(inst, d, guard)?;
             guard = match (guard, enable) {
                 (Some(g), Some(e)) => Some(self.s.m.bin(self.cur, Bin::And, g, e)),
                 (g, e) => g.or(e),
@@ -8775,7 +8784,7 @@ impl<'a> Lower<'a> {
 
     /// DPP: src0 as read from another lane, and which lanes write their
     /// result (none: all).
-    fn dpp(&mut self, inst: &Inst, dpp: Dpp) -> Result<(V, Option<V>), Why> {
+    fn dpp(&mut self, inst: &Inst, dpp: Dpp, exec: Option<V>) -> Result<(V, Option<V>), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -8863,6 +8872,19 @@ impl<'a> Lower<'a> {
                 let masks = (row_mask != 0xF || bank_mask != 0xF).then_some((row_mask, bank_mask));
                 (src, inside, masks, bound_ctrl)
             }
+        };
+        // Inactive guest lanes can still be present on the host when EXEC
+        // is lowered to a guard. Mask the value at its source, not at the
+        // destination. FI reads that lane's unmasked VGPR instead.
+        let fetch_inactive = match dpp {
+            Dpp::Row { fi, .. } | Dpp::Lanes { fi, .. } => fi,
+        };
+        let x = match exec {
+            Some(active) if !fetch_inactive => {
+                let zero = k(self, 0);
+                self.s.m.select(c, active, x, zero)
+            }
+            _ => x,
         };
         let mut r = if mesh_quad {
             self.quad_pick(x, src)
@@ -9333,8 +9355,11 @@ impl<'a> Lower<'a> {
                 let signed_inf = self.s.m.bin(c, Bin::Or, sign, kinf);
                 let n_qnan = self.s.m.bin(c, Bin::Or, ni, kqnan_bit);
                 let d_qnan = self.s.m.bin(c, Bin::Or, di, kqnan_bit);
-                let r = self.s.m.select(c, make_zero, sign, signed_q);
-                let r = self.s.m.select(c, make_inf, signed_inf, r);
+                // True zero/finite and finite/infinity produce signed zero
+                // even when the provisional quotient is NaN. 0/0 and inf/inf
+                // still take the invalid-result case below.
+                let r = self.s.m.select(c, make_inf, signed_inf, signed_q);
+                let r = self.s.m.select(c, make_zero, sign, r);
                 let r = self.s.m.select(c, invalid, kneg_qnan, r);
                 let r = self.s.m.select(c, d_nan, d_qnan, r);
                 let r = self.s.m.select(c, n_nan, n_qnan, r);
@@ -10645,7 +10670,8 @@ impl<'a> Lower<'a> {
             | "max_u16" | "min_u16" | "max_i16" | "min_i16" => 2,
             _ => return Err("a packed 16-bit operation"),
         };
-        if v.omod != 0 || !float && (v.clamp || v.neg != 0 || v.neg_hi != 0) {
+        let saturating_add_sub = v.clamp && matches!(op, "add_i16" | "sub_i16" | "add_u16" | "sub_u16");
+        if v.omod != 0 || !float && (v.neg != 0 || v.neg_hi != 0 || v.clamp && !saturating_add_sub) {
             return Err("modifiers on a packed integer operation");
         }
         let c = self.cur;
@@ -10699,7 +10725,7 @@ impl<'a> Lower<'a> {
                     }
                 }
                 let k15 = self.s.m.i32(15);
-                match op {
+                let word = match op {
                     "add_u16" | "add_i16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
                     "sub_u16" | "sub_i16" => self.s.m.bin(c, Bin::Sub, xs[0], xs[1]),
                     "mul_lo_u16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
@@ -10731,6 +10757,23 @@ impl<'a> Lower<'a> {
                         let t = self.s.m.cmp(c, p, xs[0], xs[1]);
                         self.s.m.select(c, t, xs[0], xs[1])
                     }
+                };
+                if saturating_add_sub {
+                    // Both signed and unsigned halfword sums/differences
+                    // fit in i32. A negative unsigned difference clamps to
+                    // zero instead of wrapping when packed back to u16.
+                    let (lo, hi) = if op.ends_with("_i16") {
+                        (i16::MIN as i32 as u32, i16::MAX as u32)
+                    } else {
+                        (0, u16::MAX as u32)
+                    };
+                    let (lo, hi) = (self.s.m.i32(lo), self.s.m.i32(hi));
+                    let below = self.s.m.cmp(c, pred::SLT, word, lo);
+                    let above = self.s.m.cmp(c, pred::SGT, word, hi);
+                    let bounded = self.s.m.select(c, below, lo, word);
+                    self.s.m.select(c, above, hi, bounded)
+                } else {
+                    word
                 }
             };
             let m = self.s.m.i32(0xFFFF);
