@@ -10805,15 +10805,17 @@ impl<'a> Lower<'a> {
                 self.mul_hi(a, b, name == "v_mul_hi_i32")
             }
             "v_alignbit_b32" | "v_alignbyte_b32" => {
-                // The low dword of {a, b} >> shift.
-                let (a, b, sh) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let sh = if name == "v_alignbyte_b32" {
+                // The low dword of {a, b} >> shift. ALIGNBYTE selects using
+                // all five low bits of src2, not just a byte within b.
+                let (a, b, index) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
+                let index = m31(self, index);
+                let byte = name == "v_alignbyte_b32";
+                let sh = if byte {
                     let three = k(self, 3);
-                    let t = self.s.m.bin(c, Bin::And, sh, three);
-                    let k3 = k(self, 3);
-                    self.s.m.bin(c, Bin::Shl, t, k3)
+                    let within = self.s.m.bin(c, Bin::And, index, three);
+                    self.s.m.bin(c, Bin::Shl, within, three)
                 } else {
-                    m31(self, sh)
+                    index
                 };
                 let k32 = k(self, 32);
                 let lo = self.s.m.bin(c, Bin::LShr, b, sh);
@@ -10823,7 +10825,17 @@ impl<'a> Lower<'a> {
                 let zero = k(self, 0);
                 let none = self.s.m.cmp(c, pred::EQ, sh, zero);
                 let hi = self.s.m.select(c, none, zero, hi);
-                self.s.m.bin(c, Bin::Or, lo, hi)
+                let r = self.s.m.bin(c, Bin::Or, lo, hi);
+                if byte {
+                    let (four, eight) = (k(self, 4), k(self, 8));
+                    let low_dword = self.s.m.cmp(c, pred::IULT, index, four);
+                    let in_range = self.s.m.cmp(c, pred::IULT, index, eight);
+                    let upper = self.s.m.bin(c, Bin::LShr, a, sh);
+                    let r = self.s.m.select(c, low_dword, r, upper);
+                    self.s.m.select(c, in_range, r, zero)
+                } else {
+                    r
+                }
             }
             "v_bfrev_b32" => {
                 let a = s(self, 0)?;

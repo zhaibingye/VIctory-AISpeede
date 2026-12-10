@@ -344,6 +344,20 @@ fn scalar_scc_signed_add_sub_report_signed_overflow_not_carry() {
 }
 
 #[test]
+fn alignbyte_uses_the_five_bit_index_into_both_operands() {
+    // AMD RDNA 2 ISA §12.12: V_ALIGNBYTE_B32 moves 8 * src2[4:0]
+    // bits through the concatenation {src0, src1}, not 8 * src2[1:0].
+    let shader = build_valu_cs(&vop3(0x14f, 0, vgpr(1), vgpr(2), vgpr(3)));
+    let cases: Vec<_> = [0, 1, 3, 4, 5, 7, 8, 15, 31, 32, 36, u32::MAX]
+        .into_iter().map(|i| [0x9876_5432, 0x10fe_dcba, i, 0]).collect();
+    run_cases(&shader, &cases, |backend, _, [hi, lo, i, _], got| {
+        let word = (u64::from(hi) << 32) | u64::from(lo);
+        let expected = word.checked_shr(8 * (i & 31)).unwrap_or(0) as u32;
+        assert_eq!(got, expected, "{backend}: alignbyte {hi:#010x}:{lo:#010x} at {i}");
+    });
+}
+
+#[test]
 fn scalar_quad_masks_pack_nibbles_and_set_scc() {
     let pack_words = |opcode: u32| {
         [
