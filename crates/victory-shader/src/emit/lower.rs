@@ -24,6 +24,8 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
+#[path = "first_lane.rs"]
+pub(super) mod first_lane;
 #[path = "half_mode.rs"]
 mod half_mode;
 #[path = "loop_trips.rs"]
@@ -353,6 +355,8 @@ struct Lower<'a> {
     /// With `exchange`: VGPR values every lane holds alike ([`lane_uniform`]); a first-lane
     /// read of one needs nothing from the other host wave.
     uniform: HashSet<Value>,
+    /// First-lane results that are already identical in all participating lanes.
+    local_first_reads: HashSet<Value>,
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
@@ -1739,16 +1743,23 @@ impl<'a> Lower<'a> {
         let mut pair_waves = 0;
         // (and only around the LDS accesses whose order counts)
         let lds_order = if PAIR_MEETINGS.get() { lds_order(p, x.st) } else { LdsOrder::default() };
+        let mut local_first_reads = HashSet::new();
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
             let group = cs.threads.iter().product::<u32>();
+            if x.native.wave64 && host_max_wave() == 32 && group > 1
+                && insts().any(|i| i.name() == "v_readfirstlane_b32")
+            {
+                local_first_reads = first_lane::local_reads(x);
+            }
             // First-lane reads of real wave data can span both halves of
             // Wave64. A singleton group has no other lane to read, and
             // waterfall descriptor reads are replaced by per-lane loads.
             let first_lane_read = |i: &Inst| {
                 group > 1 && i.name() == "v_readfirstlane_b32"
                     && !i.writes.first().is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
+                    && !first_lane::is_local(i, &local_first_reads)
             };
             // Code reading other lanes, masks used as numbers and implicit
             // wave-local LDS ordering need the guest's lane assignment.
@@ -2053,6 +2064,7 @@ impl<'a> Lower<'a> {
                 }
                 _ => HashSet::new(),
             },
+            local_first_reads,
             own_bits: match &exchange {
                 Some((_, false, _)) if !LOCAL_WAVES.get() && own_bits_on() => {
                     super::own_bits::find(p, x.st, std::env::var_os("VICTORY_WAVE_WHY").is_some())
@@ -8219,22 +8231,7 @@ impl<'a> Lower<'a> {
         let (Source::Loaded { load, first } | Source::Fetched { load, first }) = src else {
             return None;
         };
-        let a = self.scalar.get(load)?;
-        let rp = self.x.native.layout.get(a.param)?;
-        if rp.root != RootType::Table {
-            return None;
-        }
-        let dword = (a.offset / 4) + u32::from(*first);
-        self.x
-            .native
-            .used
-            .iter()
-            .filter(|u| {
-                u.root == RootType::Table
-                    && u.user_data == rp.user_data
-                    && u.table_offset_dwords <= dword
-            })
-            .max_by_key(|u| u.table_offset_dwords)
+        crate::resource::table_use(self.x.native, self.scalar.get(load)?, *first)
     }
 
     /// A handle for the descriptor `src` read at `site`.
@@ -9976,6 +9973,9 @@ impl<'a> Lower<'a> {
             }
             "v_readfirstlane_b32" => {
                 let a = s(self, 0)?;
+                if first_lane::is_local(inst, &self.local_first_reads) {
+                    return int(self, a);
+                }
                 let (mine, any) = self.first_lane(a, guard);
                 // two host waves that exchange: the console's first lane may be in the other
                 // one, unless every lane holds the same value

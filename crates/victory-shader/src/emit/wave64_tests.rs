@@ -328,6 +328,97 @@ fn standalone_readfirstlane_uses_the_entire_guest_wave() {
 }
 
 #[test]
+fn readfirstlane_of_a_uniform_texture_load_does_not_require_a_divergent_meeting() {
+    // A branch skips the region when its EXEC is empty. The LDS dword is
+    // private to each lane; no inter-lane communication is needed here.
+    // Every participating lane reads the same texel from a read-only SRV.
+    let body = [
+        0xf40c_0402, 0xfa00_0020, // s_load_dwordx8 s[16:23], s[4:5], 32
+        0x3406_0083, // v_lshlrev_b32 v3, 3, v0 (8 bytes per lane's output)
+        0x340c_0082, // v_lshlrev_b32 v6, 2, v0 (4 bytes per lane in LDS)
+        0x7d88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xbe8c_246a, // s_and_saveexec_b64 s[12:13], vcc
+        0xbf88_0011, // s_cbranch_execz skip to EXEC restore
+        0xd834_0000, 0x0000_0006, // ds_write_b32 v6, v0
+        0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+        0xd8d8_0000, 0x0400_0006, // ds_read_b32 v4, v6
+        0x7e04_0201, // v_mov_b32 v2, s1 (x)
+        0x7e0a_0280, // v_mov_b32 v5, 0 (y)
+        0xf000_110a, 0x0004_0202, 0x0000_0005, // image_load v2, [v2,v5], s[16:23], 2D R
+        0xbf8c_0000, // s_waitcnt 0
+        0x7e0e_0502, // v_readfirstlane_b32 s7, v2
+        0x7e04_0207, // v_mov_b32 v2, s7
+        0xe070_1000, 0x8002_0203, // store texel bits to this lane's first dword
+        0xe070_1004, 0x8002_0403, // store LDS value to this lane's second dword
+        0xbefe_040c, // s_mov_b64 exec, s[12:13]
+    ];
+    // Two guest waves avoid the independent single-wave LDS policy.
+    let mut program = native_of(&body, true, 128);
+    let StageIo::Cs(cs) = &mut program.io else { unreachable!() };
+    cs.rsrc2 |= 1 << 15; // 512 bytes LDS
+    program.used.push(UsedResource {
+        kind: ResourceType::Srv,
+        root: RootType::Table,
+        table_offset_dwords: 8,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 8,
+        user_data: 4,
+        slot: 1,
+    });
+    let p = ir::build(&program.code, true, program.vgprs).unwrap();
+    let local = |n: &NativeProgram, p: &ir::Program| {
+        let st = structure::structure(p).unwrap();
+        let res = resource::track(p, &n.layout, n.stage, Some(&st)).unwrap();
+        let io = io::raise(p, n).unwrap();
+        lower::first_lane::local_reads(&lower::Parts {
+            native: n, p, st: &st, io: &io, res: &res,
+            inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0,
+        })
+    };
+    assert_eq!(local(&program, &p).len(), 1);
+    // A lane-varying coordinate, or the same coordinate through a UAV,
+    // cannot be substituted for the actual first lane.
+    let mut varying = body;
+    varying[12] = 0x7e04_0300; // v_mov_b32 v2, v0
+    let code = native_of(&varying, true, 128).code;
+    let variant = ir::build(&code, true, program.vgprs).unwrap();
+    assert!(local(&program, &variant).is_empty());
+    let mut writable = program.clone();
+    writable.used[1].kind = ResourceType::Uav;
+    assert!(local(&writable, &p).is_empty());
+    let shader = lowered_on(&program, &p, &HashSet::new(), 32).expect("uniform texture read needs no exchange");
+    if let Some(path) = validator::Validator::default_path() {
+        validator::Validator::load(Some(&path)).unwrap().validate(&mut shader.dxil.clone()).unwrap();
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware adapter; skipped GPU readback");
+        return;
+    };
+    let (root, pso) = host.compute_pipeline(&shader).expect("a texture read with no crossing does not force Wave64");
+    let texels = [[2.0f32, 0.0, 0.0, 1.0], [3.0f32, 0.0, 0.0, 1.0]];
+    for (last, x) in [(49, 1), (31, 0), (0, 0), (105, 0), (128, 1)] {
+        let mut ud = vec![0; shader.user_data_dwords().max(1) as usize];
+        for arg in &shader.user_data {
+            if arg.root == RootType::Constants {
+                ud[arg.index as usize] = [last, x, 0, 0][arg.dword as usize];
+            }
+        }
+        let got = host.dispatch(&root, &pso, &Dispatch {
+            roots: vec![(0, Root::Constants(ud))],
+            views: &[View::RawUav(256), View::Texture(2, 1, &texels)],
+            samplers: &[],
+            groups: [1, 1, 1],
+        }).unwrap();
+        for (lane, pair) in got[0].chunks_exact(2).enumerate() {
+            let want = if lane < last as usize { [texels[x as usize][0].to_bits(), lane as u32] } else { [0, 0] };
+            assert_eq!(pair, want, "last={last}, x={x}, lane={lane}");
+        }
+    }
+}
+
+#[test]
 fn readfirstlane_of_a_mac_observes_its_implicit_vgpr_input() {
     // Source 0 and v5 are alike, but v2 is the lane-dependent accumulator
     // and has a smaller register number than the explicit vector source.

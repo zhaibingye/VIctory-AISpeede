@@ -15,7 +15,7 @@
 use crate::ShaderError;
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
-use crate::native::{HwStage, RootParam, RootType};
+use crate::native::{HwStage, NativeProgram, RootParam, RootType, UsedResource};
 use crate::structure::{Bool, LaneExit, Meets, Structured};
 
 /// An instruction: block and index in [`crate::ir::Block::insts`].
@@ -31,6 +31,25 @@ pub struct Address {
     /// descriptor's address).
     pub offset: u32,
     pub dynamic: Option<Value>,
+}
+
+/// The declared range of a descriptor loaded from a user-data table. Share
+/// this classification between resource provenance and lowering.
+pub(crate) fn table_use<'a>(native: &'a NativeProgram, a: &Address, first: u8) -> Option<&'a UsedResource> {
+    let rp = native.layout.get(a.param)?;
+    if rp.root != RootType::Table {
+        return None;
+    }
+    let dword = (a.offset / 4).checked_add(u32::from(first))?;
+    native
+        .used
+        .iter()
+        .filter(|u| {
+            u.root == RootType::Table
+                && u.user_data == rp.user_data
+                && u.table_offset_dwords <= dword
+        })
+        .max_by_key(|u| u.table_offset_dwords)
 }
 
 /// [`Address::param`] of the program's own code: a constant table the
