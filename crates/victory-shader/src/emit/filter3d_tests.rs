@@ -29,7 +29,7 @@ fn reference((point, offset): Sample) -> [f32; 4] {
 }
 
 /// Immediate clamp / linear / point-mip sampler; each lookup stores RGBA.
-fn program(cases: &[Sample]) -> NativeProgram {
+fn program(cases: &[Sample], a16: bool) -> NativeProgram {
     let mut words = vec![
         0xBE81_0380, // s_mov_b32 s1, 0
         0xF40C_0400,
@@ -55,14 +55,20 @@ fn program(cases: &[Sample]) -> NativeProgram {
             words.extend([0x7E00_02FF, packed]); // v_mov_b32 v0, offset
             next = 1;
         }
-        for v in point {
-            words.extend([0x7E00_02FF | (next << 17), v.to_bits()]);
-            next += 1;
+        if a16 {
+            assert_eq!(point, [0.375; 3]); // the centered offset cases
+            words.extend([0x7E00_02FF | (next << 17), 0x3600_3600]); // f16 xy
+            words.extend([0x7E00_02FF | ((next + 1) << 17), 0x0000_3600]); // f16 z
+        } else {
+            for v in point {
+                words.extend([0x7E00_02FF | (next << 17), v.to_bits()]);
+                next += 1;
+            }
         }
         // SAMPLE_LZ(_O) 3D (dim 2), dmask xyzw, v0... -> v[10:13],
         // resource s[16:23], sampler s[24:27].
         let op = if offset.is_some() { 0x37 } else { 0x27 };
-        words.extend([0xF000_0F10 | (op << 18), 0x00C4_0A00]);
+        words.extend([0xF000_0F10 | (op << 18), 0x00C4_0A00 | (u32::from(a16) << 30)]);
         for ch in 0..4u32 {
             // buffer_store_dword v<10+ch>, v15, s[12:15], 0 offen offset:...
             words.extend([
@@ -104,8 +110,8 @@ fn program(cases: &[Sample]) -> NativeProgram {
     }
 }
 
-fn translate(cases: &[Sample]) -> super::HostShader {
-    let mut shader = build_compute_shader(&program(cases)).expect("translates").0;
+fn translate(cases: &[Sample], a16: bool) -> super::HostShader {
+    let mut shader = build_compute_shader(&program(cases, a16)).expect("translates").0;
     // (The tests' builder leaves the root signature's samplers out.)
     shader.static_samplers = shader
         .samplers
@@ -117,7 +123,7 @@ fn translate(cases: &[Sample]) -> super::HostShader {
 
 #[test]
 fn the_immediate_sampler_is_linear_with_point_mip() {
-    let shader = translate(&PLAIN);
+    let shader = translate(&PLAIN, false);
     assert_eq!(shader.static_samplers[0].filter, 0x14);
     assert_eq!(shader.static_samplers[0].address, [3, 3, 3]);
 }
@@ -125,22 +131,24 @@ fn the_immediate_sampler_is_linear_with_point_mip() {
 /// The host sampler gives the trilinear values, on WARP and on hardware.
 #[test]
 fn the_host_sampler_filters_linearly() {
-    check_samples(&PLAIN);
+    check_samples(&PLAIN, false);
 }
 
 #[test]
 fn sample_3d_lz_offset_preserves_the_signed_z_field() {
     let center = [0.375; 3];
-    check_samples(&[
+    let cases = [
         (center, Some([0, 0, 1])),
         (center, Some([0, 0, -1])),
         (center, Some([1, -1, 2])),
         (center, Some([-1, 2, 0])),
-    ]);
+    ];
+    check_samples(&cases, false);
+    check_samples(&cases, true);
 }
 
-fn check_samples(cases: &[Sample]) {
-    let shader = translate(cases);
+fn check_samples(cases: &[Sample], a16: bool) {
+    let shader = translate(cases, a16);
     let texels: Vec<[f32; 4]> = (0..N * N * N)
         .map(|i| {
             [
@@ -186,7 +194,7 @@ fn check_samples(cases: &[Sample]) {
                 let tolerance = 0.01 * (1.0 + want[ch].abs());
                 assert!(
                     (g - want[ch]).abs() <= tolerance,
-                    "{name} at {case:?} channel {ch}: {g} not {}",
+                    "{name} a16={a16} at {case:?} channel {ch}: {g} not {}",
                     want[ch]
                 );
             }

@@ -12079,9 +12079,11 @@ impl<'a> Lower<'a> {
                 *o = zero;
             }
             if offset_word && offsets > 0 {
-                let word = addr_val(self, 0)?;
-                // AMD RDNA 2 ISA §8.2.5: each spatial axis supplies a signed
-                // six-bit field at bit 8*k. Arrays never offset the layer.
+                // Even with A16 coordinates, the packed offset occupies a
+                // whole VGPR (RDNA 2 ISA §§8.2.1 and 8.2.5).
+                let word = addr_u32(self, 0)?;
+                // Each spatial axis supplies a signed six-bit field at bit
+                // 8*k. Arrays never offset the layer.
                 // Keep DXIL's in-range constants immediate (upstream PR #634).
                 let immediate = self.s.m.int_value(word).map(|word| {
                     [0, 1, 2].map(|k| ((word as u32) << (26 - 8 * k)) as i32 >> 26)
