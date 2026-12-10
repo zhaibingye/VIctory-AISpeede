@@ -12067,13 +12067,22 @@ impl<'a> Lower<'a> {
                 *o = zero;
             }
             if offset_word && offsets > 0 {
-                let w = addr_val(self, 0)?;
-                for (k, at) in [(0, 26), (1, 18)].into_iter().take(offsets.min(2)) {
-                    // Bits at..at+5 sign-extended: shift up, then down.
-                    let left = self.s.m.i32(at);
-                    let t = self.s.m.bin(c, Bin::Shl, w, left);
-                    let k26 = self.s.m.i32(26);
-                    os[k] = self.s.m.bin(c, Bin::AShr, t, k26);
+                let word = addr_val(self, 0)?;
+                // AMD RDNA 2 ISA §8.2.5: each spatial axis supplies a signed
+                // six-bit field at bit 8*k. Arrays never offset the layer.
+                // Keep DXIL's in-range constants immediate (upstream PR #634).
+                let immediate = self.s.m.int_value(word).map(|word| {
+                    [0, 1, 2].map(|k| ((word as u32) << (26 - 8 * k)) as i32 >> 26)
+                }).filter(|values| values[..offsets].iter().all(|x| (-8..=7).contains(x)));
+                for (k, slot) in os.iter_mut().take(offsets).enumerate() {
+                    *slot = if let Some(values) = immediate {
+                        self.s.m.i32(values[k] as u32)
+                    } else {
+                        let left = self.s.m.i32(26 - 8 * k as u32);
+                        let t = self.s.m.bin(c, Bin::Shl, word, left);
+                        let k26 = self.s.m.i32(26);
+                        self.s.m.bin(c, Bin::AShr, t, k26)
+                    };
                 }
             }
             let mut args = vec![h, sh];
@@ -12154,27 +12163,6 @@ impl<'a> Lower<'a> {
                     call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
                 }
                 60 => {
-                    if offset_word {
-                        // DXIL wants immediate offsets in -8..=7 here; the
-                        // console's are 6-bit and may be computed. A
-                        // constant word in range becomes immediates
-                        // (upstream PR #634); anything else keeps the
-                        // offsets computed above (upstream refuses those).
-                        let w = addr_val(self, 0)?;
-                        if let Some(w) = self.s.m.int_value(w) {
-                            let w = w as u32;
-                            let field = |k: usize| {
-                                let x = (w >> (8 * k) & 0x3F) as i32;
-                                if x >= 32 { x - 64 } else { x }
-                            };
-                            let n = offsets.min(2);
-                            if (0..n).all(|k| (-8..=7).contains(&field(k))) {
-                                for (k, o) in os.iter_mut().enumerate().take(n) {
-                                    *o = self.s.m.i32(field(k) as u32);
-                                }
-                            }
-                        }
-                    }
                     args.extend(&os);
                     args.push(clamp);
                     call_sample(self, "sample.f32", 60, &args, &mut gathered)

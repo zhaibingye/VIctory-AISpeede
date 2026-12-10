@@ -9,28 +9,27 @@ use crate::native::{
 /// Texture size per axis.
 const N: u32 = 4;
 
-/// Points (normalized) and the value a trilinear filter gives there of a
-/// texture whose texel (x, y, z) holds (x, 10 y, 100 z, 1).
-fn cases() -> Vec<([f32; 3], [f32; 4])> {
-    let at = |p: f32| ((p * N as f32 - 0.5).clamp(0.0, (N - 1) as f32), p);
-    [
-        [0.3f32, 0.55, 0.8],
-        [0.125, 0.125, 0.125],
-        [0.01, 0.99, 0.5],
-        [0.7, 0.2, 0.33],
-    ]
-    .into_iter()
-    .map(|p| {
-        let [x, y, z] = p.map(|v| at(v).0);
-        (p, [x, 10.0 * y, 100.0 * z, 1.0])
-    })
-    .collect()
+/// A normalized point and optional signed texel offsets, as in SAMPLE_LZ_O.
+type Sample = ([f32; 3], Option<[i32; 3]>);
+const PLAIN: [Sample; 4] = [
+    ([0.3, 0.55, 0.8], None),
+    ([0.125, 0.125, 0.125], None),
+    ([0.01, 0.99, 0.5], None),
+    ([0.7, 0.2, 0.33], None),
+];
+
+/// A trilinear lookup in the test texture whose texel (x, y, z) holds
+/// (x, 10 y, 100 z, 1). The signed offsets are expressed in texels.
+fn reference((point, offset): Sample) -> [f32; 4] {
+    let offset = offset.unwrap_or([0; 3]);
+    let [x, y, z] = std::array::from_fn(|k| {
+        (point[k] * N as f32 - 0.5 + offset[k] as f32).clamp(0.0, (N - 1) as f32)
+    });
+    [x, 10.0 * y, 100.0 * z, 1.0]
 }
 
-/// The program: the immediate sampler of the colour-grading tables
-/// (PS_CompositeNMB: clamp, linear, point mip), then for each case
-/// `image_sample_lz` 3D of four channels at the case's point, stored.
-fn program() -> NativeProgram {
+/// Immediate clamp / linear / point-mip sampler; each lookup stores RGBA.
+fn program(cases: &[Sample]) -> NativeProgram {
     let mut words = vec![
         0xBE81_0380, // s_mov_b32 s1, 0
         0xF40C_0400,
@@ -46,14 +45,24 @@ fn program() -> NativeProgram {
     {
         words.extend([0xBE98_03FF + ((k as u32) << 16), w]);
     }
-    for (i, (p, _)) in cases().iter().enumerate() {
-        for (reg, v) in p.iter().enumerate() {
-            // v_mov_b32 v<reg>, literal
-            words.extend([0x7E00_02FF | ((reg as u32) << 17), v.to_bits()]);
+    for (i, &(point, offset)) in cases.iter().enumerate() {
+        let mut next = 0;
+        if let Some([x, y, z]) = offset {
+            // RDNA 2 ISA §8.2.5: a separate address dword, 6-bit signed
+            // X/Y/Z fields at bits 0, 8 and 16.
+            let field = |v: i32| (v as u32) & 0x3f;
+            let packed = field(x) | field(y) << 8 | field(z) << 16;
+            words.extend([0x7E00_02FF, packed]); // v_mov_b32 v0, offset
+            next = 1;
         }
-        // image_sample_lz (0x27) 3D (dim 2), dmask xyzw, v[0:2] -> v[10:13],
+        for v in point {
+            words.extend([0x7E00_02FF | (next << 17), v.to_bits()]);
+            next += 1;
+        }
+        // SAMPLE_LZ(_O) 3D (dim 2), dmask xyzw, v0... -> v[10:13],
         // resource s[16:23], sampler s[24:27].
-        words.extend([0xF000_0F10 | (0x27 << 18), 0x00C4_0A00]);
+        let op = if offset.is_some() { 0x37 } else { 0x27 };
+        words.extend([0xF000_0F10 | (op << 18), 0x00C4_0A00]);
         for ch in 0..4u32 {
             // buffer_store_dword v<10+ch>, v15, s[12:15], 0 offen offset:...
             words.extend([
@@ -95,8 +104,8 @@ fn program() -> NativeProgram {
     }
 }
 
-fn translate() -> super::HostShader {
-    let mut shader = build_compute_shader(&program()).expect("translates").0;
+fn translate(cases: &[Sample]) -> super::HostShader {
+    let mut shader = build_compute_shader(&program(cases)).expect("translates").0;
     // (The tests' builder leaves the root signature's samplers out.)
     shader.static_samplers = shader
         .samplers
@@ -108,7 +117,7 @@ fn translate() -> super::HostShader {
 
 #[test]
 fn the_immediate_sampler_is_linear_with_point_mip() {
-    let shader = translate();
+    let shader = translate(&PLAIN);
     assert_eq!(shader.static_samplers[0].filter, 0x14);
     assert_eq!(shader.static_samplers[0].address, [3, 3, 3]);
 }
@@ -116,7 +125,22 @@ fn the_immediate_sampler_is_linear_with_point_mip() {
 /// The host sampler gives the trilinear values, on WARP and on hardware.
 #[test]
 fn the_host_sampler_filters_linearly() {
-    let shader = translate();
+    check_samples(&PLAIN);
+}
+
+#[test]
+fn sample_3d_lz_offset_preserves_the_signed_z_field() {
+    let center = [0.375; 3];
+    check_samples(&[
+        (center, Some([0, 0, 1])),
+        (center, Some([0, 0, -1])),
+        (center, Some([1, -1, 2])),
+        (center, Some([-1, 2, 0])),
+    ]);
+}
+
+fn check_samples(cases: &[Sample]) {
+    let shader = translate(cases);
     let texels: Vec<[f32; 4]> = (0..N * N * N)
         .map(|i| {
             [
@@ -127,7 +151,8 @@ fn the_host_sampler_filters_linearly() {
             ]
         })
         .collect();
-    let cases = cases();
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
     for (name, warp) in [("WARP", true), ("hardware", false)] {
         let Ok(host) = Host::new(warp) else {
             eprintln!("no SM 6.6 {name} device; skipped");
@@ -153,17 +178,20 @@ fn the_host_sampler_filters_linearly() {
             )
             .unwrap();
         let got: Vec<f32> = out[0].iter().copied().map(f32::from_bits).collect();
-        for (i, (p, want)) in cases.iter().enumerate() {
+        for (i, &case) in cases.iter().enumerate() {
+            let want = reference(case);
             for ch in 0..4 {
                 let g = got[4 * i + ch];
                 // The card's weights have 8 fractional bits.
                 let tolerance = 0.01 * (1.0 + want[ch].abs());
                 assert!(
                     (g - want[ch]).abs() <= tolerance,
-                    "{name} at {p:?} channel {ch}: {g} not {}",
+                    "{name} at {case:?} channel {ch}: {g} not {}",
                     want[ch]
                 );
             }
         }
+        ran += 1;
     }
+    assert!(ran > 0, "no SM 6.6 device available");
 }
