@@ -184,6 +184,66 @@ fn lane_transfer_ignores_exec_for_the_selected_lane() {
     check_lane_transfer(true);
 }
 
+#[test]
+fn bpermute_keeps_wave64_halves_independent() {
+    // RDNA 2 ISA §10.4.4: the gather indexes only a 32-lane half,
+    // even when the shader's execution mask and thread count are Wave64.
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for wave in [32, 64] {
+        let native = native_of(&[
+            0x7e04_0200, // v_mov_b32 v2, s0 (index in bytes)
+            0xdacc_0004, 0x0300_0002, // ds_bpermute_b32 v3, v2, v0 offset:4
+            0x340a_0082, // v_lshlrev_b32 v5, 2, v0
+            0xe070_1000, 0x8002_0305, // buffer_store_dword v3, v5, s[8:11], 0 offen
+        ], wave == 64, wave);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        for physical in [32, 64] {
+            let shader = lowered_on(&native, &p, &HashSet::new(), physical)
+                .unwrap_or_else(|e| panic!("guest Wave{wave} on a Wave{physical}-capable host: {e:?}"));
+            if let Some(path) = validator::Validator::default_path() {
+                validator::Validator::load(Some(&path)).unwrap().validate(&mut shader.dxil.clone()).unwrap();
+            }
+            if wave == 32 && physical == 64 {
+                // The preceding case already executes this guest's Wave32 DXIL.
+                continue;
+            }
+            for (device, warp) in [("hardware", false), ("WARP", true)] {
+                let Ok(host) = Host::new(warp) else { continue };
+                use windows::Win32::Graphics::Direct3D12::*;
+                let mut caps = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+                // SAFETY: OPTIONS1 uses this structure's layout.
+                unsafe {
+                    host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1,
+                        (&raw mut caps).cast(), size_of_val(&caps) as u32).unwrap();
+                }
+                if !caps.WaveOps.as_bool() || !(caps.WaveLaneCountMin..=caps.WaveLaneCountMax).contains(&physical) {
+                    eprintln!("{device}: no physical Wave{physical}; DXIL validation only");
+                    continue;
+                }
+                let (root, pso) = host.compute_pipeline(&shader).unwrap();
+                for address in [0u32, 3, 120, 124, 128, u32::MAX] {
+                    let mut ud = vec![0; shader.user_data_dwords().max(1) as usize];
+                    for arg in &shader.user_data {
+                        if arg.root == RootType::Constants && arg.dword == 0 {
+                            ud[arg.index as usize] = address;
+                        }
+                    }
+                    let out = host.dispatch(&root, &pso, &Dispatch {
+                        roots: vec![(0, Root::Constants(ud))], views: &[View::RawUav(wave)], samplers: &[], groups: [1, 1, 1],
+                    }).unwrap();
+                    for (lane, &got) in out[0].iter().enumerate() {
+                        let expected = (lane as u32 / 32) * 32 + address.wrapping_add(4) / 4 % 32;
+                        assert_eq!(got, expected, "{device} guest Wave{wave}/physical Wave{physical}, address {address}, lane {lane}");
+                    }
+                    ran += 1;
+                }
+            }
+        }
+    }
+    assert!(ran > 0, "no SM 6.6 host with 32- or 64-lane waves");
+}
+
 /// `program()` for a host of 32-lane waves, with the branches closing `wide` taken wave-wide.
 fn lowered(native: &NativeProgram, p: &ir::Program, wide: &HashSet<usize>) -> Result<HostShader, ShaderError> {
     lowered_on(native, p, wide, 32)

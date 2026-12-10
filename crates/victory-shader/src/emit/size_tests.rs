@@ -15,6 +15,12 @@ use crate::{ShaderError, io, ir, resource, structure};
 /// s0 and the view heap at s1; `srv`: the dwords and the stride of the used
 /// resource at the table's first entry (the third is a raw UAV).
 fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
+    build_with_first_view(words, ResourceType::Srv, srv)
+}
+
+fn build_with_first_view(
+    words: &[u32], first_kind: ResourceType, first: (u8, u32),
+) -> Result<HostShader, ShaderError> {
     let param = |root, user_data| RootParam {
         root,
         table_offset_dwords: 0,
@@ -39,7 +45,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
         vgprs: 32,
         layout: vec![param(RootType::Table, 0), param(RootType::ResourceHeap, 1)],
         used: vec![
-            range(ResourceType::Srv, 0, srv.0, srv.1),
+            range(first_kind, 0, first.0, first.1),
             range(ResourceType::Uav, 16, 4, 0),
         ],
         io: StageIo::Cs(ComputeIo {
@@ -266,6 +272,45 @@ fn a_counter_texture_is_set_by_a_store_of_one_channel() {
     assert!(program([0xF020_1108, 0x8002_0300], 0x7E06_0302).is_err()); // v3 = v2
     // A store of two channels says nothing about the view.
     assert!(program([0xF020_1308, 0x0002_0300], 0x7E06_0289).is_err());
+}
+
+#[test]
+fn image_store_sparse_dmask_writes_zero_to_unsupplied_channels() {
+    // RDNA 2 ISA §8.2.5: R/A consume consecutive VGPRs. G/B are written
+    // as zero, not left untouched. Seed all four channels to prove that.
+    let mut ran = 0;
+    for mask in [15u32, 9, 6, 1] {
+        let words = [
+            0xbe82_0300, 0xbe83_0380, // s[2:3] = table base
+            0xf40c_0201, 0xfa00_0000, // s_load_dwordx8 s[8:15], s[2:3], 0
+            0x7e00_0280, // v_mov_b32 v0, 0 (x)
+            0x7e02_0280, // v_mov_b32 v1, 0 (y)
+            0x7e08_02f2, // v_mov_b32 v4, 1.0
+            0x7e0a_02f4, // v_mov_b32 v5, 2.0
+            0x7e0c_02f6, // v_mov_b32 v6, 4.0
+            0x7e0e_02f0, // v_mov_b32 v7, 0.5
+            0xf020_1f08, 0x0002_0400, // image_store v[4:7], v[0:1], s[8:15] dmask:0xf
+            0x7e08_02f3, // v_mov_b32 v4, -1.0
+            0x7e0a_02f5, // v_mov_b32 v5, -2.0
+            0x7e0c_02f7, // v_mov_b32 v6, -4.0
+            0x7e0e_02f1, // v_mov_b32 v7, -0.5
+            0xbbfd_0000, // s_waitcnt_vscnt null, 0
+            0xbf8a_0000, // s_barrier
+            0xf020_1008 | mask << 8, 0x0002_0400,
+            0xbf81_0000,
+        ];
+        let shader = build_with_first_view(&words, ResourceType::Uav, (8, 0))
+            .unwrap_or_else(|e| panic!("dmask {mask:#x}: {e:?}"));
+        let mut supplied = [-1.0f32, -2.0, -4.0, -0.5].into_iter();
+        let expected = std::array::from_fn::<_, 4, _>(|ch| {
+            if mask & (1 << ch) != 0 { supplied.next().unwrap().to_bits() } else { 0 }
+        });
+        for (label, got) in run(&shader, &[View::TextureUav(1, 1)]) {
+            assert_eq!(got, expected, "{label} dmask {mask:#x}");
+            ran += 1;
+        }
+    }
+    assert!(ran > 0, "no SM 6.6 device");
 }
 
 /// A load past the wave's cache (GLC) of a buffer other groups write: its

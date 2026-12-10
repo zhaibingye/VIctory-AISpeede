@@ -24,6 +24,8 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
+#[path = "half_mode.rs"]
+mod half_mode;
 
 type Why = &'static str;
 
@@ -264,6 +266,7 @@ struct Lower<'a> {
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
     lane_fail: HashMap<Value, Why>,
+    half_conversions: HashMap<Site, half_mode::Round>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
     /// DXIL block per IR block (unreachable: none).
@@ -1762,20 +1765,16 @@ impl<'a> Lower<'a> {
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
-            // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
-            // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there – runs
-            // exactly in waves of 32: the thread relabelling makes each host wave one half of a
-            // console wave (lanes 32k..32k+31). Not when it crosses halves (`v_mbcnt`,
-            // `v_readlane`, `v_writelane`, `ds_(b)permute`, masks as numbers or lane-constant
-            // masks), nor when LDS may be shared within the console wave without barriers (a
-            // group over 32 threads with LDS): those still need 64-lane waves.
+            // wave64 program whose cross-lane code stays inside 32-lane halves (e.g.
+            // DPP rows, `ds_swizzle`, `ds_bpermute`, `v_permlane16` / `v_permlanex16`)
+            // can run in waves of 32: one physical wave per console half. Full-wave
+            // masks, cross-half reads, and implicit LDS ordering still need special handling.
             if wave == 64 && host_max_wave() == 32 && (console_lanes || one_wave && s.lds_dwords > 0) {
                 let crosses = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
                         || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                         || n.starts_with("ds_permute")
-                        || n.starts_with("ds_bpermute")
                         || reads_mask_as_data(x.st, i)
                 }) || lane_constant_masks(x.st)
                     || !x.st.wide.is_empty();
@@ -1840,8 +1839,8 @@ impl<'a> Lower<'a> {
                             "v_readlane"
                         } else if n == "v_writelane_b32" {
                             "v_writelane"
-                        } else if n.starts_with("ds_permute") || n.starts_with("ds_bpermute") {
-                            "ds_(b)permute"
+                        } else if n.starts_with("ds_permute") {
+                            "ds_permute"
                         } else if reads_mask_as_data(x.st, i) {
                             "mask as data"
                         } else {
@@ -1973,6 +1972,7 @@ impl<'a> Lower<'a> {
             x,
             bad,
             lane_fail: HashMap::new(),
+            half_conversions: half_mode::conversions(p),
             vals: HashMap::new(),
             floats: HashMap::new(),
             block: vec![None; p.blocks.len()],
@@ -4430,6 +4430,29 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, away, stepped, h)
     }
 
+    /// A directed conversion starts at truncation and steps away from zero
+    /// only on the selected side and only for an inexact finite input.
+    fn f16_directed(&mut self, f: V, up: bool) -> V {
+        let c = self.cur;
+        let truncated = self.f16_toward_zero(f);
+        let back = self.s.op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[truncated]);
+        let x = self.as_int(f);
+        let back = self.as_int(back);
+        let mask = self.s.m.i32(0x7fff_ffff);
+        let magnitude = self.s.m.bin(c, Bin::And, x, mask);
+        let rounded = self.s.m.bin(c, Bin::And, back, mask);
+        let inexact = self.s.m.cmp(c, pred::IUGT, magnitude, rounded);
+        let inf = self.s.m.i32(0x7f80_0000);
+        let finite = self.s.m.cmp(c, pred::IULT, magnitude, inf);
+        let zero = self.s.m.i32(0);
+        let side = self.s.m.cmp(c, if up { pred::SGE } else { pred::SLT }, x, zero);
+        let step = self.s.m.bin(c, Bin::And, inexact, finite);
+        let step = self.s.m.bin(c, Bin::And, step, side);
+        let one = self.s.m.i32(1);
+        let next = self.s.m.bin(c, Bin::Add, truncated, one);
+        self.s.m.select(c, step, next, truncated)
+    }
+
     /// `f` as an f16 in the low bits, rounded to nearest, ties to even, as the console's
     /// 16-bit float operations round, whatever the host's own conversion does: D3D lets
     /// `f32tof16` round toward zero, and the NVIDIA driver's does (measured on an RTX 4070:
@@ -5320,22 +5343,20 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, old, field)
     }
 
+    fn float_output_mods(&mut self, omod: u8, clamp: bool, mut f: V) -> V {
+        if omod != 0 {
+            let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(omod)];
+            let k = self.s.m.f32(factor.to_bits());
+            f = self.s.m.bin(self.cur, Bin::Mul, f, k);
+        }
+        if clamp { self.unary(7, f) } else { f }
+    }
+
     fn write_f(&mut self, inst: &Inst, f: V, guard: Option<V>) -> Result<(), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
-        let mut f = f;
-        match v.omod {
-            0 => {}
-            k => {
-                let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(k)];
-                let c = self.s.m.f32(factor.to_bits());
-                f = self.s.m.bin(self.cur, Bin::Mul, f, c);
-            }
-        }
-        if v.clamp {
-            f = self.unary(7, f);
-        }
+        let f = self.float_output_mods(v.omod, v.clamp, f);
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a float result outside a VGPR");
         };
@@ -5876,29 +5897,26 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if name == "ds_bpermute_b32" {
-            // Backward permute: no LDS is touched. Each lane takes the data
-            // register of the lane its address names, (address + offset) / 4
-            // within the wave; a source lane outside EXEC gives 0. (
-            // the title's checkerboard shadow-mask generators read their
-            // neighbours' samples with it; without them every shadowed light
-            // was multiplied by an empty mask.)
-            // shortcut: a source lane that is not at this instruction on the
-            // host (it left through a branch, not a guard) is read as the
-            // host gives it; the console reads 0.
+            // Backward permute touches no LDS and honors EXEC. RDNA 2 ISA
+            // §10.4.4: even in Wave64, address bits [6:2] index the caller's
+            // 32-lane half, not the full console wave.
+            // A source lane absent through a host branch (rather than a
+            // guard) is still read as the host gives it, not as zero.
             self.cross_lane(false)?;
-            if self.exchange.as_ref().is_some_and(|e| !e.1) {
-                // a console wave of 64 run as two host waves: the lane named
-                // may be in the other one
-                return Err("a lane permute across two host waves");
-            }
             let at = self.vgprs(inst, addr.as_ref().ok_or("a permute address")?, 1)?[0];
             let x = self.vgprs(inst, data.first().ok_or("a permute source")?, 1)?[0];
-            let o = self.s.m.i32(offset);
+            let o = self.s.m.i32(u32::from(*offset0));
             let at = self.s.m.bin(c, Bin::Add, at, o);
             let two = self.s.m.i32(2);
             let src = self.s.m.bin(c, Bin::LShr, at, two);
-            let last = self.s.m.i32(self.wave() - 1);
-            let src = self.s.m.bin(c, Bin::And, src, last);
+            let last = self.s.m.i32(31);
+            let mut src = self.s.m.bin(c, Bin::And, src, last);
+            if self.s.wave_size == Some(64) {
+                let lane = self.lane_index();
+                let half_bit = self.s.m.i32(32);
+                let half = self.s.m.bin(c, Bin::And, lane, half_bit);
+                src = self.s.m.bin(c, Bin::Or, src, half);
+            }
             let x = match guard {
                 Some(g) => {
                     let z = self.s.m.i32(0);
@@ -8750,7 +8768,7 @@ impl<'a> Lower<'a> {
             };
             self.src0 = Some(x);
         }
-        let r = self.valu_op(inst, guard);
+        let r = self.valu_op(inst, guard, (b, i));
         self.src0 = None;
         r
     }
@@ -8886,7 +8904,7 @@ impl<'a> Lower<'a> {
         Ok((r, enable))
     }
 
-    fn valu_op(&mut self, inst: &Inst, guard: Option<V>) -> Result<(), Why> {
+    fn valu_op(&mut self, inst: &Inst, guard: Option<V>, site: Site) -> Result<(), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -8896,6 +8914,17 @@ impl<'a> Lower<'a> {
         let s = |l: &mut Self, k| l.src(inst, k);
         let float = |l: &mut Self, r: V| l.write_f(inst, r, guard);
         let int = |l: &mut Self, r: V| l.write_i(inst, r, guard);
+        if name == "v_cvt_f16_f32" {
+            let src = f(self, 0)?;
+            let src = self.float_output_mods(v.omod, v.clamp, src);
+            let half = match self.half_conversions.get(&site).copied() {
+                Some(half_mode::Round::Nearest) => self.f16_nearest(src),
+                Some(half_mode::Round::Zero) => self.f16_toward_zero(src),
+                Some(dir) => self.f16_directed(src, dir == half_mode::Round::Up),
+                None => self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[src]),
+            };
+            return self.write_half(inst, half, guard);
+        }
         if let Some(r) = self.valu16(inst, name, guard) {
             return r;
         }
@@ -9139,11 +9168,11 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_mov_b32" => {
-                if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 {
+                if v.clamp || v.omod != 0 {
                     let a = f(self, 0)?;
                     return float(self, a);
                 }
-                let a = s(self, 0)?;
+                let a = self.modified_f32_bits(inst, 0)?;
                 int(self, a)
             }
             "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
@@ -9397,10 +9426,16 @@ impl<'a> Lower<'a> {
             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
                 let mut a = f(self, 0)?;
                 if name == "v_cvt_rpi_i32_f32" {
-                    let h = self.s.m.f32(0.5f32.to_bits());
-                    a = self.s.m.bin(c, Bin::Add, a, h);
-                }
-                if name != "v_cvt_i32_f32" && name != "v_cvt_u32_f32" {
+                    // floor(x + 0.5) on the exact sum, not on an f32 sum
+                    // that can cross an integer boundary before we floor it.
+                    let base = self.unary(27, a);
+                    let fraction = self.s.m.bin(c, Bin::Sub, a, base);
+                    let half = self.s.m.f32(0.5f32.to_bits());
+                    let up = self.s.m.cmp(c, pred::OGE, fraction, half);
+                    let one = self.s.m.f32(1.0f32.to_bits());
+                    let next = self.s.m.bin(c, Bin::Add, base, one);
+                    a = self.s.m.select(c, up, next, base);
+                } else if name == "v_cvt_flr_i32_f32" {
                     a = self.unary(27, a);
                 }
                 // D3D's conversions saturate and give 0 for NaN, as the
@@ -9513,18 +9548,6 @@ impl<'a> Lower<'a> {
                 let sh = self.s.m.i32(16);
                 let hi = self.s.m.bin(c, Bin::Shl, hi, sh);
                 let r = self.s.m.bin(c, Bin::Or, lo, hi);
-                int(self, r)
-            }
-            "v_cvt_f16_f32" if v.opsel == 0 => {
-                // Rounded to nearest even (the MODE default) into the low half.
-                let a = f(self, 0)?;
-                let r = self
-                    .s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[a]);
-                let Some(Operand::Vector { reg, .. }) = v.dst else {
-                    return Err("a 16-bit result outside a VGPR");
-                };
-                let r = self.low_half(inst, reg, r);
                 int(self, r)
             }
             "v_pack_b32_f16" => {
@@ -10279,9 +10302,7 @@ impl<'a> Lower<'a> {
             "v_cvt_norm_u16_f16",
         ];
         let all = [FLOAT1, FLOAT2, FLOAT3, INT];
-        if !all.iter().any(|l| l.contains(&name))
-            && !matches!(name, "v_cvt_f16_f32" | "v_cvt_f32_f16")
-        {
+        if !all.iter().any(|l| l.contains(&name)) && name != "v_cvt_f32_f16" {
             return None;
         }
         Some(self.valu16_op(inst, name, guard, FLOAT1, FLOAT2, FLOAT3))
@@ -10307,27 +10328,12 @@ impl<'a> Lower<'a> {
             let f = self.half_fsrc(inst, 0)?;
             return self.write_f(inst, f, guard);
         }
-        let float_result = |l: &mut Self, mut f: V| -> Result<(), Why> {
-            match v.omod {
-                0 => {}
-                k => {
-                    let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(k)];
-                    let k = l.s.m.f32(factor.to_bits());
-                    f = l.s.m.bin(l.cur, Bin::Mul, f, k);
-                }
-            }
-            if v.clamp {
-                f = l.unary(7, f);
-            }
-            // The console rounds to nearest; the host's conversion may round toward zero
-            // (NVIDIA's does), one step of the last place lower where the two differ.
+        let float_result = |l: &mut Self, f: V| -> Result<(), Why> {
+            let f = l.float_output_mods(v.omod, v.clamp, f);
+            // The host's conversion may round toward zero (NVIDIA's does).
             let h = l.s.op(l.cur, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
             l.write_half(inst, h, guard)
         };
-        if name == "v_cvt_f16_f32" {
-            let f = self.fsrc(inst, 0)?;
-            return float_result(self, f);
-        }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
@@ -11889,13 +11895,17 @@ impl<'a> Lower<'a> {
             if name != "image_store" {
                 return Err("an image store to a mip level");
             }
-            // shortcut: stores are taken to write all four channels of a
-            // float format (the console converts by the view's format).
-            // One channel goes into a view the program also counts in.
-            let counter = *dmask == 1 && self.is_counter(src);
-            if *dmask != 0xF && !counter {
-                return Err("an image store of some channels");
-            }
+            // Preserve the existing integer store path for a view also
+            // used as a counter. Sparse D16 uses a different data contract.
+            let counter = if *dmask == 0xF {
+                false
+            } else {
+                match self.is_counter(src) {
+                    true if *dmask == 1 => true,
+                    false if !*d16 => false,
+                    _ => return Err("an image store of some channels"),
+                }
+            };
             let iu = self.s.m.undef(self.s.t.i32);
             let mut cs = vec![iu; 3];
             for (k, slot) in cs.iter_mut().enumerate().take(coords) {
@@ -11932,14 +11942,22 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
+            // RDNA 2 ISA §8.2.5: a store replaces the whole element.
+            // Enabled channels consume consecutive data, and disabled
+            // channels take zero (not undef or the previous texel).
             let mut vals = Vec::new();
-            for k in 0..4u8 {
+            let mut word = 0;
+            for ch in 0..4 {
+                if *dmask & (1 << ch) == 0 {
+                    vals.push(self.s.m.f32(0));
+                    continue;
+                }
                 // d16: two f16 channels per VGPR, low half first.
-                let r = if *d16 { k / 2 } else { k };
+                let r = if *d16 { word / 2 } else { word };
                 let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
                 vals.push(if *d16 {
                     let mut x = self.i32_of(v)?;
-                    if k % 2 == 1 {
+                    if word % 2 == 1 {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
@@ -11949,6 +11967,7 @@ impl<'a> Lower<'a> {
                 } else {
                     self.float_of(v)?
                 });
+                word += 1;
             }
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);

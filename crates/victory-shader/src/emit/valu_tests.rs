@@ -399,6 +399,98 @@ fn float_sign_modifiers_on_selection_and_classification_preserve_payload() {
 }
 
 #[test]
+fn v_mov_b32_sign_only_preserves_float_bits() {
+    // v_mov_b32_e64 v0, -|v1|: a move with sign modifiers, not FP arithmetic.
+    let shader = build_valu_cs(&vop3_mod(0x181, 0, vgpr(1), 0, 0, 1, 1, 0, false));
+    let cases = [0x7f80_0123, 1, 0x8000_0001, 0, 0x8000_0000, (-2.0f32).to_bits()]
+        .map(|bits| [bits, 0, 0, 0]);
+    let mut failures = Vec::new();
+    run_cases(&shader, &cases, |backend, _, [bits, ..], got| {
+        let want = bits | 0x8000_0000;
+        if got != want {
+            failures.push(format!("{backend}: -abs({bits:#010x}) = {got:#010x}, want {want:#010x}"));
+        }
+    });
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn cvt_rpi_rounds_the_exact_sum() {
+    // RDNA 2 ISA §12.8: floor(x + 0.5) with ties toward positive infinity.
+    let shader = build_valu_cs(&[vop1(0x00c, 0, vgpr(1))]);
+    let cases = [
+        0x3eff_ffff, 0x3f00_0000, 0x3f00_0001,
+        0xbeff_ffff, 0xbf00_0000, 0xbf00_0001,
+        0x3fc0_0000, 0xbfc0_0000, 0x4b00_0001, 0xcb00_0001, 0x4b7f_ffff,
+        0, 0x8000_0000, 0x4eff_ffff, 0x4f00_0000, 0xcf00_0001, 0x7f80_0000, 0xff80_0000,
+    ].map(|x| [x, 0, 0, 0]);
+    let mut failures = Vec::new();
+    run_cases(&shader, &cases, |backend, _, [x, ..], got| {
+        let want = ((f64::from(f32::from_bits(x)) + 0.5).floor() as i32) as u32;
+        if got != want {
+            failures.push(format!("{backend}: input {x:#010x}: {got:#010x} != {want:#010x}"));
+        }
+    });
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn explicit_half_round_controls_float_conversion() {
+    // Table 24: nearest-even, +inf, -inf, zero. Use exact binary inputs:
+    // midpoints of opposite parity, an exact half, overflow and underflow.
+    let values = [
+        1.0f32 + 1.0 / 2048.0,
+        1.0 + 3.0 / 2048.0,
+        1.0,
+        65520.0,
+        2f32.powi(-25),
+    ];
+    let nearest = [0x3c00, 0x3c02, 0x3c00, 0x7c00, 0];
+    let trunc = [0x3c00, 0x3c01, 0x3c00, 0x7bff, 0];
+    let cases: Vec<_> = [1.0, -1.0]
+        .into_iter()
+        .flat_map(|sign| values.map(|x| [(sign * x).to_bits(), 0, 0, 0]))
+        .collect();
+    let mut failures = Vec::new();
+    for mode in 0..4 {
+        for (encoding, set) in [
+            ("s_setreg_imm32", vec![0xba80_0881, mode]),
+            ("s_round_mode", vec![0xbfa4_0000 | mode << 2]),
+        ] {
+            let mut body = set;
+            body.extend([vop1(1, 0, 128), vop1(0x00a, 0, vgpr(1))]);
+            let shader = build_valu_cs(&body);
+            run_cases(&shader, &cases, |backend, i, _, got| {
+                let neg = i >= values.len();
+                let k = i % values.len();
+                let round_away = mode == if neg { 2 } else { 1 };
+                let want = if mode == 0 {
+                    nearest[k]
+                } else {
+                    trunc[k] + u32::from(round_away && k != 2)
+                } | if neg { 0x8000 } else { 0 };
+                if got != want {
+                    failures.push(format!("{backend}: {encoding} mode {mode}, case {i}: {got:#06x} != {want:#06x}"));
+                }
+            });
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn packed_half_rtz_ignores_an_explicit_round_mode() {
+    // The packed RTZ opcode, unlike v_cvt_f16_f32, explicitly ignores MODE.
+    let mut body = vec![0xbfa4_0004]; // s_round_mode: half rounding toward +infinity
+    body.extend(vop3(0x12f, 0, vgpr(1), vgpr(2), 0));
+    let shader = build_valu_cs(&body);
+    let input = (1.0f32 + 3.0 / 2048.0).to_bits();
+    run_cases(&shader, &[[input, input | 0x8000_0000, 0, 0]], |backend, _, _, got| {
+        assert_eq!(got, 0xbc01_3c01, "{backend}");
+    });
+}
+
+#[test]
 fn scalar_quad_masks_pack_nibbles_and_set_scc() {
     let pack_words = |opcode: u32| {
         [
