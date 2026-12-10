@@ -262,6 +262,87 @@ fn run_cases_on(
     assert!(ran > 0, "no SM 6.6 device available ({devices:?})");
 }
 
+/// Makes SCC observable as 0 or 1 through an ordinary GFX10 consumer.
+fn scalar_scc_shader(sop: &[u32]) -> HostShader {
+    let mut words = sop.to_vec();
+    words.extend([
+        sop2(0x0a, 17, 129, 128), // s_cselect_b32 s17, 1, 0
+        vop1(1, 0, sgpr(17)),    // v_mov_b32 v0, s17
+    ]);
+    build_valu_cs(&words)
+}
+
+#[test]
+fn scalar_scc_min_max_reports_whether_src0_was_selected() {
+    // AMD RDNA 2 ISA §12.1: SCC = the comparison, with ties going to src1.
+    let cases = [[5, 1, 0, 0], [0, 5, 0, 0], [7, 7, 0, 0], [u32::MAX, 0, 0, 0], [0, u32::MAX, 0, 0]];
+    let mut differences = Vec::new();
+    for op in 6..=9 {
+        let shader = scalar_scc_shader(&[sop2(op, 16, 0, 1)]);
+        run_cases(&shader, &cases, |backend, _, [a, b, ..], got| {
+            let expected = u32::from(match op {
+                6 => (a as i32) < (b as i32),
+                7 => a < b,
+                8 => (a as i32) > (b as i32),
+                9 => a > b,
+                _ => unreachable!(),
+            });
+            if got != expected {
+                differences.push(format!("{backend}: SOP2 {op:#x}, {a:#010x}, {b:#010x}: {got} != {expected}"));
+            }
+        });
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+#[test]
+fn scalar_scc_shift_left_add_reports_carry_of_full_sum() {
+    // AMD RDNA 2 ISA §12.1: measure overflow before truncating the shift or sum.
+    let cases = [
+        [1, 1, 0, 0], [0x8000_0000, 0, 0, 0], [1, u32::MAX, 0, 0],
+        [0, 0, 0, 0], [u32::MAX, u32::MAX, 0, 0],
+    ];
+    let mut differences = Vec::new();
+    for shift in 1..=4 {
+        let op = 0x2d + shift;
+        let shader = scalar_scc_shader(&[sop2(op, 16, 0, 1)]);
+        run_cases(&shader, &cases, |backend, _, [a, b, ..], got| {
+            let wide = (u64::from(a) << shift) + u64::from(b);
+            let expected = u32::from(wide > u64::from(u32::MAX));
+            if got != expected {
+                differences.push(format!("{backend}: shift {shift}, {a:#010x}, {b:#010x}: {got} != {expected}"));
+            }
+        });
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+#[test]
+fn scalar_scc_signed_add_sub_report_signed_overflow_not_carry() {
+    // AMD RDNA 2 ISA §§12.1–12.2: signed ADD, SUB and ADDK each publish overflow.
+    let cases = [
+        [0x7fff_ffff, 1, 0, 0], [0x8000_0000, u32::MAX, 0, 0],
+        [0x8000_0000, 1, 0, 0], [0x7fff_ffff, u32::MAX, 0, 0],
+        [u32::MAX, 2, 0, 0], [2, 1, 0, 0], [0, 0, 0, 0],
+    ];
+    for op in [2, 3] {
+        let shader = scalar_scc_shader(&[sop2(op, 16, 0, 1)]);
+        run_cases(&shader, &cases, |backend, _, [a, b, ..], got| {
+            let (a, b) = (a as i32, b as i32);
+            let overflow = if op == 2 { a.overflowing_add(b).1 } else { a.overflowing_sub(b).1 };
+            assert_eq!(got, u32::from(overflow), "{backend}: SOP2 {op}, {a}, {b}");
+        });
+    }
+    for imm in [-1i16, 1] {
+        let addk = 0xB000_0000 | (0x0f << 23) | (16 << 16) | u32::from(imm as u16);
+        let shader = scalar_scc_shader(&[s_mov_b32(16, 0), addk]);
+        run_cases(&shader, &cases, |backend, _, [a, ..], got| {
+            let a = a as i32;
+            assert_eq!(got, u32::from(a.overflowing_add(i32::from(imm)).1), "{backend}: addk {a}, {imm}");
+        });
+    }
+}
+
 #[test]
 fn scalar_quad_masks_pack_nibbles_and_set_scc() {
     let pack_words = |opcode: u32| {

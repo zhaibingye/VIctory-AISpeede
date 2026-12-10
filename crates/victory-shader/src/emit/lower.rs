@@ -6705,19 +6705,21 @@ impl<'a> Lower<'a> {
                 } else {
                     src32(self, 1)?
                 };
-                let r = self.s.m.bin(c, Bin::Add, a, b);
-                let carry = if name == "s_add_u32" {
-                    Some(self.s.m.cmp(c, pred::IULT, r, a))
+                let (r, flag) = if name == "s_add_u32" {
+                    self.add_sub_carry(c, true, a, b, None)
                 } else {
-                    None
+                    self.add_sub_overflow(c, true, a, b)
                 };
-                (r, carry)
+                (r, Some(flag))
             }
             "s_sub_u32" | "s_sub_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let r = self.s.m.bin(c, Bin::Sub, a, b);
-                let carry = (name == "s_sub_u32").then(|| self.s.m.cmp(c, pred::IULT, a, b));
-                (r, carry)
+                let (r, flag) = if name == "s_sub_u32" {
+                    self.add_sub_carry(c, false, a, b, None)
+                } else {
+                    self.add_sub_overflow(c, false, a, b)
+                };
+                (r, Some(flag))
             }
             "s_addc_u32" | "s_subb_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -6796,9 +6798,18 @@ impl<'a> Lower<'a> {
             }
             "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let k = self.s.m.i32(u32::from(name.as_bytes()[6] - b'0'));
+                let shift = u32::from(name.as_bytes()[6] - b'0');
+                let k = self.s.m.i32(shift);
                 let t = self.s.m.bin(c, Bin::Shl, a, k);
-                (self.s.m.bin(c, Bin::Add, t, b), None)
+                // SCC sees overflow in the untruncated expression, even
+                // when the shift loses bits and the subsequent add does not.
+                let high_at = self.s.m.i32(32 - shift);
+                let high = self.s.m.bin(c, Bin::LShr, a, high_at);
+                let zero = self.s.m.i32(0);
+                let shift_overflow = self.s.m.cmp(c, pred::NE, high, zero);
+                let (r, carry) = self.add_sub_carry(c, true, t, b, None);
+                let overflow = self.s.m.bin(c, Bin::Or, shift_overflow, carry);
+                (r, Some(overflow))
             }
             "s_min_u32" | "s_max_u32" | "s_min_i32" | "s_max_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -6808,8 +6819,9 @@ impl<'a> Lower<'a> {
                     "s_min_i32" => pred::SLT,
                     _ => pred::SGT,
                 };
+                // SCC reports the selection, not whether the result is nonzero.
                 let t = self.s.m.cmp(c, p, a, b);
-                (self.s.m.select(c, t, a, b), None)
+                (self.s.m.select(c, t, a, b), Some(t))
             }
             "s_abs_i32" => {
                 let a = src32(self, 0)?;
@@ -6920,6 +6932,19 @@ impl<'a> Lower<'a> {
             carry = self.s.m.bin(c, Bin::Or, carry, more);
         }
         (r, carry)
+    }
+
+    /// Wrapped i32 result and its signed overflow flag (RDNA 2 ISA §12.1).
+    fn add_sub_overflow(&mut self, c: usize, add: bool, a: V, b: V) -> (V, V) {
+        let op = if add { Bin::Add } else { Bin::Sub };
+        let r = self.s.m.bin(c, op, a, b);
+        // The result must change the sign of a, and a and b must start with
+        // equal signs for addition or opposite signs for subtraction.
+        let changed = self.s.m.bin(c, Bin::Xor, a, r);
+        let at_risk = self.s.m.bin(c, Bin::Xor, if add { r } else { a }, b);
+        let sign = self.s.m.bin(c, Bin::And, changed, at_risk);
+        let zero = self.s.m.i32(0);
+        (r, self.s.m.cmp(c, pred::SLT, sign, zero))
     }
 
     fn scc_in(&mut self, inst: &Inst) -> Result<V, Why> {
