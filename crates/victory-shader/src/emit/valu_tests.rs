@@ -399,6 +399,70 @@ fn float_sign_modifiers_on_selection_and_classification_preserve_payload() {
 }
 
 #[test]
+fn whole_wave_half_add_preserves_the_inline_constant() {
+    // 240..248 encode f16 floats for V_ADD_F16, not the low word of
+    // their f32 representation. Compare ordinary VALU and the symbolic
+    // lowering of a section opened by s_or_saveexec -1.
+    let halves = [
+        0x3800, 0xb800, 0x3c00, 0xbc00, 0x4000, 0xc000, 0x4400, 0xc400, 0x3118,
+    ];
+    let mut failures = Vec::new();
+    for in_section in [false, true] {
+        for (i, want) in halves.into_iter().enumerate() {
+            let mut body = Vec::new();
+            if in_section {
+                body.push(0xbe90_3dc1); // s_or_saveexec_b32 s16, -1
+            }
+            // Establish both constants inside the simulated section.
+            body.extend([vop1(1, 0, 128), vop1(1, 2, 128)]);
+            body.push(vop2(0x32, 0, 240 + i as u16, 2)); // v_add_f16 v0, inline, v2
+            if in_section {
+                body.push(0xbefe_0310); // restore exec_lo from s16
+            }
+            let shader = build_valu_cs(&body);
+            run_cases(&shader, &[[0; 4]], |backend, _, _, got| {
+                if got != want {
+                    failures.push(format!(
+                        "{backend} section={in_section}, inline {}: {got:#010x} != {want:#010x}",
+                        240 + i,
+                    ));
+                }
+            });
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn a_provably_finite_scalar_loop_runs_past_the_default_cap() {
+    // Bounding this loop does not depend on the input or a memory load.
+    // GFX10 will always leave after the specified number of iterations.
+    for end in [3u32, 4096, 4097] {
+        let shader = build_valu_cs(&[
+            s_mov_b32(16, 128), // s16 = 0
+            sop2(0, 16, 16, 129), // loop: s16 += 1
+            0xbf0a_ff10, end, // s_cmp_lt_u32 s16, end
+            0xbf85_fffc, // s_cbranch_scc1 loop
+            vop1(1, 0, sgpr(16)),
+        ]);
+        run_cases(&shader, &[[0; 4]], |backend, _, _, got| {
+            assert_eq!(got, end, "{backend}: finite loop {end} was truncated");
+        });
+    }
+    // The same request from user data cannot be statically proved.
+    let dynamic = build_valu_cs(&[
+        s_mov_b32(16, 128),
+        sop2(0, 16, 16, 129),
+        0xbf0a_0010, // s_cmp_lt_u32 s16, s0
+        0xbf85_fffd, // s_cbranch_scc1 loop
+        vop1(1, 0, sgpr(16)),
+    ]);
+    run_cases(&dynamic, &[[4097, 0, 0, 0]], |backend, _, _, got| {
+        assert_eq!(got, 4096, "{backend}: unproved loop lost its safety cap");
+    });
+}
+
+#[test]
 fn div_scale_large_quotient_only_prescales_the_denominator() {
     // RDNA 2 ISA §12.12: exponent(N)-exponent(D) >= 96 selects
     // D * 2^64 (for the denominator), N as-is, and sets the scale bit.

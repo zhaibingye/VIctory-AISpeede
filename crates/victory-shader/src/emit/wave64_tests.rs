@@ -328,6 +328,26 @@ fn standalone_readfirstlane_uses_the_entire_guest_wave() {
 }
 
 #[test]
+fn readfirstlane_of_a_mac_observes_its_implicit_vgpr_input() {
+    // Source 0 and v5 are alike, but v2 is the lane-dependent accumulator
+    // and has a smaller register number than the explicit vector source.
+    let body = [
+        0x7e04_0d00, // v_cvt_f32_u32 v2, v0 (lane number)
+        0x7e0a_02f2, // v_mov_b32 v5, 1.0
+        0x5604_0af2, // v_fmac_f32 v2, 1.0, v5: v2 += 1.0
+        0x7e0c_0502, // v_readfirstlane_b32 s6, v2
+        0x7e08_0206, // v_mov_b32 v4, s6
+        0x340a_0082, // v_lshlrev_b32 v5, 2, v0
+        0xe070_1000, 0x8002_0405, // store selected word by lane
+    ];
+    for wave64 in [false, true] {
+        read_lanes_on_wave32(wave64, &body, &[0], |_, lane, got| {
+            assert_eq!(got, 1.0f32.to_bits(), "Wave64={wave64}, lane {lane}, got {:?}", f32::from_bits(got));
+        });
+    }
+}
+
+#[test]
 fn dpp_fetch_inactive_controls_the_source_not_the_destination() {
     // Choose lane 1 of each quad / octet, including when that source has
     // EXEC clear. The other active destinations must still write; the

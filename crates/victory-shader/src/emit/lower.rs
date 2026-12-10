@@ -26,6 +26,8 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 pub(super) mod intersect;
 #[path = "half_mode.rs"]
 mod half_mode;
+#[path = "loop_trips.rs"]
+mod loop_trips;
 
 type Why = &'static str;
 
@@ -190,14 +192,6 @@ fn ordered_section(p: &Program) -> HashSet<Site> {
         }
     }
     section
-}
-
-/// The f16 bits of inline float constant `c` (240..=248: 0.5, -0.5, 1.0,
-/// -1.0, 2.0, -2.0, 4.0, -4.0, 1/(2 pi)).
-fn inline_f16(c: u8) -> u32 {
-    [
-        0x3800, 0xB800, 0x3C00, 0xBC00, 0x4000, 0xC000, 0x4400, 0xC400, 0x3118,
-    ][usize::from(c - 240)]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -638,7 +632,7 @@ fn lane_uniform(
             if st.guards[b][i].is_some() {
                 continue; // lanes outside EXEC keep another value
             }
-            let ops: Vec<Operand> = match &inst.fields {
+            let ops = match &inst.fields {
                 Fields::Valu(v)
                     if v.dpp.is_none()
                         && v.sdwa.is_none()
@@ -646,7 +640,7 @@ fn lane_uniform(
                         && !name.starts_with("v_cmpx")
                         && !name.contains("lane") =>
                 {
-                    v.src.clone()
+                    &v.src
                 }
                 Fields::Ds {
                     addr: Some(Operand::Vector { reg, dwords: 1 }),
@@ -660,19 +654,20 @@ fn lane_uniform(
                 }
                 _ => continue,
             };
-            let alike = ops.iter().all(|op| match *op {
-                Operand::Vector { reg, .. } => {
-                    // every dword of the operand the instruction reads from that register on
-                    let read: Vec<Value> =
-                        inst.reads.iter().filter(|r| matches!(r.0, Reg::V(x) if x >= reg)).map(|r| r.1).collect();
-                    !read.is_empty() && read.iter().all(|x| same.contains(x))
-                }
-                // a scalar is one value; a lane mask is not, unless a compare of such values made it
-                Operand::Scalar { code, .. } if code != NULL => {
-                    inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || same.contains(&x))
-                }
-                _ => true,
-            });
+            // SSA records every VGPR dword read, including implicit inputs
+            // such as a MAC's old destination. The encoding's src list does not.
+            let alike = inst
+                .reads
+                .iter()
+                .all(|&(r, x)| !matches!(r, Reg::V(_)) || same.contains(&x))
+                && ops.iter().all(|op| match *op {
+                    // A scalar is one value; a lane mask is not, unless a
+                    // compare of uniform values made it.
+                    Operand::Scalar { code, .. } if code != NULL => {
+                        inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || same.contains(&x))
+                    }
+                    _ => true,
+                });
             if alike {
                 same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
             }
@@ -4227,7 +4222,7 @@ impl<'a> Lower<'a> {
     /// #458 gave the high half the constant too).
     fn f16_operand(&mut self, inst: &Inst, op: &Operand) -> Result<V, Why> {
         match *op {
-            Operand::Const(c @ 240..=248) => Ok(self.s.m.i32(inline_f16(c))),
+            Operand::Const(c @ 240..=248) => Ok(self.s.m.i32(crate::gfx10::inline_f16(c))),
             _ => self.operand(inst, op),
         }
     }
@@ -13610,16 +13605,21 @@ impl<'a> Lower<'a> {
         // runs to the limit in every lane. A million iterations a pixel
         // hung the GPU for seconds a draw until Windows reset it
         // (PS_Textured_Eight, 2026-11-24, run 12).
-        // shortcut: a pixel loop past 128 iterations, a vertex or mesh loop
-        // past 256 or a compute loop past 4,096 is cut short. (They were
-        // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
-        // 14-25 frames in, in a minimap or shadow mesh draw; with every
-        // loop cut at 64 it ran 90 frames. Raise them again once shaders
-        // stop reading data that is not there yet.)
+        // Data-dependent and otherwise unproved loops keep the stage cap.
+        // Enlarge the default only for a bounded count proven from the SSA
+        // counter and latch; an explicit diagnostics limit still wins.
         let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
+            LOOP_LIMIT => {
+                let default = if self.s.pixel {
+                    1 << 7
+                } else if self.s.mesh.is_some() || self.s.threads.is_none() {
+                    1 << 8
+                } else {
+                    1 << 12
+                };
+                let proved = loop_trips::trip_count(self.x.p, &self.rpo, &self.def_block, to);
+                proved.map_or(default, |n| n.max(default))
+            }
             named => named,
         };
         let limit = self.s.m.i32(limit);

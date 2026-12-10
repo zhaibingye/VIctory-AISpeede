@@ -29,6 +29,13 @@ pub(crate) const fn lane_select_mask(wave64: bool) -> u32 {
     if wave64 { 63 } else { 31 }
 }
 
+/// FP16 interpretation of a float inline constant (source codes 240–248).
+pub(crate) fn inline_f16(code: u8) -> u32 {
+    [
+        0x3800, 0xb800, 0x3c00, 0xbc00, 0x4000, 0xc000, 0x4400, 0xc400, 0x3118,
+    ][usize::from(code - 240)]
+}
+
 pub(crate) fn unpredicated_lane_access(name: &str) -> bool {
     matches!(name, "v_readlane_b32" | "v_writelane_b32")
 }
