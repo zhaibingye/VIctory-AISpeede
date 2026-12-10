@@ -994,6 +994,17 @@ fn transition(
 pub enum View<'a> {
     /// An RGBA32F texture SRV (width, height, texels).
     Texture(u32, u32, &'a [[f32; 4]]),
+    /// An R32_FLOAT 2D SRV for comparison sampling.
+    CompareTexture(u32, u32, &'a [f32]),
+    /// An RGBA32F array SRV; `None` height denotes a 1D array. Texels
+    /// are in D3D subresource order (all mips of one layer, then the next layer).
+    TextureArray {
+        width: u32,
+        height: Option<u32>,
+        layers: u16,
+        mips: u16,
+        texels: &'a [[f32; 4]],
+    },
     /// An RGBA32F cube SRV (face size, mip count, texels in D3D subresource order).
     Cube(u32, u16, &'a [[f32; 4]]),
     /// An RGBA32F 3D texture SRV (width, height, depth, texels x fastest).
@@ -1110,20 +1121,15 @@ impl Host {
                 Flags: flags,
                 ..Default::default()
             };
-            // Texel words: 4 for RGBA32F, 1 for R32_UINT.
             let footprint_as =
-                |r: &ID3D12Resource, w: u32, h: u32, words: u32| D3D12_TEXTURE_COPY_LOCATION {
+                |r: &ID3D12Resource, w: u32, h: u32, words: u32, format| D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::transmute_copy(r),
                     Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                         PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                             Offset: 0,
                             Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                                Format: if words == 1 {
-                                    DXGI_FORMAT_R32_UINT
-                                } else {
-                                    DXGI_FORMAT_R32G32B32A32_FLOAT
-                                },
+                                Format: format,
                                 Width: w,
                                 Height: h,
                                 Depth: 1,
@@ -1132,7 +1138,9 @@ impl Host {
                         },
                     },
                 };
-            let footprint = |r: &ID3D12Resource, w: u32, h: u32| footprint_as(r, w, h, 4);
+            let footprint = |r: &ID3D12Resource, w: u32, h: u32| {
+                footprint_as(r, w, h, 4, DXGI_FORMAT_R32G32B32A32_FLOAT)
+            };
             let subresource = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(r),
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -1219,24 +1227,37 @@ impl Host {
                         dev.CreateShaderResourceView(&tex, None, at);
                         keep.push(tex);
                     }
-                    View::Texture(..) | View::Cube(..) => {
-                        let (w, h, mut texels, faces, mips) = match *v {
-                            View::Texture(w, h, t) => (w, h, t, 1, 1),
-                            View::Cube(n, mips, t) => (n, n, t, 6, mips),
+                    View::Texture(..) | View::CompareTexture(..) | View::TextureArray { .. } | View::Cube(..) => {
+                        let (w, height, mut texels, layers, mips) = match *v {
+                            View::Texture(w, h, t) => (w, Some(h), t.as_flattened(), 1, 1),
+                            View::CompareTexture(w, h, t) => (w, Some(h), t, 1, 1),
+                            View::TextureArray { width, height, layers, mips, texels } => {
+                                (width, height, texels.as_flattened(), layers, mips)
+                            }
+                            View::Cube(n, mips, t) => (n, Some(n), t.as_flattened(), 6, mips),
                             _ => unreachable!(),
                         };
-                        let mut desc = texture(w, h, D3D12_RESOURCE_FLAG_NONE);
-                        desc.DepthOrArraySize = faces as u16;
+                        let (format, words) = match v {
+                            View::CompareTexture(..) => (DXGI_FORMAT_R32_FLOAT, 1),
+                            _ => (DXGI_FORMAT_R32G32B32A32_FLOAT, 4),
+                        };
+                        let h = height.unwrap_or(1);
+                        let mut desc = texture_as(w, h, D3D12_RESOURCE_FLAG_NONE, format);
+                        if height.is_none() {
+                            desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+                        }
+                        desc.DepthOrArraySize = layers;
                         desc.MipLevels = mips;
                         let tex = make(
                             D3D12_HEAP_TYPE_DEFAULT,
                             &desc,
                             D3D12_RESOURCE_STATE_COPY_DEST,
                         )?;
-                        for sub in 0..u32::from(mips) * faces {
+                        for sub in 0..u32::from(mips) * u32::from(layers) {
                             let mip = sub % u32::from(mips);
                             let (w, h) = ((w >> mip).max(1), (h >> mip).max(1));
-                            let pitch = (w as usize * 16).next_multiple_of(256);
+                            let row_words = (w * words) as usize;
+                            let pitch = (row_words * 4).next_multiple_of(256);
                             let upload = make(
                                 D3D12_HEAP_TYPE_UPLOAD,
                                 &buffer((pitch * h as usize) as u64, D3D12_RESOURCE_FLAG_NONE),
@@ -1244,14 +1265,13 @@ impl Host {
                             )?;
                             let mut p = std::ptr::null_mut();
                             upload.Map(0, None, Some(&mut p)).map_err(err)?;
-                            let (level, rest) = texels.split_at((w * h) as usize);
+                            let (level, rest) = texels.split_at(row_words * h as usize);
                             texels = rest;
-                            for y in 0..h as usize {
-                                let row = &level[y * w as usize..(y + 1) * w as usize];
+                            for (y, row) in level.chunks_exact(row_words).enumerate() {
                                 std::ptr::copy_nonoverlapping(
                                     row.as_ptr().cast::<u8>(),
                                     p.cast::<u8>().add(y * pitch),
-                                    row.len() * 16,
+                                    row.len() * 4,
                                 );
                             }
                             upload.Unmap(0, None);
@@ -1262,7 +1282,7 @@ impl Host {
                                 0,
                                 0,
                                 0,
-                                &footprint(&upload, w, h),
+                                &footprint_as(&upload, w, h, words, format),
                                 None,
                             );
                             keep.push(upload);
@@ -1285,7 +1305,7 @@ impl Host {
                         };
                         dev.CreateShaderResourceView(
                             &tex,
-                            (faces == 6).then_some(&cube as *const _),
+                            matches!(v, View::Cube(..)).then_some(&cube as *const _),
                             at,
                         );
                         keep.push(tex);
@@ -1509,7 +1529,11 @@ impl Host {
                 )]);
                 match size {
                     Some((w, h)) => list.CopyTextureRegion(
-                        &footprint_as(rb, *w, *h, *n),
+                        &footprint_as(rb, *w, *h, *n, if *n == 1 {
+                            DXGI_FORMAT_R32_UINT
+                        } else {
+                            DXGI_FORMAT_R32G32B32A32_FLOAT
+                        }),
                         0,
                         0,
                         0,

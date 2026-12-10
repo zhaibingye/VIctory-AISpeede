@@ -11780,7 +11780,7 @@ impl<'a> Lower<'a> {
             // sized only.
             3 if name.starts_with("image_sample")
                 || name.starts_with("image_gather")
-                || name == "image_get_resinfo" =>
+                || matches!(name, "image_get_lod" | "image_get_resinfo") =>
             {
                 (5, 3)
             }
@@ -12047,9 +12047,9 @@ impl<'a> Lower<'a> {
             _ => return Err(name),
         };
         if op == 72 {
-            // Width, height, depth or layers, levels (per dmask) of the level
-            // in the first address: DXIL's dimensions; a channel DXIL leaves
-            // out reads 1 (UAVs: one level).
+            // Guest RESINFO returns width, height, depth/layers, levels.
+            // DXIL compacts the 1D-array size into its second component;
+            // put it back in depth and supply 1 for the absent height.
             let h = self.handle(site, src, false, props)?;
             let mip = if uav {
                 self.s.m.undef(self.s.t.i32)
@@ -12062,19 +12062,19 @@ impl<'a> Lower<'a> {
                 .s
                 .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
             let one = self.s.m.i32(1);
-            let present = match kind {
-                1 => [true, false, false, true],
-                2 | 5 | 6 => [true, true, false, true],
-                _ => [true, true, true, true],
+            let slots = match kind {
+                1 => [Some(0), None, None, Some(3)],
+                2 | 5 => [Some(0), Some(1), None, Some(3)],
+                6 => [Some(0), None, Some(1), Some(3)],
+                _ => [Some(0), Some(1), Some(2), Some(3)],
             };
             let Operand::Vector { reg, .. } = *data else {
                 return Err("an image result");
             };
             for (k, ch) in (0..4u32).filter(|ch| dmask >> ch & 1 != 0).enumerate() {
-                let x = if ch == 3 && uav || !present[ch as usize] {
-                    one
-                } else {
-                    self.s.m.extract(c, d, ch)
+                let x = match slots[ch as usize] {
+                    Some(slot) if ch != 3 || !uav => self.s.m.extract(c, d, slot),
+                    _ => one,
                 };
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
@@ -12097,8 +12097,8 @@ impl<'a> Lower<'a> {
             // Comparison: the reference value is the first address after
             // the bias, and the sampler is a comparison sampler.
             let cmp = matches!(op, 64 | 65);
-            if cmp && (*a16 || dmask.count_ones() != 1) {
-                return Err("a comparison sample of 16-bit coordinates or several channels");
+            if cmp && dmask.count_ones() != 1 {
+                return Err("a comparison sample of several channels");
             }
             let mut sampler_choice: Option<(V, Vec<u32>)> = None;
             let sh = match ss {
@@ -12148,8 +12148,8 @@ impl<'a> Lower<'a> {
                     l.as_float(x)
                 }
             };
-            if kind == 5 && (*unorm || op == 81) {
-                return Err("a cube sample with texel coordinates or a level query");
+            if kind == 5 && *unorm {
+                return Err("a cube sample with texel coordinates");
             }
             // CalculateLOD has no array-layer operand. DXIL requires the
             // positions past the spatial dimension to remain undef.
@@ -12391,8 +12391,7 @@ impl<'a> Lower<'a> {
                         return Err("a gather of several channels");
                     }
                     if matches!(name, "image_gather4_l" | "image_gather4_l_o")
-                        && coords == 2
-                        && spatial == 2
+                        && matches!(kind, 2 | 7)
                     {
                         // The host's gather has no level: it read level 0
                         // where the title names one (the depth pyramid its
@@ -12424,6 +12423,19 @@ impl<'a> Lower<'a> {
                             .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
                         let half = self.s.m.f32(0.5f32.to_bits());
                         let one = self.s.m.f32(1.0f32.to_bits());
+                        // Unlike XY, the array slice does not scale with the
+                        // mip size and does not receive a texel offset.
+                        let slice = if kind == 7 {
+                            let layers = self.s.m.extract(c, d, 2);
+                            let layers = self.s.m.cast(c, Cast::UiToFp, layers, f32t);
+                            let max = self.s.m.bin(c, Bin::Sub, layers, one);
+                            let slice = self.unary(26, cs[2]);
+                            let slice = self.binary(35, slice, zero);
+                            let slice = self.binary(36, slice, max);
+                            self.s.m.cast(c, Cast::FpToSi, slice, i32t)
+                        } else {
+                            iu
+                        };
                         let (mut lo, mut hi) = ([iu; 2], [iu; 2]);
                         for k in 0..2 {
                             let n = self.s.m.extract(c, d, k as u32);
@@ -12453,7 +12465,7 @@ impl<'a> Lower<'a> {
                                 Attr::ReadOnly,
                                 self.s.t.res_ret,
                                 66,
-                                &[h, mip, x, y, iu, iu, iu, iu],
+                                &[h, mip, x, y, slice, iu, iu, iu],
                             );
                             *slot = self.s.m.extract(c, r, ch);
                             read = Some(r);

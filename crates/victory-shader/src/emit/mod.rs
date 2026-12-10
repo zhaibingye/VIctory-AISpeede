@@ -89,6 +89,8 @@ mod diff_tests;
 #[cfg(all(test, windows))]
 mod filter3d_tests;
 #[cfg(all(test, windows))]
+mod image_address_tests;
+#[cfg(all(test, windows))]
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
@@ -1611,7 +1613,8 @@ mod tests {
     }
 
     // DXIL CalculateLOD takes the spatial coordinates, not the array layer.
-    // The validator rejects non-undef operands outside that spatial dimension.
+    // A cube passes all three components of its direction, after the
+    // same face-to-direction conversion used by ordinary cube samples.
     #[cfg(windows)]
     #[test]
     fn image_get_lod_does_not_pass_array_layer_to_dxil() {
@@ -1628,12 +1631,25 @@ mod tests {
         let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
         let container = Container::parse(&bytes).unwrap();
         let mut failures = Vec::new();
-        for (dim, label) in [(0, "1D"), (1, "2D"), (2, "3D"), (4, "1DArray"), (5, "2DArray")] {
+        for (dim, label, a16) in [
+            (0, "1D", false), (1, "2D", false), (2, "3D", false),
+            (4, "1DArray", false), (5, "2DArray", false),
+            (3, "Cube", false), (3, "Cube A16", true),
+        ] {
+            // A plain +X cube face: S=1.25, T=1.75 represent the
+            // direction (1, -0.5, +0.5). A16 stores S/T in one dword.
+            let coords = if a16 {
+                [0x3f00_3d00, 0, 0]
+            } else if dim == 3 {
+                [1.25f32.to_bits(), 1.75f32.to_bits(), 0]
+            } else {
+                [0.5f32.to_bits(), 1.0f32.to_bits(), 2.0f32.to_bits()]
+            };
             let words = [
                 0xBE81_0380u32, 0xF40C_0000, 0xFA00_0000, // SRV s[0:7] from table s[0:1]
                 0xBE88_0380, 0xBE89_0380, 0xBE8A_0380, 0xBE8B_0380, // immediate sampler s[8:11]
-                0x7E00_02F0, 0x7E02_02F2, 0x7E04_02F4, // v0:v2 = 0.5, 1.0, 2.0
-                0xF000_0300 | (0x60 << 18) | (dim << 3), 0x0040_0300, // image_get_lod v[3:4], v0..., dmask xy
+                0x7e00_02ff, coords[0], 0x7e02_02ff, coords[1], 0x7e04_02ff, coords[2],
+                0xf000_0300 | (0x60 << 18) | (dim << 3), 0x0040_0300 | u32::from(a16) << 30, // image_get_lod v[3:4], v0..., dmask xy
                 0xF800_180F, 0x0403_0403, 0xBF81_0000, // exp mrt0 v3,v4,v3,v4; s_endpgm
             ];
             let native = NativeProgram {
@@ -1653,9 +1669,24 @@ mod tests {
             let st = structure::structure(&p).unwrap();
             let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
             let io = io::raise(&p, &native).unwrap();
-            let mut output = emit(&container, &native, &p, &st, &io, &res).unwrap().dxil;
+            let mut output = match emit(&container, &native, &p, &st, &io, &res) {
+                Ok(shader) => shader.dxil,
+                Err(e) => {
+                    failures.push(format!("{label}: {e}"));
+                    continue;
+                }
+            };
             if let Err(e) = validator.validate(&mut output) {
                 failures.push(format!("{label}: {e}"));
+            } else if dim == 3 && let Some(asm) = dump_dxil(&output) {
+                let calls: Vec<_> = asm.lines()
+                    .filter_map(|line| line.split_once("call float @dx.op.calculateLOD.f32(").map(|(_, args)| args))
+                    .collect();
+                assert_eq!(calls.len(), 2, "{label}");
+                let (clamped, _) = calls[0].split_once(", i1 true)").expect("clamped cube LOD");
+                let (raw, _) = calls[1].split_once(", i1 false)").expect("raw cube LOD");
+                assert_eq!(clamped, raw, "{label}: same direction for both LOD queries");
+                assert!(!raw.contains("undef"), "{label}: all three direction arguments required");
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
