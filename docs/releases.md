@@ -4,7 +4,14 @@
 
 源码、构建与真游戏验收的区别见[主线状态](main-status.md)。本地交付另记，不作为公开下载入口。
 
-## 当前下载：beta.0.1.39
+## 当前下载：beta.0.1.40
+
+- [GitHub 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.40-beta) · [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.40-beta/Victory-AISpeed-XSS-beta.0.1.40-windows-x64.zip) · [ZIP 校验文件](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.40-beta/SHA256SUMS.txt)。
+- **源码标签** `v0.1.40-beta` → `26b8c8820e2aa8ba9b54fc84d24ed0dab9afce92`。包内普通 EXE 构建于 `a40a677e7c37ea0e477fe8761d3d70664b35dcd5`，到标签只加发行说明。匿名复下载核对两件附件、17 个 ZIP 成员及实测 EXE。
+- **ZIP SHA-256** `e010817b96fd6a79e3332a4d77f50abc3eed731030de9b8d0a39118d4f86d037`；**EXE SHA-256** `adc11ced242940d86238fa5efa7a8363580d9098a880be1e3ec3aa0fc267bd9e`。
+- 修复 32 个着色器转译错误，不改画质和启动默认。实机范围及兼容边界见[本版说明](release-0.1.40.md#验证范围)。
+
+## 上一预发布：beta.0.1.39
 
 - [GitHub 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.39-beta) · [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.39-beta/Victory-AISpeed-XSS-beta.0.1.39-windows-x64.zip) · [ZIP 校验文件](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.39-beta/SHA256SUMS.txt)。
 - **源码标签** `v0.1.39-beta` → `f6ad5624b4d5d64136b8c40326dfb02345ebdb68`。随包普通 EXE 构建于 `06b6f9854c693855d5412d2390567a6a1d0b305f`；至标签只添发行说明。匿名回下载核对两件附件、17 个 ZIP 成员和实测 EXE。
