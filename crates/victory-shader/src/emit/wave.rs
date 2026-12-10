@@ -192,7 +192,7 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
                     (v.dst, &v.src[..])
                 && let Some(left) = later.read(Reg::V(*reg)).and_then(|x| vec.get(&x))
                 && let Some(w) = later.write(Reg::S(code))
-                && let Some(l) = lane_number(lane)
+                && let Some(l) = lane_number(lane, wave)
                 && let Some(&sym) = left.get(l as usize)
                 // (a lane's own value stays a lane read)
                 && !matches!(sym, Sym::Own(_))
@@ -290,12 +290,13 @@ fn combine(op: Op, a: Sym, b: Sym) -> Sym {
 }
 
 /// The lane a `v_readlane_b32` names.
-fn lane_number(op: &Operand) -> Option<u32> {
-    match *op {
-        Operand::Const(c) => crate::resource::inline(c),
-        Operand::Literal(x) => Some(x),
-        _ => None,
-    }
+fn lane_number(op: &Operand, wave: u32) -> Option<u32> {
+    let index = match *op {
+        Operand::Const(c) => crate::resource::inline(c)?,
+        Operand::Literal(x) => x,
+        _ => return None,
+    };
+    Some(index & crate::gfx10::lane_select_mask(wave == 64))
 }
 
 /// The lanes' values of the VGPRs the section writes, and its scalars.
@@ -404,7 +405,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
             else {
                 continue;
             };
-            let l = lane_number(lane);
+            let l = lane_number(lane, wave);
             let x = lanes(src, &vec, &uni);
             if let Some(w) = inst.write(Reg::S(code)) {
                 let s = l

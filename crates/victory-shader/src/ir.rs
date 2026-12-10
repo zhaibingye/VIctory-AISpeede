@@ -8,9 +8,9 @@
 //! joins. Nothing is raised: an instruction keeps its opcode and decoded
 //! fields, so its exact semantics stay with it.
 //!
-//! Implicit operands are explicit: SCC, M0, and EXEC, which every vector
-//! instruction reads. A write to a VGPR also reads the register's old value,
-//! because lanes disabled in EXEC keep it.
+//! Implicit operands are explicit: SCC, M0, and EXEC for predicated vector
+//! instructions. A VGPR write also reads the previous value for lanes the
+//! instruction does not write.
 //!
 //! M0-relative VGPR access (`v_movrels/d/sd_b32`, `v_swaprel_b32`) names its
 //! operand's whole possible range: from the encoded register up to the
@@ -275,13 +275,13 @@ fn unspill(
     vgprs: u16,
 ) -> Vec<(usize, u8, u8)> {
     /// `v_writelane_b32 vN, sX, K` / `v_readlane_b32 sX, vN, K`: (save, N, X, K).
-    fn parked(inst: &gfx10::Instruction, fields: &Fields) -> Option<(bool, u8, u8, u32)> {
+    fn parked(inst: &gfx10::Instruction, fields: &Fields, lane_mask: u32) -> Option<(bool, u8, u8, u32)> {
         let Fields::Valu(v) = fields else { return None };
         if v.abs != 0 || v.neg != 0 || v.opsel != 0 || v.clamp || v.omod != 0 || v.sdwa.is_some() || v.dpp.is_some() {
             return None;
         }
         let lane = |op: &Operand| match *op {
-            Operand::Const(c @ 128..=191) => Some(u32::from(c) - 128),
+            Operand::Const(c @ 128..=191) => Some((u32::from(c) - 128) & lane_mask),
             _ => None,
         };
         match (inst.name()?, v.dst?, v.src.as_slice()) {
@@ -305,7 +305,7 @@ fn unspill(
     for inst in list.iter() {
         let Some(name) = inst.name() else { return Vec::new() };
         let fields = inst.fields(wave64);
-        let park = parked(inst, &fields);
+        let park = parked(inst, &fields, gfx10::lane_select_mask(wave64));
         let Ok(effects) = effects(inst, &fields, name, lanes, vgprs) else {
             return Vec::new();
         };
@@ -868,6 +868,13 @@ pub(crate) fn without_skips(p: &Program, deep: bool, loops_kept: bool) -> Option
             if p.blocks[x].preds.iter().any(|&q| q != b && !inside[q]) {
                 return None;
             }
+        }
+        // Turning a skip into EXEC predication cannot protect a register
+        // write that ignores EXEC. Keep the skip around a lane transfer.
+        if (0..n).filter(|&x| inside[x]).any(|x| {
+            p.blocks[x].insts.iter().any(|i| gfx10::unpredicated_lane_access(i.name()))
+        }) {
+            return None;
         }
         // a loop in the region that goes round on a scalar test
         if loops_kept {
@@ -1642,7 +1649,7 @@ fn effects(
             }
         }
     }
-    if vector {
+    if vector && !gfx10::unpredicated_lane_access(name) {
         r.extend(mask(EXEC));
     }
     let mut seen = Vec::with_capacity(r.len());
@@ -1754,6 +1761,26 @@ mod tests {
         build(&code, wave64, 256).unwrap()
     }
 
+    #[test]
+    fn lane_transfer_spill_alias_uses_the_last_write_to_the_wrapped_lane() {
+        let p = build_words(&[
+            0xD761_0001, 0x0001_0200, // v_writelane_b32 v1, s0, 1
+            0xD761_0001, 0x0001_4201, // v_writelane_b32 v1, s1, 33 (same lane in Wave32)
+            0xD760_0006, 0x0001_0301, // v_readlane_b32 s6, v1, 1
+            S_ENDPGM,
+        ], false);
+        let insts: Vec<_> = p.blocks.iter().flat_map(|b| &b.insts).collect();
+        assert!(insts.iter().all(|i| i.machine.encoding != gfx10::Encoding::Vop3), "the plain spill should become scalar copies");
+        let uncopy = |v| {
+            insts.iter().find(|i| i.writes.iter().any(|w| w.1 == v))
+                .filter(|i| i.name() == "s_mov_b32" && i.reads.len() == 1)
+                .map(|i| i.reads[0].1)
+        };
+        let mut source = insts.iter().find_map(|i| i.write(Reg::S(6))).unwrap();
+        while let Some(prev) = uncopy(source) { source = prev; }
+        assert_eq!(source, input(&p, Reg::S(1)));
+    }
+
     /// Scalar destination codes can name constants rather than registers.
     /// The parking search must handle them without indexing past its table.
     #[test]
@@ -1796,6 +1823,15 @@ mod tests {
             .iter()
             .filter(|b| b.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
             .count()
+    }
+
+    #[test]
+    fn lane_transfer_does_not_lose_the_skip_around_an_unpredicated_write() {
+        let p = skip(&[0xD761_0002, 0x0001_0201], &[0x7E06_0302]); // v2 lane 1 <- s1; v3 <- v2
+        assert_eq!(skips(&p), 1);
+        assert!(p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "v_writelane_b32"));
+        assert!(without_skips(&p, false, false).is_none());
+        assert!(without_skips(&p, true, false).is_none());
     }
 
     #[test]

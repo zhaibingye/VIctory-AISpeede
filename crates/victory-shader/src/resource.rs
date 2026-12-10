@@ -2336,10 +2336,7 @@ impl Tracer<'_> {
         let [Operand::Vector { reg, .. }, lane] = v.src[..] else {
             return None;
         };
-        let lane = lane_of(lane)?;
-        if lane >= if self.p.wave64 { 64 } else { 32 } {
-            return None;
-        }
+        let lane = lane_of(lane)? & crate::gfx10::lane_select_mask(self.p.wave64);
         self.spilled(inst.read(Reg::V(reg))?, lane, block, &mut Vec::new())
             .ok()
             .flatten()
@@ -2387,10 +2384,7 @@ impl Tracer<'_> {
         if inst.name() != "v_writelane_b32" || !plain_lane(w) {
             return Err(());
         }
-        let written = lane_of(*at).ok_or(())?;
-        if written >= if self.p.wave64 { 64 } else { 32 } {
-            return Err(());
-        }
+        let written = lane_of(*at).ok_or(())? & crate::gfx10::lane_select_mask(self.p.wave64);
         if written != lane {
             return self.spilled(inst.read(Reg::V(reg)).ok_or(())?, lane, block, seen);
         }

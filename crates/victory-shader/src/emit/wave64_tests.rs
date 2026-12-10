@@ -93,6 +93,97 @@ fn native_of(body: &[u32], wave64: bool, threads: u32) -> NativeProgram {
     }
 }
 
+/// A non-spill use of v2 makes both lane operations survive recognition of
+/// parked SGPRs. Compare every lane's independent write and read result.
+fn check_lane_transfer(under_exec: bool) {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    const DATA: u32 = 0x1234_5678;
+    let mut failures = Vec::new();
+    let mut ran = 0;
+    for wave in [32, 64] {
+        let wave64 = wave == 64;
+        let mut body = vec![0x7E04_0300]; // v_mov_b32 v2, v0 (the lane number)
+        if under_exec {
+            body.extend([
+                0x7D8A_0000, // v_cmp_ne_u32 vcc, s0, v0; selected lane has EXEC clear
+                if wave64 { 0xBE8C_246A } else { 0xBE8C_3C6A }, // s_and_saveexec s12, vcc
+            ]);
+        }
+        body.extend([
+            0xD761_0002, 0x0000_0001, // v_writelane_b32 v2, s1, s0
+            0xD760_0006, 0x0000_0100, // v_readlane_b32 s6, v0, s0 (independent of the write)
+        ]);
+        if under_exec {
+            body.push(if wave64 { 0xBEFE_040C } else { 0xBEFE_030C }); // s_mov exec, s12
+        }
+        body.extend([
+            0x7E08_0206,             // v_mov_b32 v4, s6
+            0x340A_0083,             // v_lshlrev_b32 v5, 3, v0
+            0xE070_1000, 0x8002_0205, // buffer_store_dword v2, v5, s[8:11], 0 offen
+            0xE070_1004, 0x8002_0405, // buffer_store_dword v4, v5, s[8:11], 0 offen offset:4
+        ]);
+        let native = native_of(&body, wave64, wave);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        // Force the Wave64 case through two physical waves so both logical
+        // halves can be checked on NVIDIA and SM 6.6 WARP.
+        let shader = lowered_on(&native, &p, &HashSet::new(), 32).expect("lower lane transfer");
+        if let Some(path) = validator::Validator::default_path() {
+            validator::Validator::load(Some(&path)).unwrap().validate(&mut shader.dxil.clone()).unwrap();
+        }
+        let selectors = if under_exec { [1, wave - 1, wave / 2 + 1, 3] } else { [1, wave + 1, wave - 1, u32::MAX] };
+        for (device, warp) in [("hardware", false), ("WARP", true)] {
+            let Ok(host) = Host::new(warp) else { continue };
+            use windows::Win32::Graphics::Direct3D12::*;
+            let mut wave_ops = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+            // SAFETY: OPTIONS1 is the required layout for this feature query.
+            unsafe {
+                host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1,
+                    (&raw mut wave_ops).cast(), size_of_val(&wave_ops) as u32).unwrap();
+            }
+            if !wave_ops.WaveOps.as_bool() || !(wave_ops.WaveLaneCountMin..=wave_ops.WaveLaneCountMax).contains(&32) {
+                eprintln!("{device}: no physical 32-lane waves; skipped");
+                continue;
+            }
+            let (root, pso) = host.compute_pipeline(&shader)
+                .unwrap_or_else(|e| panic!("{device} wave{wave} lane transfer pipeline: {e}"));
+            for index in selectors {
+                let mut ud = vec![0; shader.user_data_dwords().max(1) as usize];
+                for arg in &shader.user_data {
+                    ud[arg.index as usize] = match (arg.root, arg.dword) {
+                        (RootType::Constants, 0) => index,
+                        (RootType::Constants, 1) => DATA,
+                        _ => 0,
+                    };
+                }
+                let out = host.dispatch(&root, &pso, &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))], views: &[View::RawUav(2 * wave)], samplers: &[], groups: [1, 1, 1],
+                }).unwrap();
+                let lane = index & (wave - 1);
+                let wrong = out[0].chunks_exact(2).enumerate().find(|(i, row)| {
+                    let expected_write = if *i as u32 == lane { DATA } else { *i as u32 };
+                    *row != [expected_write, lane]
+                });
+                if let Some((i, row)) = wrong {
+                    failures.push(format!("{device} wave{wave}, index {index:#x}: lane {i} got {row:x?}; selected {lane}"));
+                }
+                ran += 1;
+            }
+        }
+    }
+    assert!(ran > 0, "no SM 6.6 device available");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn lane_transfer_wraps_the_selector_at_the_console_wave_width() {
+    check_lane_transfer(false);
+}
+
+#[test]
+fn lane_transfer_ignores_exec_for_the_selected_lane() {
+    check_lane_transfer(true);
+}
+
 /// `program()` for a host of 32-lane waves, with the branches closing `wide` taken wave-wide.
 fn lowered(native: &NativeProgram, p: &ir::Program, wide: &HashSet<usize>) -> Result<HostShader, ShaderError> {
     lowered_on(native, p, wide, 32)

@@ -24,6 +24,15 @@ use std::collections::BTreeMap;
 
 use crate::ShaderError;
 
+/// Lane operand of V_READLANE_B32 / V_WRITELANE_B32 (RDNA 2 ISA §12.12).
+pub(crate) const fn lane_select_mask(wave64: bool) -> u32 {
+    if wave64 { 63 } else { 31 }
+}
+
+pub(crate) fn unpredicated_lane_access(name: &str) -> bool {
+    matches!(name, "v_readlane_b32" | "v_writelane_b32")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Encoding {
     Sop2,

@@ -800,6 +800,7 @@ impl<'a> Lanes<'a> {
                     .iter()
                     .zip(&execs[n])
                     .map(|(inst, exec)| match (exec, &inst.fields) {
+                        _ if crate::gfx10::unpredicated_lane_access(inst.name()) => None,
                         (None, _)
                         | (_, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }) => {
                             None
