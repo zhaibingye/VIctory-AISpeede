@@ -399,6 +399,88 @@ fn float_sign_modifiers_on_selection_and_classification_preserve_payload() {
 }
 
 #[test]
+fn div_scale_large_quotient_only_prescales_the_denominator() {
+    // RDNA 2 ISA §12.12: exponent(N)-exponent(D) >= 96 selects
+    // D * 2^64 (for the denominator), N as-is, and sets the scale bit.
+    let cases = [
+        [1.0f32.to_bits(), 2f32.powi(-95).to_bits(), 0, 0],
+        [1.0f32.to_bits(), 2f32.powi(-96).to_bits(), 0, 0],
+        [2f32.powi(40).to_bits(), (-2f32.powi(-100)).to_bits(), 0, 0],
+        [2f32.powi(120).to_bits(), 2f32.powi(20).to_bits(), 0, 0],
+    ];
+    let mut wrong = Vec::new();
+    for den in [true, false] {
+        for flag in [false, true] {
+            let mut body = vop3(0x16d, 0, vgpr(if den { 2 } else { 1 }), vgpr(2), vgpr(1)).to_vec();
+            body[0] |= 6 << 8; // scalar destination s6, the scale mask
+            if flag {
+                body.extend(vop3(0x101, 0, 128, 129, sgpr(6))); // v_cndmask_b32 v0, 0, 1, s6
+            }
+            let shader = build_valu_cs(&body);
+            run_cases(&shader, &cases, |backend, i, [num, divisor, ..], got| {
+                let want = if flag { u32::from(i != 0) } else if !den { num } else if i == 0 { divisor }
+                    else { (f32::from_bits(divisor) * 2f32.powi(64)).to_bits() };
+                if got != want {
+                    wrong.push(format!("{backend} case {i} denominator={den} flag={flag}: {got:#010x} != {want:#010x}"));
+                }
+            });
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn half_fma_rounds_the_exact_sum_on_each_side_of_a_midpoint() {
+    // 1.5 * (1 + 3 * 2^-10) is the midpoint between 0x3e04 and
+    // 0x3e05. Adding 2^-24 crosses that tie in exact arithmetic,
+    // but leaves the provisional FP32 sum stuck on the midpoint.
+    let mut body = vec![0xbfa4_0000, 0xbfa5_000f]; // RN-even, preserve denormals
+    body.extend(vop3(0x34b, 0, vgpr(1), vgpr(2), vgpr(3))); // v_fma_f16
+    let shader = build_valu_cs(&body);
+    let cases = [
+        ([0x3e00, 0x3c03, 0x0001, 0], 0x3e05),
+        ([0x3e00, 0x3c03, 0x8001, 0], 0x3e04),
+        ([0x3e00, 0x3c03, 0x0000, 0], 0x3e04),
+        ([0x3e00, 0x3c01, 0x8001, 0], 0x3e01),
+        ([0x3e00, 0x3c01, 0x0000, 0], 0x3e02),
+        ([0xbe00, 0x3c03, 0x8001, 0], 0xbe05),
+        ([0xbe00, 0x3c03, 0x0001, 0], 0xbe04),
+        ([0x0001, 0x3800, 0x0000, 0], 0),      // minimum subnormal / 2: even zero
+        ([0x0001, 0x3800, 0x0001, 0], 0x0002), // 1.5 subnormal units: even 2
+        ([0x7bff, 0x3c00, 0x4c00, 0], 0x7c00), // 65504 + 16 rounds to infinity
+        ([0xc000, 0x3c00, 0x4000, 0], 0),      // exact cancellation
+    ];
+    let mut wrong = Vec::new();
+    run_cases(&shader, &cases.map(|(i, _)| i), |backend, i, _, got| {
+        let want = cases[i].1;
+        if got != want {
+            wrong.push(format!("{backend} case {i}: {got:#06x} != {want:#06x}"));
+        }
+    });
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // The conversion-only fix (013) already rounds an actual midpoint
+    // correctly. It cannot recover the bit lost before conversion in FMA.
+    let midpoint = 1.5f32 * (1.0 + 3.0 / 1024.0);
+    let shader = build_valu_cs(&[0xbfa4_0000, vop1(0x00a, 0, vgpr(1))]);
+    run_cases(&shader, &[[midpoint.to_bits(), 0, 0, 0]], |backend, _, _, got| {
+        assert_eq!(got, 0x3e04, "{backend}: true FP32 midpoint still rounds to even");
+    });
+
+    // A tiny positive residual makes exactly 1.0 inexact again. Directed
+    // conversion may step only when the requested direction is away from zero.
+    for (mode, positive, negative) in [(1, 0x3c01, 0xbc00), (2, 0x3c00, 0xbc01), (3, 0x3c00, 0xbc00)] {
+        let mut body = vec![0xbfa4_0000 | mode << 2, 0xbfa5_000f];
+        body.extend(vop3(0x34b, 0, vgpr(1), vgpr(2), vgpr(3)));
+        let shader = build_valu_cs(&body);
+        let cases = [(0x3c00, 0x0001, positive), (0xbc00, 0x8001, negative)];
+        run_cases(&shader, &cases.map(|(a, c, _)| [a, 0x3c00, c, 0]), |backend, i, _, got| {
+            assert_eq!(got, cases[i].2, "{backend}: mode {mode}, directed inexact result");
+        });
+    }
+}
+
+#[test]
 fn div_fixup_handles_zero_and_infinity_before_a_provisional_nan() {
     // RDNA 2 ISA §12.12: V_DIV_FIXUP_F32 takes {quotient, denominator,
     // numerator}. The quotient is provisional and must not override 0/y or x/inf.

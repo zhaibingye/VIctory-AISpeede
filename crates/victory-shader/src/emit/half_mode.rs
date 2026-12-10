@@ -1,4 +1,4 @@
-//! Flow of MODE.FP_ROUND[3:2] to explicit f32-to-f16 conversions.
+//! Flow of MODE.FP_ROUND[3:2] to half conversions and fused half arithmetic.
 //! Each bit in the dataflow set is a possible mode; only a singleton is emitted.
 use super::{Fields, Inst, Operand, Program, Site};
 use std::collections::{HashMap, VecDeque};
@@ -54,7 +54,7 @@ fn transfer(inst: &Inst, before: u8) -> u8 {
     }
 }
 
-pub(super) fn conversions(p: &Program) -> HashMap<Site, Round> {
+pub(super) fn known_rounding(p: &Program) -> HashMap<Site, Round> {
     let mut out = HashMap::new();
     if !p
         .blocks
@@ -83,7 +83,7 @@ pub(super) fn conversions(p: &Program) -> HashMap<Site, Round> {
     }
     for (b, mut mode) in entry.into_iter().enumerate().filter(|(_, m)| *m != 0) {
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
-            if inst.name() == "v_cvt_f16_f32" && mode.is_power_of_two() {
+            if matches!(inst.name(), "v_cvt_f16_f32" | "v_fma_f16") && mode.is_power_of_two() {
                 out.insert((b, i), MODES[mode.trailing_zeros() as usize]);
             }
             mode = transfer(inst, mode);
@@ -118,7 +118,7 @@ mod tests {
         ];
         let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
         let p = crate::ir::build(&code, false, 8).unwrap();
-        let modes = conversions(&p);
+        let modes = known_rounding(&p);
         let seen: Vec<_> = p
             .blocks
             .iter()

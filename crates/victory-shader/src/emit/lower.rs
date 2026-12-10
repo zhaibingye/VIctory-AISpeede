@@ -266,7 +266,7 @@ struct Lower<'a> {
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
     lane_fail: HashMap<Value, Why>,
-    half_conversions: HashMap<Site, half_mode::Round>,
+    half_round: HashMap<Site, half_mode::Round>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
     /// DXIL block per IR block (unreachable: none).
@@ -1981,7 +1981,7 @@ impl<'a> Lower<'a> {
             x,
             bad,
             lane_fail: HashMap::new(),
-            half_conversions: half_mode::conversions(p),
+            half_round: half_mode::known_rounding(p),
             vals: HashMap::new(),
             floats: HashMap::new(),
             block: vec![None; p.blocks.len()],
@@ -4417,6 +4417,49 @@ impl<'a> Lower<'a> {
             46,
             &[a, b, c],
         )
+    }
+
+    /// Round a sum of an exact f16 product and an f16 addend to odd in f32.
+    /// A half product needs at most 22 significand bits. Only the addition
+    /// may lose bits; retaining their direction avoids an artificial tie (or
+    /// exact result in a directed mode) when the value is narrowed to half.
+    fn half_fma_intermediate(&mut self, a: V, b: V, addend: V) -> V {
+        let c = self.cur;
+        let product = self.s.m.bin(c, Bin::Mul, a, b);
+        let sum = self.s.m.bin(c, Bin::Add, product, addend);
+        // FastTwoSum with the greater-magnitude term first: the difference
+        // between its rounded sum and its exact sum is in `residual`.
+        let (p, q) = (self.unary(6, product), self.unary(6, addend));
+        let first = self.s.m.cmp(c, pred::OGE, p, q);
+        let large = self.s.m.select(c, first, product, addend);
+        let small = self.s.m.select(c, first, addend, product);
+        let recovered = self.s.m.bin(c, Bin::Sub, sum, large);
+        let residual = self.s.m.bin(c, Bin::Sub, small, recovered);
+        let bits = self.as_int(sum);
+        let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
+        let lsb = self.s.m.bin(c, Bin::And, bits, one);
+        let even = self.s.m.cmp(c, pred::EQ, lsb, zero);
+        let z = self.s.m.f32(0);
+        let positive = self.s.m.cmp(c, pred::OGT, residual, z);
+        let negative = self.s.m.cmp(c, pred::OLT, residual, z);
+        let inexact = self.s.m.bin(c, Bin::Or, positive, negative);
+        let step = self.s.m.bin(c, Bin::And, even, inexact);
+        let neg_sum = self.s.m.cmp(c, pred::SLT, bits, zero);
+        let away = self.s.m.bin(c, Bin::Xor, neg_sum, positive);
+        let more = self.s.m.bin(c, Bin::Add, bits, one);
+        let less = self.s.m.bin(c, Bin::Sub, bits, one);
+        let odd = self.s.m.select(c, away, more, less);
+        let corrected = self.s.m.select(c, step, odd, bits);
+        self.as_float(corrected)
+    }
+
+    fn round_f16(&mut self, src: V, mode: Option<half_mode::Round>) -> V {
+        match mode {
+            Some(half_mode::Round::Nearest) => self.f16_nearest(src),
+            Some(half_mode::Round::Zero) => self.f16_toward_zero(src),
+            Some(dir) => self.f16_directed(src, dir == half_mode::Round::Up),
+            None => self.s.op(self.cur, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[src]),
+        }
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero: the nearest-even
@@ -8936,15 +8979,18 @@ impl<'a> Lower<'a> {
         let s = |l: &mut Self, k| l.src(inst, k);
         let float = |l: &mut Self, r: V| l.write_f(inst, r, guard);
         let int = |l: &mut Self, r: V| l.write_i(inst, r, guard);
-        if name == "v_cvt_f16_f32" {
-            let src = f(self, 0)?;
-            let src = self.float_output_mods(v.omod, v.clamp, src);
-            let half = match self.half_conversions.get(&site).copied() {
-                Some(half_mode::Round::Nearest) => self.f16_nearest(src),
-                Some(half_mode::Round::Zero) => self.f16_toward_zero(src),
-                Some(dir) => self.f16_directed(src, dir == half_mode::Round::Up),
-                None => self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[src]),
+        let half_mode = self.half_round.get(&site).copied();
+        if name == "v_cvt_f16_f32" || name == "v_fma_f16" && half_mode.is_some() {
+            let src = if name == "v_cvt_f16_f32" {
+                f(self, 0)?
+            } else {
+                let a = self.half_fsrc(inst, 0)?;
+                let b = self.half_fsrc(inst, 1)?;
+                let addend = self.half_fsrc(inst, 2)?;
+                self.half_fma_intermediate(a, b, addend)
             };
+            let src = self.float_output_mods(v.omod, v.clamp, src);
+            let half = self.round_f16(src, half_mode);
             return self.write_half(inst, half, guard);
         }
         if let Some(r) = self.valu16(inst, name, guard) {
@@ -9275,7 +9321,17 @@ impl<'a> Lower<'a> {
                     self.s.m.bin(c, Bin::Or, x_tiny, x_huge)
                 };
                 let flag_raw = self.s.m.select(c, is_den, uncancelled, up_raw);
+                // The large-quotient case has priority over the magnitude
+                // heuristics: scale only D up by 64 binary exponents, even
+                // when N itself is large. Both DIV_SCALE forms set the flag.
+                let gap = self.s.m.bin(c, Bin::Sub, e1, e2);
+                let large = self.s.m.cmp(c, pred::SGE, gap, k96);
+                let high_quotient = self.s.m.bin(c, Bin::And, large, not_special);
+                let up = self.s.m.select(c, high_quotient, is_den, up);
+                let no = self.s.m.bool(false);
+                let dn = self.s.m.select(c, high_quotient, no, dn);
                 let flag = self.s.m.bin(c, Bin::And, flag_raw, not_special);
+                let flag = self.s.m.bin(c, Bin::Or, high_quotient, flag);
                 let k_up = self.s.m.f32(0x5F80_0000);
                 let k_dn = self.s.m.f32(0x1F80_0000);
                 let a_up = self.s.m.bin(c, Bin::Mul, a, k_up);
