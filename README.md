@@ -2,11 +2,11 @@
 
 VIctory 是在 Windows 进程内运行 Xbox Series 游戏代码的兼容层：原生执行 x86-64 游戏代码，适配平台接口，将 Xbox 图形命令和着色器转换为宿主 D3D12 工作。它不是整机模拟器，安装包不含游戏。
 
-**当前公开版：[beta.0.1.40（Windows x64 预发布）](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.40-beta)。** 修复 32 个经最小反例验证的着色器转译问题，涵盖采样、数值、波执行与缓冲操作。保留旧版的入口提示、输入交接和正常关闭。不宣称修复首次白屏、贴图闪烁、旧开场问题或 BVH 高压异常。
+**当前公开版：[beta.0.1.39（Windows x64 预发布）](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.39-beta)。** 改进游戏入口错误提示，修复退出 F1 或恢复焦点时把旧鼠标输入误送到游戏的问题。保留 `.38` 的正常窗口关闭和 `.35` 的宿舍蓝门修复。不宣称修复首次白屏、贴图闪烁、旧开场问题或 BVH 高压异常。
 
 ## 快速开始
 
-1. 下载 [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.40-beta/Victory-AISpeed-XSS-beta.0.1.40-windows-x64.zip)，完整解压到新目录。GitHub 自动生成的 `Source code` 不是启动器。
+1. 下载 [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.39-beta/Victory-AISpeed-XSS-beta.0.1.39-windows-x64.zip)，完整解压到新目录。GitHub 自动生成的 `Source code` 不是启动器。
 2. 使用自己合法持有的 Xbox Series 版游戏，在解压目录打开 PowerShell，指定自己的游戏入口：
 
    ```powershell
