@@ -2515,8 +2515,10 @@ struct Deferred {
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
-    /// Textures whose contents the list brings up to date.
+    /// Resource-use markers, also used by partial-copy initialization.
     textures: std::collections::HashSet<usize>,
+    /// Texture work prepared by this recording, keyed by native allocation.
+    texture_uploads: std::collections::HashMap<u64, crate::texture::UploadCoverage, std::hash::BuildHasherDefault<AddressHash>>,
     /// The last producer version copied into each host destination version.
     alias_sources: std::collections::HashMap<u64, u64>,
     /// Exact scratch allocations named by this recording, through reset.
@@ -7542,9 +7544,26 @@ impl HostList {
         deferred.alias_sources.insert(to.serial, from) != Some(from)
     }
 
-    /// A title-memory upload may overwrite bytes copied by the alias path.
-    pub(crate) fn invalidate_alias(&self, host_copy: &crate::resource::HostTexture) {
-        self.deferred().alias_sources.remove(&host_copy.serial);
+    pub(crate) fn texture_upload_covers(&self, serial: u64, first: u32, needs_copy: bool) -> bool {
+        self.deferred().texture_uploads.get(&serial).is_some_and(|work| work.covers(first, needs_copy))
+    }
+
+    /// Record only work whose copy or deferred refresh has been attached.
+    pub(crate) fn note_texture_upload(&self, serial: u64, first: u32, copied: bool) {
+        let mut deferred = self.deferred();
+        if copied {
+            deferred.alias_sources.remove(&serial);
+        }
+        deferred.texture_uploads.entry(serial).or_default().include(first, copied);
+    }
+
+    /// The native alias copy has replaced any earlier CPU upload in this list.
+    pub(crate) fn note_texture_alias_copy(&self, serial: u64) {
+        self.deferred().texture_uploads.remove(&serial);
+    }
+
+    pub(crate) fn texture_alias_listed(&self, serial: u64) -> bool {
+        self.deferred().alias_sources.contains_key(&serial)
     }
 
     /// Whether `key` was asked about ([`HostList::first_use`]) since the

@@ -353,6 +353,7 @@ pub(crate) fn alias(list: &HostList, placed: This) -> bool {
     }
     // Growth may replace the global reference before this list is submitted.
     list.keep_alias_scratch(scratch);
+    list.note_texture_alias_copy(to.serial);
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.
@@ -699,26 +700,40 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Digest(u128);
 
-/// [`upload`] of the levels from `first` on, the ones a view shows: of a
-/// texture the title placed there may be no memory of the larger ones, and
-/// what lies there is another texture's. (After victory-amd 4436f8f1.)
-/// Whether `list` has recorded [`upload_from`]'s upload of `resource`
-/// from level `first` (or been asked to: see [`UPLOAD_STAGED`]).
+/// Mip suffixes prepared by one recording for one native allocation.
+/// A deferred refresh is not a copy, and neither is a GPU completion receipt.
+pub(crate) struct UploadCoverage {
+    checked_from: u32,
+    copied_from: u32,
+}
+
+impl Default for UploadCoverage {
+    fn default() -> Self {
+        Self { checked_from: u32::MAX, copied_from: u32::MAX }
+    }
+}
+
+impl UploadCoverage {
+    pub(crate) fn covers(&self, first: u32, needs_copy: bool) -> bool {
+        let covered = if needs_copy { self.copied_from } else { self.checked_from };
+        covered != u32::MAX && covered <= first
+    }
+
+    pub(crate) fn include(&mut self, first: u32, copied: bool) {
+        self.checked_from = self.checked_from.min(first);
+        if copied {
+            self.copied_from = self.copied_from.min(first);
+        }
+    }
+}
+
+/// Whether `list` scheduled a copy of the requested mip suffix to the
+/// texture's current native allocation. A newer staging entry proves nothing.
 pub(crate) fn upload_listed(list: &HostList, resource: This, first: u32) -> bool {
     let first = if crate::resource::held_only() { first } else { 0 };
-    list.used(upload_key(resource, first))
-}
-
-/// The key [`upload_from`] asks `HostList::first_use` with.
-fn upload_key(resource: This, first: u32) -> usize {
-    1 << 63 | (resource as usize) << 4 | first as usize & 15
-}
-
-thread_local! {
-    /// Set by [`upload_from`] when it found or made the texture's staging
-    /// buffer (its upload is recorded or checked at submission): for a
-    /// caller that must know the upload happened.
-    pub(crate) static UPLOAD_STAGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    crate::resource::made_copy(resource).is_some_and(|copy| {
+        copy.base <= first && list.texture_upload_covers(copy.serial, first, true)
+    })
 }
 
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
@@ -733,25 +748,21 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     if host_written {
         return;
     }
-    // Once a list for each first level; not again for one that the list's
-    // upload of larger ones held too.
-    if !list.first_use(upload_key(resource, first)) {
-        return;
-    }
-    if !list.first_use(resource as usize) && staged_from(resource) <= first {
-        return;
-    }
+    // The generic use marker still informs partial-copy initialization even
+    // when staging fails. It cannot certify work for a later sampling draw.
+    let _ = list.first_use(resource as usize);
     let Some(copy) = crate::resource::host_copy(resource) else {
         return;
     };
-    let texture = &copy.texture;
+    let baking = BAKING.get();
+    if list.texture_upload_covers(copy.serial, first.max(copy.base), baking) {
+        return;
+    }
     let Some(staging) = staging(resource, &copy, first) else {
         return;
     };
-    UPLOAD_STAGED.set(true);
-    list.invalidate_alias(&copy);
+    let uploaded_first = staging.first;
     use std::sync::atomic::Ordering::Relaxed;
-    let baking = BAKING.get();
     if baking {
         staging.exact.store(true, Relaxed);
     }
@@ -772,11 +783,13 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         let Some(source) = list.plane_upload(bytes as u64, (at, len), move |dst| {
             fill_plane(&plane.layout, at, len, dst, bytes, pitch);
         }) else {
+            crate::residency::note_staging_deferred();
             once!("no upload buffer for a CPU-written movie plane");
             return;
         };
-        record_upload(list, resource, texture, &staging, &source, 0);
+        record_upload(list, resource, &copy, &staging, &source, 0);
         staging.uploaded.store(true, Relaxed);
+        list.note_texture_upload(copy.serial, uploaded_first, true);
         return;
     }
     // The host texture has the staging buffer's contents: only the check
@@ -785,15 +798,18 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // frame was recorded before that check). During a one-shot bake we
     // always record the copy so any change found at submission lands in
     // VRAM before the bake draw executes.
-    if !baking && staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed) {
+    if !baking && staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed)
+        && !list.texture_alias_listed(copy.serial)
+    {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexSkipped, 1);
         list.defer_texture(staging);
+        list.note_texture_upload(copy.serial, uploaded_first, false);
         return;
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::TexUploads, 1);
-    record_upload(list, resource, texture, &staging, &staging.buffer, staging.base);
+    record_upload(list, resource, &copy, &staging, &staging.buffer, staging.base);
     // When the list is submitted, its copy takes what the staging buffer
     // holds by then: noted before the check below, which sets `dirty`
     // again if it detiles (the next list then uploads once more).
@@ -815,18 +831,20 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     list.defer_texture(staging);
     // Then what the list's copy puts in the host copy is known.
     list.defer_host(move || noted.note_held());
+    list.note_texture_upload(copy.serial, uploaded_first, true);
 }
 
 fn record_upload(
     list: &HostList,
-    resource: This,
-    texture: &ID3D12Resource,
+    _resource: This,
+    copy: &Arc<crate::resource::HostTexture>,
     staging: &Staging,
     source: &ID3D12Resource,
     base: u64,
 ) {
     use std::sync::atomic::Ordering::Relaxed;
     const COPY_DEST: u32 = 0x400;
+    let texture = &copy.texture;
     // A texture cut from a block may lie where another did: what the card
     // holds of that one is done with before the first upload into this one.
     if crate::pool::on() && !staging.uploaded.load(Relaxed) {
@@ -844,7 +862,12 @@ fn record_upload(
         // SAFETY: an open list and a live texture.
         unsafe { list.list.ResourceBarrier(&[aliasing]) };
     }
-    crate::list::ensure_state(list, resource, COPY_DEST);
+    // Transition and retain the same native allocation the staging describes.
+    let _before = list.transition_copy(copy, COPY_DEST);
+    #[cfg(feature = "diagnostics")]
+    if _before.is_some() {
+        list.mark_between(crate::host::between::OUR_BARRIER);
+    }
     // The staging/plane upload buffer lives until the list is reset.
     for (i, footprint) in staging.footprints.iter().enumerate() {
         #[cfg(feature = "diagnostics")]
@@ -856,7 +879,7 @@ fn record_upload(
             list.note_read(
                 || {
                     format!(
-                        "texture upload {resource:?} ({}x{}x{} f{} mips {}) sub {i} of {} from staging {gpu:#x}+{:#x}: offset {:#x} {}x{}x{} pitch {}",
+                        "texture upload {_resource:?} ({}x{}x{} f{} mips {}) sub {i} of {} from staging {gpu:#x}+{:#x}: offset {:#x} {}x{}x{} pitch {}",
                         d.Width,
                         d.Height,
                         d.DepthOrArraySize,
@@ -1241,35 +1264,41 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
     Some((at as u64, len as u64))
 }
 
-/// A fingerprint of the title memory `[at, at + len)`, never 0: of all of
-/// it up to 48 KiB, else of 16 KiB at its start, its middle and its end
-/// (a texture streams in whole mips; the small ones lie first). Read
-/// through the kernel, so pages not there count as zeros.
-pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
-    const WINDOW: usize = 16 << 10;
-    thread_local! {
-        static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    let len = len as usize;
+const FINGERPRINT_WINDOW: usize = 16 << 10;
+
+/// Use identical windows for a live recheck and its baseline. Small
+/// textures are hashed whole; larger ones contribute three windows.
+fn fingerprint_windows(len: usize, mut window: impl FnMut(usize, usize) -> Digest) -> u64 {
+    let size = FINGERPRINT_WINDOW;
     let mut print = 0u128;
-    READ.with(|read| {
-        let mut read = read.borrow_mut();
-        read.resize(3 * WINDOW, 0);
-        let mut take = |from: usize, bytes: usize| {
-            read[..bytes].fill(0);
-            crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
-            print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
-        };
-        if len <= 3 * WINDOW {
-            take(0, len);
-        } else {
-            take(0, WINDOW);
-            take((len / 2) & !0xfff, WINDOW);
-            take(len - WINDOW, WINDOW);
-        }
-    });
-    let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
-    u64::from_le_bytes(first) | 1
+    let mut take = |from, bytes| {
+        print = print.rotate_left(37) ^ window(from, bytes).0;
+    };
+    if len <= 3 * size {
+        take(0, len);
+    } else {
+        take(0, size);
+        take((len / 2) & !0xfff, size);
+        take(len - size, size);
+    }
+    (print as u64 ^ (print >> 64) as u64) | 1
+}
+
+/// A fingerprint of title memory (missing pages count as zeros).
+pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
+    thread_local! {
+        static WINDOWS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    WINDOWS.with(|buffer| {
+        let mut buffer = buffer.borrow_mut();
+        buffer.resize(3 * FINGERPRINT_WINDOW, 0);
+        fingerprint_windows(len as usize, |from, bytes| {
+            let window = &mut buffer[..bytes];
+            window.fill(0);
+            crate::host::copy_mapped(window.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
+            digest(window)
+        })
+    })
 }
 
 /// Whether a title texture has a staging buffer: a list recorded its
@@ -1284,57 +1313,52 @@ pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
     Some((staging.uploaded.load(Relaxed), staging.dirty.load(Relaxed)))
 }
 
-/// The first level a title texture's staging buffer holds; `u32::MAX`
-/// without one.
-fn staged_from(resource: This) -> u32 {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    map.as_ref()
-        .and_then(|map| map.get(&(resource as usize)))
-        .map_or(u32::MAX, |s| s.first)
+/// An upload would bring nothing new, according to the host copy's digest.
+pub(crate) fn unchanged(resource: This, first: u32) -> bool {
+    compare_held(resource, first, false).is_some()
 }
 
-/// Whether the levels from `first` on of `resource`'s host copy were filled
-/// from the bytes title memory holds now: an upload would bring nothing new.
-/// (Of 787 repeated uploads of a frame that streams 398 were equal in every
-/// byte, and a texture uploaded again costs a staging buffer, a detiling and
-/// a copy more than this look.) `VICTORY_TEXTURE_SAME=0`: not asked.
-pub(crate) fn unchanged(resource: This, first: u32) -> bool {
+pub(crate) struct Unchanged {
+    /// Address, length and fingerprint of the bytes compared, when required.
+    pub(crate) recheck: Option<(u64, u64, u64)>,
+}
+
+/// Compare to the recorded digest. If a recheck is required, its baseline
+/// must come from the same read: a second read could see an unuploaded write.
+/// Missing bytes or insufficient mip coverage cannot supply a baseline.
+pub(crate) fn compare_held(resource: This, first: u32, recheck: bool) -> Option<Unchanged> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SAME").is_none_or(|v| v != "0")) {
-        return false;
+        return None;
     }
-    let Some(copy) = crate::resource::made_copy(resource) else {
-        return false;
-    };
-    let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
-        return false;
-    };
-    let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
-        return false;
-    };
-    let Some(layout) = crate::resource::texture_layout(&desc) else {
-        return false;
-    };
-    let layout = &layout.planes[0].layout;
-    if from > crate::resource::read_from(layout, first).max(copy.base) {
-        return false;
+    let copy = crate::resource::made_copy(resource)?;
+    let held = *copy.holds.lock().unwrap_or_else(|e| e.into_inner());
+    let (from, held) = held?;
+    let (memory, desc) = crate::resource::texture_memory(resource)?;
+    let tiled = crate::resource::texture_layout(&desc)?;
+    let layout = &tiled.planes[0].layout;
+    let first = crate::resource::read_from(layout, first);
+    if from > first.max(copy.base) {
+        return None;
     }
     let size = layout.bytes_from(from) as usize;
     with_read(size, |read| {
-        if crate::host::read_there(memory, read) == 0 {
-            return false;
+        let got = crate::host::read_there(memory, read);
+        if got == 0 || digest(read) != held {
+            return None;
         }
-        digest(read) == held
+        let recheck = if recheck {
+            if got != size {
+                return None;
+            }
+            let bytes = read.get(..layout.bytes_from(first) as usize)?;
+            let print = fingerprint_windows(bytes.len(), |from, n| digest(&bytes[from..from + n]));
+            Some((memory as u64, bytes.len() as u64, print))
+        } else {
+            None
+        };
+        Some(Unchanged { recheck })
     })
-}
-
-/// Where the levels from `first` on of a title texture are: address and
-/// bytes.
-pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
-    let (memory, desc) = crate::resource::texture_memory(resource)?;
-    let layout = crate::resource::texture_layout(&desc)?;
-    let layout = &layout.planes[0].layout;
-    Some((memory as u64, layout.bytes_from(crate::resource::read_from(layout, first))))
 }
 
 pub(crate) fn is_staged(resource: This) -> bool {
@@ -1533,7 +1557,10 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
                 crate::residency::note_staging_deferred();
                 return None;
             }
-            let (buffer, data) = host.upload_buffer(total)?;
+            let Some((buffer, data)) = host.upload_buffer(total) else {
+                crate::residency::note_staging_deferred();
+                return None;
+            };
             crate::host::name(&buffer, || {
                 format!(
                     "staging of {resource:?} {}x{}x{} f{}",

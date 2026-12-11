@@ -435,9 +435,8 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
-    /// Tables made afresh in this list: (table, slot count, contents) → first
-    /// dynamic slot.
-    fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Staged table snapshots in this recording's native view heaps.
+    fresh_tables: std::collections::HashMap<TableSnapshotKey, FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
@@ -453,9 +452,9 @@ pub(crate) struct State {
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
-    /// The longest copy this list made of each table: its address in the
-    /// title's heap -> slots, first dynamic slot, the hash of its records.
-    fresh_longest: std::collections::HashMap<u64, (u32, u32, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Longest copy of a title table in its owning native heap: slots,
+    /// first dynamic slot, record hash.
+    fresh_longest: std::collections::HashMap<TableOwner, (u32, u32, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// For `crate::host::slot_stats`: the dynamic slots held, where the list
     /// is (0: not submitted yet, 1: submitted, 2: sent to the card), and
     /// when it took its first.
@@ -2392,10 +2391,7 @@ impl State {
             let this_list = (std::ptr::from_ref(list) as usize, list.epoch());
             for item in pending {
                 let (origin, index, handle, key) = (item.origin, item.index(), item.handle(), item.key());
-                if !host.slot_still_at(handle, key) {
-                    continue;
-                }
-                let Some(view) = crate::descriptor::view(handle) else {
+                let Some(view) = host.texture_slot_view_if_current(handle, key) else {
                     continue;
                 };
                 if let View::Placed(_, resource, desc) = &view {
@@ -2438,8 +2434,8 @@ impl State {
                 }
                 if let Some(sync) = sync.as_deref_mut() {
                     sync.publish.push((index, handle, key));
-                } else {
-                    let _ = host.mirror(index, handle, true);
+                } else if host.mirror_texture_record(index, handle, key).is_none() {
+                    continue;
                 }
                 promoted += 1;
             }
@@ -2597,7 +2593,7 @@ impl State {
         n[0] = 1;
         for index in self.bake_sources(p, heap) {
             let Some(handle) = heap.handle(index) else { continue };
-            let Some((view, key)) = host.prepare_bake_slot(index, handle) else { continue };
+            let Some((view, key)) = host.texture_slot_record(index, handle) else { continue };
             n[1] += 1;
             let placed = crate::descriptor::host::placed_texture(&view);
             let resource = match placed.as_ref().or(Some(&view)) {
@@ -2664,14 +2660,13 @@ impl State {
             }
             let was_staged = crate::texture::is_staged(resource);
             let _ = crate::residency::take_staging_deferred();
-            crate::texture::UPLOAD_STAGED.set(false);
             readable_texture(list, ResourceType::Srv, &view);
             let why = if crate::residency::take_staging_deferred() {
                 Some("its staging buffer was deferred")
             } else if crate::residency::upload_refused() {
                 Some("uploads are refused for a moment after the host ran out of memory")
-            } else if !crate::texture::UPLOAD_STAGED.get() {
-                Some("no upload was recorded (no console layout, an XOR mode, or no staging buffer)")
+            } else if !crate::texture::upload_listed(list, resource, first) {
+                Some("no upload was recorded for the requested texture levels")
             } else {
                 None
             };
@@ -3171,8 +3166,11 @@ impl State {
             }
             let mut partly = None;
             let mut there = None;
-            // The view the slot holds now, read once for the looks below.
-            let held = rest(1, || heap.handle(index).and_then(crate::descriptor::view));
+            // Keep the record used to inspect the memory with the view whose
+            // upload can authorize a delayed descriptor publication.
+            let handle = heap.handle(index);
+            let (held, held_key) = rest(1, || handle.and_then(|handle| host.texture_slot_record(index, handle)))
+                .map_or((None, None), |(view, key)| (Some(view), Some(key)));
             if let Some(View::Placed(false, resource, desc)) = &held {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(desc);
@@ -3287,29 +3285,34 @@ impl State {
             // from another level) goes on doing so until the upload of what
             // the new one shows has run.
             let sync_bake = sync.is_some();
-            let shows_other = !baking
-                && !sync_bake
-                && crate::resource::held_only()
-                && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle)));
+            let flip_key = held_key.filter(|&key| {
+                !baking && !sync_bake && crate::resource::held_only()
+                    && rest(1, || held.as_ref().is_some_and(|view| host.texture_slot_shows_other(index, view, key)))
+            });
             let (view, bake_key) = timed(6, || {
                 if sync_bake {
-                    match heap.handle(index).and_then(|handle| host.prepare_bake_slot(index, handle)) {
-                        Some((view, key)) => (Some(view), Some(key)),
-                        None => (None, None),
-                    }
-                } else if shows_other {
-                    // The view read at the start of this slot's turn (read
-                    // again, the views' table was asked twice a slot).
-                    (held.clone(), None)
+                    (held, held_key)
+                } else if flip_key.is_some() {
+                    (held, None)
                 } else {
-                    (heap.handle(index).and_then(|handle| host.mirror(index, handle, true)), None)
+                    let view = handle.and_then(|handle| match held_key {
+                        Some(key) => host.mirror_texture_record(index, handle, key),
+                        None => host.mirror(index, handle, true),
+                    });
+                    (view, None)
                 }
             });
+            // An observed record that vanished or changed is not a served
+            // texture. Do not apply this pass's observations to its replacement.
+            if held_key.is_some() && view.is_none() {
+                served = false;
+                continue;
+            }
             let publish_empty_bake_slot = || {
-                if bake_key.is_some() && let Some(handle) = heap.handle(index) {
+                if let (Some(key), Some(handle)) = (bake_key, handle) {
                     HEAP_TEXTURE_NOTHING[3].fetch_add(1, Ordering::Relaxed);
                     shown(0, || {
-                        let _ = host.mirror(index, handle, true);
+                        let _ = host.mirror_texture_record(index, handle, key);
                     });
                 }
             };
@@ -3351,28 +3354,26 @@ impl State {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
-            let same = !tabled && timed(2, || crate::texture::unchanged(resource, first));
-            if same {
+            let same = if tabled {
+                None
+            } else {
+                timed(2, || crate::texture::compare_held(resource, first, partly.is_none() && heap_recheck()))
+            };
+            if let Some(same) = same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 outcome(slot_outcome::SAME);
-                if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
+                if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, handle) {
                     if let Some(copy) = crate::resource::host_copy(resource) {
                         sync.keep.push(copy);
                     }
                     sync.publish.push((index, handle, key));
-                } else {
-                    if shows_other && let Some(handle) = heap.handle(index) {
-                        shown(1, || {
-                            let _ = host.mirror(index, handle, true);
-                        });
-                    }
+                } else if let (Some(key), Some(handle)) = (flip_key, handle) {
+                    shown(1, || {
+                        let _ = host.mirror_texture_record(index, handle, key);
+                    });
                 }
                 let again = partly.map(|mapped| (frame + 1, mapped));
-                let memory = rest(2, || {
-                    let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
-                    memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
-                });
-                tells.tell(index, write, match memory {
+                tells.tell(index, write, match same.recheck {
                     Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, 0, frame),
                     None => Told::Done(again),
                 });
@@ -3393,14 +3394,14 @@ impl State {
                 served = false;
                 break;
             }
-            if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
+            if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, handle) {
                 if let Some(copy) = crate::resource::host_copy(resource) {
                     sync.keep.push(copy);
                 }
                 sync.publish.push((index, handle, key));
             }
-            if shows_other && let Some(handle) = heap.handle(index) {
-                shown(1, || host.texture_slot_flip(list, index, handle));
+            if let (Some(key), Some(handle)) = (flip_key, handle) {
+                shown(1, || host.texture_slot_flip(list, index, handle, key));
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()
@@ -4395,8 +4396,10 @@ impl State {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
-            // The table and what its entries hold (record words).
-            let key = (table, n, records_hash(table, n));
+            // Two title heaps can share guest addresses and record bytes.
+            // A staged slot is only an offset into the heap that owns it.
+            let owner = TableOwner { heap: host.id(), table };
+            let key = TableSnapshotKey { owner, n, hash: records_hash(table, n) };
             // Who reads it, and whether its use stores or tests depth.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             // The title's own slots of this table, if the host has them.
@@ -4406,7 +4409,7 @@ impl State {
             // The same list holds them, so they live as long as this
             // reading; its constants are copied at submission as the copy's.
             if !self.fresh_tables.contains_key(&key)
-                && let Some(&(longest, first, hashed)) = self.fresh_longest.get(&table)
+                && let Some(&(longest, first, hashed)) = self.fresh_longest.get(&owner)
                 && longest > n
                 && records_hash(table, longest) == hashed
             {
@@ -4445,6 +4448,9 @@ impl State {
                 };
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
+                if once {
+                    let _ = crate::residency::take_staging_deferred();
+                }
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let k = u.table_offset_dwords / 8;
                     // Even a reused prefix reads the dynamic slot, not
@@ -4474,7 +4480,9 @@ impl State {
                 }
                 let depth = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
-                if once && let Some(known) = self.fresh_tables.get_mut(&key) {
+                if once && !crate::residency::take_staging_deferred()
+                    && let Some(known) = self.fresh_tables.get_mut(&key)
+                {
                     // (The epoch as it is now: what this changed itself it
                     // need not do again.)
                     let epoch = list.epoch();
@@ -4497,7 +4505,7 @@ impl State {
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), told: [reader.0, 0, 0] });
             self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
+                .push((std::ptr::from_ref(heap) as usize, owner.heap, first, n));
             Self::slots_taken(&mut self.slots_since, &mut self.slots_held, self.slots_stage, n);
             self.count_made(key, first, compute);
             // The title's own slots of this table (`title_first`): what the
@@ -4606,32 +4614,31 @@ impl State {
         made
     }
 
-    /// For `crate::host::slot_stats`: a copy of `n` slots of the table at
-    /// `table` with the records `hash` was made at dynamic slot `first`.
-    /// Counts it, and whether the list had another length of that table, or
-    /// another list made the same copy this frame.
-    fn count_made(&mut self, (table, n, hash): (u64, u32, u64), first: u32, compute: bool) {
+    /// Remember the longest snapshot for this heap and report reuse within
+    /// the same owner (`crate::host::slot_stats`).
+    fn count_made(&mut self, TableSnapshotKey { owner, n, hash }: TableSnapshotKey, first: u32, compute: bool) {
         use crate::host::slot_stats::{self, ELSEWHERE, LONGER, SHORTER};
         slot_stats::made(n, compute);
-        match self.fresh_longest.get(&table).copied() {
+        match self.fresh_longest.get(&owner).copied() {
             Some((longest, _, hashed)) if longest > n => {
                 // (Only if the longer copy's records are the title's still.)
-                if records_hash(table, longest) == hashed {
+                if records_hash(owner.table, longest) == hashed {
                     slot_stats::cache(LONGER, n);
                 }
             }
             Some((shorter, _, _)) => {
                 slot_stats::cache(SHORTER, shorter);
-                self.fresh_longest.insert(table, (n, first, hash));
+                self.fresh_longest.insert(owner, (n, first, hash));
             }
             None => {
-                self.fresh_longest.insert(table, (n, first, hash));
+                self.fresh_longest.insert(owner, (n, first, hash));
             }
         }
         // One entry a key, the frame in its low byte: the same list finds its
         // own copies in `fresh_tables`, so a key met again is another list's.
         static SEEN: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
-        let mixed = (hash ^ table.rotate_left(29) ^ u64::from(n).rotate_left(51)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mixed = (hash ^ owner.heap ^ owner.table.rotate_left(29) ^ u64::from(n).rotate_left(51))
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let tag = mixed & !0xff | crate::frame::current() & 0xff;
         if SEEN[(mixed >> 50) as usize].swap(tag, Ordering::Relaxed) == tag {
             slot_stats::cache(ELSEWHERE, n);
@@ -5313,6 +5320,19 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
     fn deref_mut(&mut self) -> &mut [T] {
         if self.many.is_empty() { &mut self.few[..self.len] } else { &mut self.many }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TableOwner {
+    heap: u64,
+    table: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TableSnapshotKey {
+    owner: TableOwner,
+    n: u32,
+    hash: u64,
 }
 
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).

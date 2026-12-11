@@ -2482,27 +2482,23 @@ impl HostHeap {
         true
     }
 
-    /// Whether host slot `index` shows the placed texture the title's record
-    /// at `handle` views, by an earlier view of it.
-    pub(crate) fn texture_slot_shows_other(&self, index: u32, handle: u64) -> bool {
-        let key = record_key(handle);
-        let Some(shown) = self.made.get(index) else {
-            return false;
-        };
-        if key == 0 || shown == 0 || shown == key {
-            return false;
-        }
-        let view = |key: u64| view_at(key as u32, (key >> 32) as u32);
-        matches!((view(shown), view(key)), (Some(a), Some(b)) if same_placed_texture(&a, &b))
+    /// Whether host slot `index` shows the placed texture in the snapshot
+    /// `(view, key)`, by an earlier view of it.
+    pub(crate) fn texture_slot_shows_other(&self, index: u32, view: &View, key: u64) -> bool {
+        self.made.get(index).is_some_and(|shown| {
+            shown != 0 && shown != key
+                && view_at(shown as u32, (shown >> 32) as u32).is_some_and(|old| same_placed_texture(&old, view))
+        })
     }
 
-    /// Slot `index` is made from the record at `handle` (what it is now)
-    /// when `list`, which holds the upload of what that view shows, has run:
-    /// until then it shows what it showed. (Made at once, the frames on the
-    /// card read the new view before its levels were filled.)
-    pub(crate) fn texture_slot_flip(&self, list: &crate::host::HostList, index: u32, handle: u64) {
+    /// Flip to the exact record selected for preparation after its list
+    /// has run. A rewrite cannot substitute its key for the prepared key.
+    pub(crate) fn texture_slot_flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
-        let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
+        if !self.slot_still_at(handle, key) {
+            return;
+        }
+        let heap = std::ptr::from_ref(self) as usize;
         let id = NEXT_PENDING_FLIP.fetch_add(1, Relaxed);
         let origin = (std::ptr::from_ref(list) as usize, list.epoch());
         {
@@ -2591,11 +2587,17 @@ impl HostHeap {
         key != 0 && record_key(handle) == key
     }
 
-    /// Looks up `(view, key)` for slot `index` prior to a synchronous bake
-    /// upload without replacing its current host descriptor;
-    /// [`HostHeap::publish_uploaded_slot`] exposes the real descriptor and
-    /// updates `Spans`/stride tracking once the GPU copy finishes.
-    pub(crate) fn prepare_bake_slot(&self, index: u32, handle: u64) -> Option<(View, u64)> {
+    /// Resolves the expected record, not a new read of the slot's view.
+    pub(crate) fn texture_slot_view_if_current(&self, handle: u64, key: u64) -> Option<View> {
+        if !self.slot_still_at(handle, key) {
+            return None;
+        }
+        view_at(key as u32, (key >> 32) as u32)
+    }
+
+    /// Reads `(view, key)` from a single record without replacing the host
+    /// descriptor. Keep the key with work intended to publish that view.
+    pub(crate) fn texture_slot_record(&self, index: u32, handle: u64) -> Option<(View, u64)> {
         if index >= self.count {
             return None;
         }
@@ -2616,10 +2618,7 @@ impl HostHeap {
             if self.made.get(index) == Some(key) {
                 return false;
             }
-            if record_key(handle) != key {
-                return false;
-            }
-            let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
+            let Some(view) = self.texture_slot_view_if_current(handle, key) else {
                 return false;
             };
             let stale = self.note_buffer(index, Some(&view), true);
@@ -2664,8 +2663,8 @@ impl HostHeap {
                 continue;
             }
             // Written again since, or made null: that write is in the queue.
-            let view = view_at(f.key as u32, (f.key >> 32) as u32);
-            let (true, true, Some(view)) = (f.key != 0 && record_key(f.handle) == f.key, shown != 0, view) else {
+            let view = if shown == 0 { None } else { self.texture_slot_view_if_current(f.handle, f.key) };
+            let Some(view) = view else {
                 FLIPPED[1].fetch_add(1, Relaxed);
                 continue;
             };
@@ -3480,6 +3479,16 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        self.mirror_record(index, handle, for_draw, None)
+    }
+
+    /// A prepared texture may only expose the record for which it was
+    /// prepared, even if the title has since written a different view.
+    pub(crate) fn mirror_texture_record(&self, index: u32, handle: u64, key: u64) -> Option<View> {
+        self.mirror_record(index, handle, true, Some(key))
+    }
+
+    fn mirror_record(&self, index: u32, handle: u64, for_draw: bool, expected: Option<u64>) -> Option<View> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -3498,6 +3507,9 @@ impl HostHeap {
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
+        if expected.is_some_and(|want| tag != VIEW_TAG || key == 0 || key != want) {
+            return None;
+        }
         // Made from this record, and nothing has changed it: most of the
         // asks, from five recording threads, behind one lock while another
         // held it to make a descriptor (15 % of a recording thread's time in
@@ -3510,6 +3522,9 @@ impl HostHeap {
             return Some(view);
         }
         let held = self.made.lock(index);
+        if expected.is_some_and(|want| !self.slot_still_at(handle, want)) {
+            return None;
+        }
         let shown = self.made.get(index).unwrap_or(0);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let Some(view) = view else {
