@@ -23,6 +23,7 @@
 
 ## 开发与验证
 
+- [图形运行时六阶段](gfx-stage-6.md)：本地构建、五个子系统的调用链与整合验收。
 - [开发规范](development.md)：确定范围、构建、选择必要验证、实机与性能口径、发包和清理。
 - [运行架构](xss-runtime-architecture.md)：加载、HLE、D3D12.X 到宿主 GPU 的路径及变动范围。
 - [Series S 画面验收](xss-render-correctness.md)：如何匹配镜头和真正写入者、何时止损；历史实录单列。

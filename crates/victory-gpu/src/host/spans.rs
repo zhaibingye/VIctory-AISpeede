@@ -13,7 +13,7 @@ use windows::core::Interface;
 
 use super::Host;
 
-/// Submissions stamped before the first stamps are read and used again.
+/// Maximum outstanding stamp pairs. Capacity is not a completion proof.
 const SPANS: usize = 512;
 
 /// The stamps of one queue's submissions.
@@ -25,12 +25,59 @@ pub(super) struct Spans {
     data: usize,
     lists: Vec<ID3D12CommandList>,
     ticks_per_ms: f64,
-    next: usize,
+    fence: ID3D12Fence,
+    pending: Pending,
     sums: Sums,
+    missed: u64,
 }
 
 // SAFETY: free-threaded objects and a mapping only read behind a lock.
 unsafe impl Send for Spans {}
+
+/// Slots are issued in Direct queue order under Host::submitted. Only the
+/// completed prefix can be read or reused, including after wraparound.
+#[derive(Default)]
+struct Pending {
+    first: usize,
+    targets: std::collections::VecDeque<u64>,
+}
+
+impl Pending {
+    fn reserve(&mut self, target: u64) -> Option<usize> {
+        if self.targets.len() == SPANS {
+            return None;
+        }
+        let slot = (self.first + self.targets.len()) % SPANS;
+        self.targets.push_back(target);
+        Some(slot)
+    }
+
+    fn take_ready(&mut self, completed: u64) -> Option<usize> {
+        if completed == u64::MAX || *self.targets.front()? > completed {
+            return None;
+        }
+        self.targets.pop_front();
+        let slot = self.first;
+        self.first = (slot + 1) % SPANS;
+        Some(slot)
+    }
+}
+
+impl Spans {
+    fn collect(&mut self) {
+        // SAFETY: plain query of the Direct fence signalled after both resolves.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        while let Some(i) = self.pending.take_ready(completed) {
+            // SAFETY: both words are in the mapped buffer, their writer
+            // finished and no one can reserve this pair under our lock.
+            let (start, end) = unsafe {
+                let at = (self.data as *const u64).add(2 * i);
+                (at.read_volatile(), at.add(1).read_volatile())
+            };
+            self.sums.add(start, end);
+        }
+    }
+}
 
 /// What the stamps read so far add up to.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -74,7 +121,7 @@ static SPANS_MADE: Mutex<Option<Option<Spans>>> = Mutex::new(None);
 impl Host {
     /// The lists that go in front of and behind a submission about to be
     /// sent to the drawing queue, if stamps are asked for.
-    pub(super) fn span_lists(&self) -> Option<[ID3D12CommandList; 2]> {
+    pub(super) fn span_lists(&self, target: u64) -> Option<[ID3D12CommandList; 2]> {
         if !on() {
             return None;
         }
@@ -86,19 +133,14 @@ impl Host {
                     .ok()
             })
             .as_mut()?;
-        let i = spans.next;
-        spans.next = (i + 1) % SPANS;
-        // The stamps of the submission that had these lists, that many
-        // submissions ago: long done.
-        // SAFETY: inside the mapping; written by the card at whole words.
-        let (start, end) = unsafe {
-            let at = (spans.data as *mut u64).add(2 * i);
-            let read = (at.read_volatile(), at.add(1).read_volatile());
-            at.write_volatile(0);
-            at.add(1).write_volatile(0);
-            read
+        if spans.pending.targets.len() == SPANS {
+            spans.collect();
+        }
+        let Some(i) = spans.pending.reserve(target) else {
+            // Never block a title submission for optional measurements.
+            spans.missed += 1;
+            return None;
         };
-        spans.sums.add(start, end);
         Some([spans.lists[2 * i].clone(), spans.lists[2 * i + 1].clone()])
     }
 
@@ -138,8 +180,10 @@ impl Host {
                 data: data as usize,
                 lists,
                 ticks_per_ms: self.queue.GetTimestampFrequency()? as f64 / 1000.0,
-                next: 0,
+                fence: self.fence.clone(),
+                pending: Pending::default(),
                 sums: Sums::default(),
+                missed: 0,
             })
         }
     }
@@ -180,8 +224,8 @@ pub(crate) fn viewport(width: u32, height: u32) {
     }
 }
 
-/// For the frame-rate line: what the stamps read since the last one say, per
-/// frame (they are of some [`SPANS`] submissions ago).
+/// Completed late submissions since the previous line, normalized by
+/// presents in that interval. Not a one-to-one match with those presents.
 pub(super) fn line(frames: f64) {
     {
         let mut s = STAMPED.lock().unwrap_or_else(|e| e.into_inner());
@@ -198,10 +242,13 @@ pub(super) fn line(frames: f64) {
     let Some(Some(spans)) = made.as_mut() else {
         return;
     };
+    spans.collect();
     let last = spans.sums.last;
     let s = std::mem::replace(&mut spans.sums, Sums { last, ..Sums::default() });
     let ms = |ticks: u64| ticks as f64 / spans.ticks_per_ms / frames;
     tracing::info!(
+        pending = spans.pending.targets.len(),
+        missed = std::mem::take(&mut spans.missed),
         "the card's own stamps per frame: {:.1} submissions, working {:.1} ms, idle between them {:.1} ms, the longest {:.1} ms",
         s.count as f64 / frames,
         ms(s.busy),
@@ -212,7 +259,28 @@ pub(super) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::Sums;
+    use super::{Pending, SPANS, Sums};
+
+    #[test]
+    fn stamp_slots_only_retire_after_their_direct_fence() {
+        let mut slots = Pending::default();
+        for i in 0..SPANS {
+            assert_eq!(slots.reserve(2 * i as u64 + 3), Some(i));
+        }
+        let last = 2 * SPANS as u64 + 1;
+        assert_eq!(slots.take_ready(u64::MAX), None);
+        assert_eq!(slots.take_ready(2), None);
+        assert_eq!(slots.reserve(last + 1), None);
+        assert_eq!(slots.take_ready(4), Some(0));
+        assert_eq!(slots.take_ready(4), None);
+        assert_eq!(slots.reserve(last + 1), Some(0));
+        for i in 1..SPANS {
+            assert_eq!(slots.take_ready(last), Some(i));
+        }
+        assert_eq!(slots.take_ready(last), None);
+        assert_eq!(slots.take_ready(last + 1), Some(0));
+        assert_eq!(slots.take_ready(last + 1), None);
+    }
 
     #[test]
     fn submissions_add_up_without_counting_anything_twice() {
