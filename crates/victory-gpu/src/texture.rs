@@ -884,7 +884,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         let grown = copy.clone();
         list.defer_host(move || {
             if grown.grown.swap(false, Relaxed) {
-                crate::descriptor::host::texture_grown_after(start);
+                crate::descriptor::host::texture_grown_after(start, grown.serial);
             }
         });
     }

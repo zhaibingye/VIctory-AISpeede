@@ -1764,6 +1764,116 @@ mod tests {
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn staged_table_and_its_prefix_follow_native_mip_growth() {
+        use crate::draw::{State, TablePlan};
+        use victory_shader::{ResourceType, RootType, UsedResource};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let Some(gpu) = crate::host::host().filter(|_| crate::resource::held_only()) else {
+            eprintln!("no host GPU or mip suffixes disabled; skipped");
+            return;
+        };
+        let mut h = std::ptr::null();
+        let desc = HeapDesc { kind: VIEWS_KIND, count: 4, flags: SHADER_VISIBLE, nodes: 1 };
+        assert_eq!(create(desc, Placement { address: 0, size: 0 }, &mut h), S_OK);
+        let heap = heap(h);
+        let list = gpu.new_list().unwrap();
+        let mut state = State::default();
+        state.set_heaps(&[h]);
+        state.set_table(false, 0, heap.start);
+        let constants = [0u64; 32];
+        record(heap.start, View::Constant(constants.as_ptr() as u64, 256));
+        let shape = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let bytes = crate::resource::placed_bytes(&shape).unwrap() as usize;
+        // SAFETY: the interned placed resource and its test allocation
+        // both live for the process.
+        let start = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(start, 0);
+        let mut srv = [0; 16];
+        srv[..6].copy_from_slice(&[98, 4, 5768, 0, 2, 7]);
+        (srv[10], srv[11]) = (start as u32, (start >> 32) as u32);
+        create_placed_srv(std::ptr::null(), &shape, &srv, heap.handle(1).unwrap());
+        let cbv = UsedResource {
+            kind: ResourceType::Cbv, root: RootType::Table, slot: 0, table_offset_dwords: 0,
+            lower_bound: 0, stride: 0, dwords: 8, user_data: 0,
+        };
+        let plan = TablePlan::new(&[cbv], &[]);
+        // Force a long copy without a draw reading the placed texture.
+        // This also exercises entries only a later stage may reach.
+        let bind = |state: &mut State, n: u32| {
+            let made = state.tables(&list, &plan, false, &[(0, (n - 1) * 8)]);
+            assert_eq!(made.len(), 1);
+            assert_ne!(made[0].1, u32::MAX);
+            made[0].1
+        };
+        let old = bind(&mut state, 4);
+        assert_eq!(bind(&mut state, 3), old);
+        let texture = crate::resource::placed_known(start, &shape).unwrap();
+        assert_eq!(crate::resource::made_copy(texture).unwrap().base, 2);
+        crate::resource::want_level(texture, 0);
+        assert_eq!(crate::resource::host_copy(texture).unwrap().base, 0);
+        // The CBV-only prefix stays valid. The 3-slot prefix and the
+        // exact 4-slot hit both include the replaced texture.
+        assert_eq!(bind(&mut state, 1), old);
+        let prefix = bind(&mut state, 3);
+        assert_ne!(prefix, old);
+        assert_eq!(bind(&mut state, 3), prefix);
+        let long = bind(&mut state, 4);
+        assert_ne!(long, old);
+        assert_eq!(bind(&mut state, 4), long);
+        list.close();
+        drop(list);
+        drop(state);
+        release(h);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn indexed_only_reads_mirror_buffers_and_stage_constants() {
+        use crate::draw::{State, TablePlan};
+        use victory_shader::resource::RootIndexedView;
+        let Some(gpu) = crate::host::host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        let mut h = std::ptr::null();
+        let desc = HeapDesc { kind: VIEWS_KIND, count: 3, flags: SHADER_VISIBLE, nodes: 1 };
+        assert_eq!(create(desc, Placement { address: 0, size: 0 }, &mut h), S_OK);
+        let heap = heap(h);
+        let list = gpu.new_list().unwrap();
+        let mut state = State::default();
+        state.set_heaps(&[h]);
+        state.set_table(true, 1, heap.start);
+        let memory = vec![0u64; 2048];
+        let at = (memory.as_ptr() as u64).next_multiple_of(4096);
+        let shape = [1, 0, 0, 0, 4096, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+        let mut srv = [0; 16];
+        srv[..9].copy_from_slice(&[39, 1, 5768, 0, 0, 0, 128, 0, 1]);
+        (srv[10], srv[11]) = (at as u32, (at >> 32) as u32);
+        create_placed_srv(std::ptr::null(), &shape, &srv, heap.handle(1).unwrap());
+        record(heap.handle(2).unwrap(), View::Constant(at + 16, 256));
+        let host = heap.host().unwrap();
+        let plan = TablePlan::new(&[], &[RootIndexedView {
+            table_slot: 1, constant_slot: 0, constant_dword: 0, byte_offset: 0, shift: 5,
+        }]);
+        assert!(host.bound_buffer(1).is_none());
+        state.set_constants(true, 0, &[1], 0);
+        assert!(state.tables(&list, &plan, true, &[]).is_empty());
+        let (_, start, len) = host.bound_buffer(1).unwrap();
+        assert_eq!((start, len), (at, 512));
+        state.set_constants(true, 0, &[2], 0);
+        let made = state.tables(&list, &plan, true, &[]);
+        assert_eq!(made.len(), 1);
+        assert_eq!(made[0].0, 1);
+        assert_ne!(made[0].1, u32::MAX);
+        assert!(made[0].1 / 32 >= host.count());
+        list.close();
+        drop(list);
+        drop(state);
+        release(h);
+    }
+
     #[test]
     fn views_survive_copies() {
         let null = std::ptr::null();

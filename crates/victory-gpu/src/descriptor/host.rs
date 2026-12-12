@@ -280,6 +280,9 @@ pub(crate) struct HostHeap {
     /// other memory there makes stale, and which to look at again when the
     /// runtime maps, unmaps or writes memory ([`remapped`]).
     placed: std::sync::Arc<Mutex<Spans>>,
+    // A list callback cannot publish into a replacement heap, even one
+    // allocated at exactly this address.
+    flips: Arc<Mutex<Flips>>,
 }
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
@@ -312,27 +315,32 @@ pub(crate) fn first_viewed(start: u64) -> Option<u32> {
         .min()
 }
 
-/// Placed textures whose host copy grew to include more mips. Their
-/// views are remade only after the list that uploaded those mips runs.
-static GROWN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-
-pub(crate) fn texture_grown_after(start: u64) {
+/// An upload applies to every heap still tracking the placed texture.
+/// Give each its own receipt: a pass on a different heap cannot consume it.
+pub(crate) fn texture_grown_after(start: u64, serial: u64) {
     let after = crate::host::submissions().0;
-    GROWN.lock().unwrap_or_else(|e| e.into_inner()).push((after, start));
+    let mut heaps = PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    heaps.retain(|heap| {
+        let Some(heap) = heap.upgrade() else { return false };
+        let mut spans = heap.lock().unwrap_or_else(|e| e.into_inner());
+        if spans.by_start.contains_key(&start) {
+            // A newly grown allocation can be published while an older
+            // recording at the same address is still waiting to submit.
+            spans.grown.entry(start).or_default().push((serial, after));
+        }
+        true
+    });
 }
 
-/// Slots that show a placed texture from another level than the title's view
-/// in them says now, and are made from that view when the upload it needs
-/// has run ([`HostHeap::texture_slot_flip`]).
+/// A view selected for publication by this heap after its upload.
+/// The record can survive replacement of the native allocation.
+#[derive(Clone, Copy)]
 struct Flip {
-    /// The submission to wait for.
     after: u64,
-    /// The heap (its address), the slot, where its record is and which
-    /// record it was.
-    heap: usize,
     index: u32,
     handle: u64,
     key: u64,
+    serial: u64,
 }
 
 /// What a texture slot showed before its last write: its record (0: null),
@@ -349,11 +357,9 @@ fn note_before(index: u32, was: u64, by: &'static str) {
     }
 }
 
-static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
-
-/// Deferred slot flips recorded into an open or not-yet-submitted command
-/// list ([`HostHeap::texture_slot_flip`]), tracked so a one-shot decoration
-/// bake can publish the new views before sampling them.
+/// A reservation with one owner: either the originating list submits it,
+/// a bake promotes it, or dropping the list cancels it.
+#[derive(Clone, Copy)]
 pub(crate) struct PendingListFlip {
     id: u64,
     pub(crate) origin: (usize, u64),
@@ -361,36 +367,56 @@ pub(crate) struct PendingListFlip {
 }
 
 impl PendingListFlip {
-    pub(crate) fn index(&self) -> u32 {
-        self.flip.index
+    pub(crate) fn index(&self) -> u32 { self.flip.index }
+    pub(crate) fn handle(&self) -> u64 { self.flip.handle }
+    pub(crate) fn key(&self) -> u64 { self.flip.key }
+    pub(crate) fn serial(&self) -> u64 { self.flip.serial }
+}
+
+#[derive(Default)]
+struct Flips {
+    next: u64,
+    pending: Vec<PendingListFlip>,
+    submitted: Vec<Flip>,
+}
+
+impl Flips {
+    fn reserve(heap: &Arc<Mutex<Self>>, origin: (usize, u64), flip: Flip) -> PendingGuard {
+        let mut flips = heap.lock().unwrap_or_else(|e| e.into_inner());
+        flips.next += 1;
+        let id = flips.next;
+        flips.pending.push(PendingListFlip { id, origin, flip });
+        PendingGuard { heap: Arc::downgrade(heap), id }
     }
 
-    pub(crate) fn handle(&self) -> u64 {
-        self.flip.handle
-    }
-
-    pub(crate) fn key(&self) -> u64 {
-        self.flip.key
+    fn take(&mut self, id: u64) -> Option<Flip> {
+        let pos = self.pending.iter().position(|item| item.id == id)?;
+        Some(self.pending.swap_remove(pos).flip)
     }
 }
 
-static NEXT_PENDING_FLIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-static PENDING_LIST_FLIPS: Mutex<Vec<PendingListFlip>> = Mutex::new(Vec::new());
-static PENDING_LIST_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-fn take_pending_list_flip(id: u64) -> Option<Flip> {
-    if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
-        return None;
-    }
-    let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-    let pos = pending.iter().position(|p| p.id == id)?;
-    let entry = pending.swap_remove(pos);
-    PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
-    Some(entry.flip)
+struct PendingGuard {
+    heap: std::sync::Weak<Mutex<Flips>>,
+    id: u64,
 }
 
-fn remove_pending_list_flip(id: u64) {
-    let _ = take_pending_list_flip(id);
+impl PendingGuard {
+    fn submit(&self, after: u64) {
+        let Some(heap) = self.heap.upgrade() else { return };
+        let mut flips = heap.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut flip) = flips.take(self.id) {
+            flip.after = after;
+            flips.submitted.push(flip);
+        }
+    }
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        if let Some(heap) = self.heap.upgrade() {
+            heap.lock().unwrap_or_else(|e| e.into_inner()).take(self.id);
+        }
+    }
 }
 
 /// Since the start: slots made from their new view after its upload had run,
@@ -452,6 +478,9 @@ pub(crate) fn read_all(start: u64) {
 /// No host heap is needed, so it is tested without one.
 #[derive(Default)]
 pub(crate) struct Spans {
+    /// Per placed start, (native allocation, submission). Each allocation
+    /// announces growth only once, on its first submitted full upload.
+    grown: std::collections::BTreeMap<u64, Vec<(u64, u64)>>,
     /// When a newer view makes an older one stale.
     rule: Rule,
     by_start: std::collections::BTreeMap<u64, (u64, std::collections::BTreeSet<u32>)>,
@@ -492,6 +521,23 @@ pub(crate) enum Rule {
 const HEAD: u64 = 4096;
 
 impl Spans {
+    fn grown_slots(&mut self, finished: u64) -> Vec<(u32, u64, u64)> {
+        let mut slots = Vec::new();
+        let by_start = &self.by_start;
+        self.grown.retain(|&start, receipts| {
+            let Some((_, at)) = by_start.get(&start) else { return false };
+            receipts.retain(|&(serial, after)| {
+                if after > finished {
+                    return true;
+                }
+                slots.extend(at.iter().map(|&index| (index, start, serial)));
+                false
+            });
+            !receipts.is_empty()
+        });
+        slots
+    }
+
     /// The bytes of title memory a placed texture with the resource
     /// description `desc` takes (`crate::resource::placed_bytes`).
     fn bytes(&mut self, desc: &[u32; 14]) -> Option<u64> {
@@ -550,6 +596,7 @@ impl Spans {
                 return stale;
             }
             if let Some((old_end, slots)) = self.by_start.remove(&at) {
+                self.grown.remove(&at);
                 // The first of them are said with both spans, to tell a
                 // replacement from a neighbour in one launch's log.
                 static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -613,6 +660,7 @@ impl Spans {
             span.1.remove(&index);
             if span.1.is_empty() {
                 self.by_start.remove(&start);
+                self.grown.remove(&start);
             }
         }
     }
@@ -946,6 +994,9 @@ fn host_texture_left_out() {
 pub(crate) struct TextureQueue {
     slots: std::collections::BTreeMap<u32, Waiting>,
     writes: u64,
+    /// Only this heap's due snapshot can certify a bake pass. Neither
+    /// another heap's equal counter nor a later write belongs to it.
+    baked: Option<(u64, u64)>,
     /// Slots held back because the card had no room for the host copy
     /// they need ([`TextureQueue::hold`]), each with the write it was
     /// held as.
@@ -959,6 +1010,10 @@ impl TextureQueue {
     /// An empty queue whose marks are `marks`.
     fn with_marks(marks: std::sync::Arc<QueueMarks>) -> Self {
         TextureQueue { marks, ..Default::default() }
+    }
+
+    fn baked(&self, frame: u64) -> bool {
+        self.baked == Some((frame, self.writes))
     }
 
     /// Slot `index` holds `waiting` now.
@@ -1866,6 +1921,7 @@ impl HostHeap {
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
+            flips: Arc::default(),
             placed: {
                 let spans = std::sync::Arc::<Mutex<Spans>>::default();
                 if !sampler {
@@ -2128,11 +2184,18 @@ impl HostHeap {
     /// ([`TextureQueue::due`]); beside each slot what
     /// [`TextureQueue::checked`] said of it then, read in the same take of
     /// the lock (the pass asked it slot by slot, under the lock each time);
-    /// and the queue's counts ([`TextureQueue::census`]).
-    pub(crate) fn texture_slots_due_known(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6]) {
-        let (due, census) = self.queue(super::queue_site::DUE).due_and_census(frame);
+    /// and the queue's counts ([`TextureQueue::census`]) and write stamp.
+    pub(crate) fn texture_slots_due_known(
+        &self,
+        frame: u64,
+        max: usize,
+    ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6], u64) {
+        let ((due, census), writes) = {
+            let queue = self.queue(super::queue_site::DUE);
+            (queue.due_and_census(frame), queue.writes)
+        };
         let (order, known) = if max == 0 { (Vec::new(), Vec::new()) } else { due.ordered(max) };
-        (order, known, census)
+        (order, known, census, writes)
     }
 
     /// The write of the entry the queue holds for title slot `index`, by its
@@ -2172,12 +2235,14 @@ impl HostHeap {
         }
     }
 
-    /// A number that changes when a slot is written or made due anew, and
-    /// whether memory was noted since a pass last took the notes.
-    pub(crate) fn texture_news(&self) -> (u64, bool) {
-        let writes = self.queue(super::queue_site::OTHER).writes;
-        let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
+    pub(crate) fn bake_current(&self, frame: u64) -> bool {
+        let baked = self.queue(super::queue_site::OTHER).baked(frame);
+        let clear = |ranges: &Mutex<Vec<(u64, u64)>>| ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        baked && clear(&REMAPPED) && clear(&PAGE_WRITTEN) && clear(&BAKE_PAGE_WRITTEN)
+    }
+
+    pub(crate) fn mark_bake(&self, snapshot: Option<(u64, u64)>) {
+        self.queue(super::queue_site::OTHER).baked = snapshot;
     }
 
     /// Every title slot of the queue that is due at `frame`, and whether
@@ -2392,39 +2457,29 @@ impl HostHeap {
             return false;
         }
         let _made = self.made.lock(index);
-        self.made.get(index) == Some(key) && self.kept_in(index).is_some()
+        if self.made.get(index) != Some(key) {
+            return false;
+        }
+        let Some(view) = view_at(i, generation) else { return false };
+        // A slot can keep the *previous* allocation alive after mip growth.
+        // Checking it must not allocate the replacement on a full card.
+        let Some((_, copy, _)) = existing_srv(&view) else { return false };
+        self.kept_in(index).as_ref() == Some(&copy.texture)
     }
 
-    /// Remakes published views of grown host copies after the upload runs.
-    /// The first pass to drain the entries owns them (the title uses one view heap).
+    /// Remake only published views of the notified placed texture. The
+    /// span describes the latest write, not necessarily the view still
+    /// shown while that write waits for its upload.
     pub(crate) fn texture_views_remade(&self) -> usize {
         if self.sampler {
             return 0;
         }
-        let starts = {
-            let mut grown = GROWN.lock().unwrap_or_else(|e| e.into_inner());
-            if grown.is_empty() {
-                return 0;
-            }
-            let finished = crate::host::submissions().1;
-            let mut starts = Vec::new();
-            grown.retain(|&(after, start)| {
-                if after <= finished {
-                    starts.push(start);
-                }
-                after > finished
-            });
-            starts
-        };
-        if starts.is_empty() {
-            return 0;
-        }
-        let slots: Vec<u32> = {
-            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
+        let slots = {
+            let mut spans = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            spans.grown_slots(crate::host::submissions().1)
         };
         let mut remade = 0;
-        for slot in slots {
+        for (slot, start, serial) in slots {
             let _made = self.made.lock(slot);
             let Some(key) = self.made.get(slot).filter(|&key| key != 0) else {
                 continue;
@@ -2432,7 +2487,15 @@ impl HostHeap {
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
-            if let Some(kept) = make(&view, self.at(slot)) {
+            let View::Placed(false, _, words) = &view else { continue };
+            if (u64::from(words[10]) | u64::from(words[11]) << 32) != start {
+                continue;
+            }
+            let Some((resource, copy, desc)) = existing_srv(&view) else { continue };
+            if copy.serial != serial || copy.grown.load(Ordering::Relaxed) || self.kept_in(slot).as_ref() == Some(&copy.texture) {
+                continue;
+            }
+            if let Some(kept) = texture_srv(resource, &copy, &desc, self.at(slot)) {
                 self.put(slot);
                 self.keep(slot, kept);
                 remade += 1;
@@ -2493,93 +2556,43 @@ impl HostHeap {
 
     /// Flip to the exact record selected for preparation after its list
     /// has run. A rewrite cannot substitute its key for the prepared key.
-    pub(crate) fn texture_slot_flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64) {
-        use std::sync::atomic::Ordering::{Relaxed, Release};
+    pub(crate) fn texture_slot_flip(
+        &self,
+        list: &crate::host::HostList,
+        index: u32,
+        handle: u64,
+        key: u64,
+        serial: u64,
+    ) {
         if !self.slot_still_at(handle, key) {
             return;
         }
-        let heap = std::ptr::from_ref(self) as usize;
-        let id = NEXT_PENDING_FLIP.fetch_add(1, Relaxed);
         let origin = (std::ptr::from_ref(list) as usize, list.epoch());
-        {
-            let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            pending.push(PendingListFlip {
-                id,
-                origin,
-                flip: Flip { after: 0, heap, index, handle, key },
-            });
-            PENDING_LIST_COUNT.store(pending.len(), Release);
-        }
-        struct PendingGuard(u64);
-        impl PendingGuard {
-            fn id(&self) -> u64 {
-                self.0
-            }
-        }
-        impl Drop for PendingGuard {
-            fn drop(&mut self) {
-                remove_pending_list_flip(self.0);
-            }
-        }
-        let guard = PendingGuard(id);
-        list.defer_host(move || {
-            // Call a `&self` method so Rust 2021+ moves the whole `guard`
-            // into this closure rather than copying `guard.0` and dropping
-            // `guard` immediately at the end of `texture_slot_flip()`.
-            let Some(mut flip) = take_pending_list_flip(guard.id()) else {
-                return;
-            };
-            flip.after = crate::host::submissions().0;
-            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
-        });
+        let guard = Flips::reserve(&self.flips, origin, Flip { after: 0, index, handle, key, serial });
+        list.defer_host(move || guard.submit(crate::host::submissions().0));
     }
 
-    /// Whether any deferred slot flip or view remake for this heap requires
-    /// settling in-flight GPU submissions before exposing real textures to a
-    /// one-shot decoration bake draw.
     pub(crate) fn needs_gpu_settle_for_bake(&self) -> bool {
-        let own = std::ptr::from_ref(self) as usize;
         let finished = crate::host::submissions().1;
-        if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
-            let pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            if pending.iter().any(|p| p.flip.heap == own) {
-                return true;
-            }
-        }
         {
-            let flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            if flips.iter().any(|f| f.heap == own && f.after > finished) {
+            let flips = self.flips.lock().unwrap_or_else(|e| e.into_inner());
+            if !flips.pending.is_empty() || flips.submitted.iter().any(|f| f.after > finished) {
                 return true;
             }
         }
-        let grown = GROWN.lock().unwrap_or_else(|e| e.into_inner());
-        grown.iter().any(|&(at, _)| at > finished)
+        let spans = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+        spans.grown.values().flatten().any(|&(_, after)| after > finished)
     }
 
-    /// Drains deferred flips still sitting in unsubmitted command lists for
-    /// this heap so a decoration bake can publish their new views.
-    /// Entries that cannot be promoted yet (unmapped memory or deferred
-    /// staging) must be returned via [`HostHeap::restore_pending_list_flip`].
-    pub(crate) fn take_pending_list_flips(&self) -> Vec<PendingListFlip> {
-        if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
-            return Vec::new();
-        }
-        let own = std::ptr::from_ref(self) as usize;
-        let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-        let (mine, rest): (Vec<PendingListFlip>, Vec<PendingListFlip>) =
-            pending.drain(..).partition(|p| p.flip.heap == own);
-        *pending = rest;
-        PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
-        mine
+    /// Take a snapshot, not ownership. While a bake prepares a view the
+    /// original list may submit or be discarded. A failed bake must not
+    /// resurrect a cancelled reservation or lose its submission.
+    pub(crate) fn pending_list_flips(&self) -> Vec<PendingListFlip> {
+        self.flips.lock().unwrap_or_else(|e| e.into_inner()).pending.clone()
     }
 
-    /// Re-queues an unpromoted deferred flip drained by
-    /// [`HostHeap::take_pending_list_flips`] so its originating command list
-    /// still publishes its new view once submitted.
-    pub(crate) fn restore_pending_list_flip(&self, item: PendingListFlip) {
-        let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-        pending.push(item);
-        PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
+    pub(crate) fn finish_pending_list_flip(&self, item: PendingListFlip) {
+        self.flips.lock().unwrap_or_else(|e| e.into_inner()).take(item.id);
     }
 
     /// Whether title descriptor slot `handle` still holds record `key`.
@@ -2609,76 +2622,85 @@ impl HostHeap {
     /// Exposes the real host descriptor for slot `index` after its synchronous
     /// bake upload has completed on the GPU, updating `Spans`/stride tracking
     /// without re-queuing the slot in `TextureQueue`.
-    pub(crate) fn publish_uploaded_slot(&self, index: u32, handle: u64, key: u64) -> bool {
+    pub(crate) fn publish_uploaded_slot(&self, index: u32, handle: u64, key: u64, serial: u64) -> bool {
         if index >= self.count || key == 0 {
             return false;
         }
-        let (published, stale) = {
+        let stale = {
             let _made = self.made.lock(index);
-            if self.made.get(index) == Some(key) {
-                return false;
-            }
             let Some(view) = self.texture_slot_view_if_current(handle, key) else {
                 return false;
             };
-            let stale = self.note_buffer(index, Some(&view), true);
-            if let Some(kept) = make(&view, self.at(index)) {
-                self.put(index);
-                self.quick_is(index, 0);
-                self.clear_twin(index);
-                self.made.set(index, key);
-                self.keep(index, kept);
-                (true, stale)
-            } else {
-                (false, stale)
+            if !self.publish_srv(index, key, &view, serial) {
+                return false;
             }
+            // The pass has already reported this slot's outcome. Requeueing
+            // here would invent another write and lose that outcome.
+            self.track_view(index, Some(&view), true)
         };
         self.unmake_stale(index, stale);
-        published
+        true
     }
 
-    /// Makes the slots whose new view's upload has run
-    /// ([`HostHeap::texture_slot_flip`]); returns how many.
-    pub(crate) fn texture_slots_flip(&self) -> usize {
-        use std::sync::atomic::Ordering::Relaxed;
-        let finished = crate::host::submissions().1;
-        let ready: Vec<Flip> = {
-            let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            if flips.is_empty() {
-                return 0;
+    /// Under the slot lock. Bind the checked allocation itself: looking up
+    /// the resource a second time could expose a newer, unfilled copy.
+    fn publish_srv(&self, index: u32, key: u64, view: &View, serial: u64) -> bool {
+        let existing = existing_srv(view);
+        if let Some((_, copy, _)) = &existing
+            && self.made.get(index) == Some(key)
+            && self.kept_in(index).as_ref() == Some(&copy.texture)
+        {
+            return false;
+        }
+        let Some((resource, copy, desc)) = existing.filter(|(_, copy, _)| copy.serial == serial) else {
+            // The pass may already have consumed the write. A replacement
+            // needs its own preparation, not the old completion receipt.
+            if matches!(view, View::Placed(false, ..)) {
+                let frame = crate::frame::current();
+                self.queue(super::queue_site::WRITE).changed(index, frame, frame);
             }
-            let own = std::ptr::from_ref(self) as usize;
-            let (ready, wait): (Vec<Flip>, Vec<Flip>) =
-                flips.drain(..).partition(|f| f.after <= finished && f.heap == own);
-            *flips = wait;
+            return false;
+        };
+        let Some(kept) = texture_srv(resource, &copy, &desc, self.at(index)) else { return false };
+        self.quick_is(index, 0);
+        self.put(index);
+        self.clear_twin(index);
+        self.keep(index, kept);
+        self.made.set(index, key);
+        true
+    }
+
+    /// Makes the slots whose new view's upload has run.
+    pub(crate) fn texture_slots_flip(&self) -> usize {
+        let finished = crate::host::submissions().1;
+        let ready = {
+            let mut flips = self.flips.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ready = Vec::new();
+            flips.submitted.retain(|f| {
+                if f.after <= finished {
+                    ready.push(*f);
+                }
+                f.after > finished
+            });
             ready
         };
         let mut flipped = 0;
         for f in ready {
             let _made = self.made.lock(f.index);
-            let Some(shown) = self.made.get(f.index) else {
-                continue;
-            };
-            if shown == f.key {
-                continue;
-            }
-            // Written again since, or made null: that write is in the queue.
+            let Some(shown) = self.made.get(f.index) else { continue };
+            // A slot made null in the meantime stays null.
             let view = if shown == 0 { None } else { self.texture_slot_view_if_current(f.handle, f.key) };
             let Some(view) = view else {
-                FLIPPED[1].fetch_add(1, Relaxed);
+                FLIPPED[1].fetch_add(1, Ordering::Relaxed);
                 continue;
             };
-            if let Some(kept) = make(&view, self.at(f.index)) {
+            if self.publish_srv(f.index, f.key, &view, f.serial) {
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, "flip");
-                self.put(f.index);
-                self.quick_is(f.index, 0);
-                self.made.set(f.index, f.key);
-                self.keep(f.index, kept);
                 flipped += 1;
             }
         }
-        FLIPPED[0].fetch_add(flipped as u64, Relaxed);
+        FLIPPED[0].fetch_add(flipped as u64, Ordering::Relaxed);
         flipped
     }
 
@@ -2881,6 +2903,10 @@ impl HostHeap {
             _ => false,
         };
         self.queue_texture(index, texture, seen, crate::frame::current());
+        self.track_view(index, view, seen)
+    }
+
+    fn track_view(&self, index: u32, view: Option<&View>, seen: bool) -> Vec<(u32, u64)> {
         // The memory a placed texture view describes. Not for a slot
         // tables read (thousands of writes a frame, each read by its
         // draw): no pass looks at it, and the same texture's view in a
@@ -3025,8 +3051,11 @@ impl HostHeap {
 
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
-    pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
+    pub(crate) fn make_at(&self, index: u32, view: &View) -> Option<PlacedBinding> {
+        let (kept, binding) = match table_view(view, self.at(index), self.twin(index)) {
+            Some((kept, binding)) => (Some(kept), binding),
+            None => (None, None),
+        };
         if kept.is_none() {
             null_for(view, self.at(index));
         }
@@ -3034,6 +3063,7 @@ impl HostHeap {
         self.twin_made(index, kept.is_some() && twinned(view));
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
         self.keep(index, kept.flatten());
+        binding
     }
 
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
@@ -3056,17 +3086,21 @@ impl HostHeap {
                 views.made.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
-            if !views.made.contains_key(&words) {
+            let previous = views.made.get(&words);
+            if previous.is_none_or(|m| m.listed.binding.is_some_and(|b| !b.current())) {
                 let view = super::view_at(words[1], words[2])?;
-                let at = 2 * views.made.len() as u32;
+                // Only overwrite the private CPU copy. All shader-visible
+                // copies remain owned by the earlier draws in this list.
+                let at = previous.map_or(2 * views.made.len() as u32, |m| m.at);
                 // (A constant buffer's bytes are copied for each draw.)
                 if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
                     return None;
                 }
                 let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                let (kept, binding) = table_view(&view, views.slot(at), Some(views.slot(at + 1)))?;
                 let stride_word = view_stride_word(&view);
                 let listed = Listed {
+                    binding,
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
                     ready: (0, 0, false),
@@ -4026,10 +4060,10 @@ fn take_buffer(slot: &mut Kept) -> Option<Arc<BufferBinding>> {
 
 impl Drop for HostHeap {
     fn drop(&mut self) {
-        // Lists can still hold the native descriptor heap. Retire its title
-        // buffer owners along the same path as on slot replacement.
+        // A recorded native heap can outlive the title heap. Retire all
+        // descriptor owners together, including textures and scratch CBVs.
         let retired: Vec<_> = self.kept.iter_mut()
-            .filter_map(|slot| take_buffer(slot.get_mut().unwrap_or_else(|e| e.into_inner())))
+            .filter_map(|slot| slot.get_mut().unwrap_or_else(|e| e.into_inner()).take())
             .collect();
         if !retired.is_empty() {
             crate::host::retire(retired);
@@ -4547,6 +4581,103 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
     make_twinned(view, at, None)
 }
 
+/// The shader view's *existing* host copy. Publication and residency
+/// checks must never cause another allocation or ask for more mips.
+fn existing_srv(view: &View) -> Option<(crate::object::This, Arc<crate::resource::HostTexture>, Option<[u32; 10]>)> {
+    let (resource, desc) = match view {
+        View::Shader(r, desc) => (*r as crate::object::This, *desc),
+        View::Placed(false, resource, words) if resource[0] != 1 => {
+            let start = u64::from(words[10]) | u64::from(words[11]) << 32;
+            (crate::resource::placed_known(start, resource)?, Some(words[..10].try_into().ok()?))
+        }
+        _ => return None,
+    };
+    Some((resource, crate::resource::made_copy(resource)?, desc))
+}
+
+fn texture_srv(
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))] resource: crate::object::This,
+    copy: &crate::resource::HostTexture,
+    desc: &Option<[u32; 10]>,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<Kept> {
+    let device = &host()?.device;
+    let texture = &copy.texture;
+    // The title's views of textures with a stencil plane, as it
+    // describes them (format, dimension, component mapping, a
+    // pad, then first level, levels, plane): each distinct one
+    // once. They say how its shaders read the stencil plane
+    // (the lighting takes each pixel's material class and its
+    // "inside a room" bit from it).
+    #[cfg(feature = "diagnostics")]
+    {
+        // SAFETY: a live resource.
+        let own = unsafe { texture.GetDesc() }.Format.0;
+        if matches!(own, 19..=22 | 44..=47) {
+            static SEEN: Mutex<Vec<(i32, Option<[u32; 10]>)>> = Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.len() < 64 && !seen.contains(&(own, *desc)) {
+                seen.push((own, *desc));
+                tracing::info!(
+                    ?resource,
+                    texture_format = own,
+                    view = ?desc,
+                    "shader view of a depth-stencil texture"
+                );
+            }
+        }
+    }
+    let mut desc = desc.as_ref().map(srv_desc);
+    if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
+        return None;
+    }
+    if copy.base > 0
+        && let Some(desc) = &mut desc
+    {
+        from_base(desc, copy.base);
+    }
+    // SAFETY: a live texture and a slot of our heap.
+    unsafe {
+        device.CreateShaderResourceView(
+            texture,
+            desc.as_ref().map(std::ptr::from_ref),
+            at,
+        )
+    };
+    Some(Some(SlotResource::Resource(texture.clone())))
+}
+
+/// Only a mip suffix can be replaced while a descriptor holds it. Placed
+/// resources are interned for the process, unlike title object pointers.
+#[derive(Clone, Copy)]
+pub(crate) struct PlacedBinding {
+    resource: usize,
+    serial: u64,
+}
+
+impl PlacedBinding {
+    pub(crate) fn current(self) -> bool {
+        crate::resource::made_copy(self.resource as crate::object::This)
+            .is_some_and(|copy| copy.serial == self.serial)
+    }
+}
+
+/// Capture the identity of the very copy used by CreateShaderResourceView,
+/// not a second lookup. A plain buffer keeps its selected shadow instead.
+fn table_view(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<(Kept, Option<PlacedBinding>)> {
+    if let Some(View::Shader(resource, desc)) = placed_texture(view) {
+        let copy = crate::resource::host_copy(resource as crate::object::This)?;
+        let kept = texture_srv(resource as crate::object::This, &copy, &desc, at)?;
+        let binding = (copy.base > 0).then_some(PlacedBinding { resource, serial: copy.serial });
+        return Some((kept, binding));
+    }
+    Some((make_twinned(view, at, twin)?, None))
+}
+
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
 /// ([`raw_twins`]; a constant buffer's is the same view again, other views
 /// have none).
@@ -4587,49 +4718,7 @@ fn make_twinned(
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
             if let Some(copy) = crate::resource::host_copy(resource) {
-                let texture = &copy.texture;
-                // The title's views of textures with a stencil plane, as it
-                // describes them (format, dimension, component mapping, a
-                // pad, then first level, levels, plane): each distinct one
-                // once. They say how its shaders read the stencil plane
-                // (the lighting takes each pixel's material class and its
-                // "inside a room" bit from it).
-                #[cfg(feature = "diagnostics")]
-                {
-                    // SAFETY: a live resource.
-                    let own = unsafe { texture.GetDesc() }.Format.0;
-                    if matches!(own, 19..=22 | 44..=47) {
-                        static SEEN: Mutex<Vec<(i32, Option<[u32; 10]>)>> = Mutex::new(Vec::new());
-                        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                        if seen.len() < 64 && !seen.contains(&(own, *desc)) {
-                            seen.push((own, *desc));
-                            tracing::info!(
-                                ?resource,
-                                texture_format = own,
-                                view = ?desc,
-                                "shader view of a depth-stencil texture"
-                            );
-                        }
-                    }
-                }
-                let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
-                    return None;
-                }
-                if copy.base > 0
-                    && let Some(desc) = &mut desc
-                {
-                    from_base(desc, copy.base);
-                }
-                // SAFETY: a live texture and a slot of our heap.
-                unsafe {
-                    device.CreateShaderResourceView(
-                        texture,
-                        desc.as_ref().map(std::ptr::from_ref),
-                        at,
-                    )
-                };
-                Some(Some(SlotResource::Resource(texture.clone())))
+                texture_srv(resource, &copy, desc, at)
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
@@ -5537,7 +5626,7 @@ mod tests {
         let at = (memory.as_ptr() as u64).next_multiple_of(64 << 10);
         let slot = heap.dynamic(1).unwrap();
         for size in [969_472u32, 896_256] {
-            heap.make_at(slot, &View::Constant(at, size));
+            let _ = heap.make_at(slot, &View::Constant(at, size));
             let (_, from, len) = heap.bound_buffer(slot).expect("a title CBV");
             assert_eq!((from, len), (at, 64 << 10));
             assert!(alive(), "a view of {size} bytes");
@@ -5800,7 +5889,7 @@ mod tests {
         assert!(heap.bound_buffer(0).is_none(), "a buffer waiting for a draw");
         assert!(heap.mirror(0, handle, true).is_some());
         assert!(heap.make_listed(u64::MAX, words, first).is_some());
-        heap.make_at(first + 2, &original);
+        let _ = heap.make_at(first + 2, &original);
         assert_bound(0, &loose, start + 16, 128);
         assert_bound(first, &loose, start + 16, 128);
         assert_bound(first + 2, &loose, start + 16, 128);
@@ -5827,11 +5916,11 @@ mod tests {
         assert!(heap.make_listed(u64::MAX, words, first + 1).is_some());
         assert_bound(first + 1, &loose, start + 16, 128);
 
-        heap.make_at(first + 2, &original);
+        let _ = heap.make_at(first + 2, &original);
         assert_bound(first + 2, &registered, start + 16, 128);
-        heap.make_at(first + 2, &view(8, 8));
+        let _ = heap.make_at(first + 2, &view(8, 8));
         assert_bound(first + 2, &registered, start + 32, 32);
-        heap.make_at(first + 2, &view(8, 0));
+        let _ = heap.make_at(first + 2, &view(8, 0));
         assert!(heap.bound_buffer(first + 2).is_none(), "the host left this view null");
         heap.make_null(first);
         assert!(heap.bound_buffer(first).is_none());
@@ -6527,19 +6616,19 @@ mod tests {
         let s0 = heap.dynamic(4).unwrap();
         // R16G16B16A16_UINT (12): 8 bytes + VIEW_INTEGER
         let u16x4 = placed_typed(true, 12, 64);
-        heap.make_at(s0, &u16x4);
+        let _ = heap.make_at(s0, &u16x4);
         let (owner, from, len) = heap.bound_buffer(s0).expect("a UAV of title memory");
         assert_eq!((from, len), (addr, 64 * 8));
         assert_eq!(read_stride(s0), 8 | VIEW_INTEGER);
 
         // R16_SINT (59): 2 bytes + VIEW_INTEGER | VIEW_SIGNED
         let s16 = placed_typed(false, 59, 64);
-        heap.make_at(s0 + 1, &s16);
+        let _ = heap.make_at(s0 + 1, &s16);
         assert_eq!(read_stride(s0 + 1), 2 | VIEW_INTEGER | VIEW_SIGNED);
 
         // R16G16B16A16_FLOAT (10): 8 bytes, no integer bits
         let f16x4 = placed_typed(true, 10, 64);
-        heap.make_at(s0 + 2, &f16x4);
+        let _ = heap.make_at(s0 + 2, &f16x4);
         assert_eq!(read_stride(s0 + 2), 8);
 
         // Clearing / nulling / raw views overwrite stale bits cleanly.
@@ -6570,13 +6659,15 @@ mod tests {
 /// list ([`HostHeap::make_listed`]).
 #[derive(Clone, Copy)]
 pub(crate) struct Listed {
+    pub(crate) binding: Option<PlacedBinding>,
     pub(crate) kind: Option<victory_shader::native::ResourceType>,
     pub(crate) texture: bool,
     /// Read at this epoch of the list ([`crate::host::HostList::epoch`]) with
     /// this depth target tested: up to date; and whether it is that target's.
     pub(crate) ready: (u64, usize, bool),
-    /// The title's slot last noted for it, and whether the draw read it.
-    pub(crate) tabled: Option<(u32, bool)>,
+    /// Native heap, title slot and whether the draw read it. A CPU view
+    /// can be copied into different heaps during one recording.
+    pub(crate) tabled: Option<(u64, u32, bool)>,
 }
 
 struct ListView {
@@ -6669,69 +6760,135 @@ pub(crate) fn list_views() -> bool {
 mod bake_flip_tests {
     use super::*;
 
+    fn reserve(heap: &Arc<Mutex<Flips>>) -> PendingGuard {
+        let flip = Flip { after: 0, index: 7, handle: 0, key: 11, serial: 19 };
+        Flips::reserve(heap, (1, 1), flip)
+    }
+
     #[test]
     fn pending_list_flips_promote_once_and_clean_up() {
-        let heap = 0xdead_beefusize;
-        let id1 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let id2 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        {
-            let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            pending.push(PendingListFlip {
-                id: id1,
-                origin: (1, 1),
-                flip: Flip { after: 0, heap, index: 7, handle: 0, key: 11 },
-            });
-            pending.push(PendingListFlip {
-                id: id2,
-                origin: (2, 1),
-                flip: Flip { after: 0, heap, index: 8, handle: 0, key: 12 },
-            });
-            PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
-        }
-        let taken = take_pending_list_flip(id1).expect("id1 should be present");
-        assert_eq!(taken.index, 7);
-        assert!(take_pending_list_flip(id1).is_none(), "second take must be a no-op");
-        remove_pending_list_flip(id2);
-        assert!(take_pending_list_flip(id2).is_none(), "removed entry must be gone");
+        let heap = Arc::default();
+        let first = reserve(&heap);
+        let second = reserve(&heap);
+        let snapshot = heap.lock().unwrap().pending.clone();
+        // The bake consumes only one. The other submits while the bake
+        // inspects the snapshot, and cannot be orphaned by a failed bake.
+        assert_eq!(heap.lock().unwrap().take(snapshot[0].id).unwrap().index, 7);
+        first.submit(3);
+        second.submit(4);
+        drop((first, second));
+        let mut flips = heap.lock().unwrap();
+        assert!(flips.take(snapshot[1].id).is_none());
+        assert!(flips.pending.is_empty());
+        assert_eq!(flips.submitted.len(), 1);
+        assert_eq!((flips.submitted[0].after, flips.submitted[0].serial), (4, 19));
     }
 
     #[test]
     fn deferred_flip_closure_keeps_pending_entry_alive_until_called_or_dropped() {
-        let heap = 0xcafe_babeusize;
-        let id1 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let id2 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        {
-            let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            for (id, idx) in [(id1, 10), (id2, 11)] {
-                pending.push(PendingListFlip {
-                    id,
-                    origin: (3, 1),
-                    flip: Flip { after: 0, heap, index: idx, handle: 0, key: 20 },
-                });
-            }
-            PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
+        let heap = Arc::default();
+        let guard = reserve(&heap);
+        let callback = move || guard.submit(3);
+        assert_eq!(heap.lock().unwrap().pending.len(), 1);
+        drop(callback);
+        assert!(heap.lock().unwrap().pending.is_empty());
+        let guard = reserve(&heap);
+        drop(heap);
+        let replacement = Arc::default();
+        let _next = reserve(&replacement);
+        guard.submit(4);
+        let flips = replacement.lock().unwrap();
+        assert_eq!(flips.pending.len(), 1);
+        assert!(flips.submitted.is_empty());
+        assert!(guard.heap.upgrade().is_none());
+    }
+
+    #[test]
+    fn a_bake_covers_only_its_own_heap_frame_and_observed_writes() {
+        let mut a = TextureQueue::default();
+        let mut b = TextureQueue::default();
+        a.written(1, 5, 5, false);
+        b.written(1, 5, 5, false);
+        assert_eq!(a.writes, b.writes);
+        let snapshot = (5, a.writes);
+        a.baked = Some(snapshot);
+        assert!(a.baked(5));
+        assert!(!b.baked(5));
+        assert!(!a.baked(6));
+        a.written(1, 5, 5, false);
+        a.baked = Some(snapshot);
+        assert!(!a.baked(5));
+    }
+
+    #[test]
+    fn growth_notifications_belong_to_each_tracking_heap() {
+        let a = Arc::new(Mutex::new(Spans::default()));
+        let b = Arc::new(Mutex::new(Spans::default()));
+        let start = Arc::as_ptr(&a) as u64;
+        a.lock().unwrap().note(1, start, start + 4096, true);
+        b.lock().unwrap().note(4, start, start + 4096, true);
+        PLACED_SPANS.lock().unwrap().extend([Arc::downgrade(&a), Arc::downgrade(&b)]);
+        texture_grown_after(start, 17);
+        assert_eq!(a.lock().unwrap().grown_slots(u64::MAX), [(1, start, 17)]);
+        assert!(a.lock().unwrap().grown_slots(u64::MAX).is_empty());
+        let mut b = b.lock().unwrap();
+        assert_eq!(b.grown_slots(u64::MAX), [(4, start, 17)]);
+        b.grown.insert(start, vec![(19, 9), (18, 10)]);
+        assert_eq!(b.grown_slots(9), [(4, start, 19)]);
+        assert!(b.grown_slots(9).is_empty());
+        b.forget(4);
+        assert!(b.grown_slots(10).is_empty());
+    }
+
+    #[test]
+    fn unchanged_record_tracks_growth_in_listed_and_published_views() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if !crate::resource::held_only() {
+            return;
         }
-        struct TestGuard(u64);
-        impl TestGuard {
-            fn id(&self) -> u64 {
-                self.0
-            }
-        }
-        impl Drop for TestGuard {
-            fn drop(&mut self) {
-                remove_pending_list_flip(self.0);
-            }
-        }
-        let make_cb = |id: u64| -> Box<dyn Fn() -> Option<u32> + Send + 'static> {
-            let guard = TestGuard(id);
-            Box::new(move || take_pending_list_flip(guard.id()).map(|f| f.index))
+        let Some(heap) = HostHeap::new(false, 2) else {
+            eprintln!("no host descriptor heap; skipped");
+            return;
         };
-        let cb1 = make_cb(id1);
-        let cb2 = make_cb(id2);
-        // Must still be present after make_cb returns (guard moved, not dropped).
-        assert_eq!(cb1(), Some(10));
-        assert_eq!(cb1(), None);
-        drop(cb2);
-        assert!(take_pending_list_flip(id2).is_none(), "dropping uncalled closure cleans up entry");
+        let shape = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let len = crate::resource::placed_bytes(&shape).unwrap() as usize;
+        // SAFETY: the placed resource and this test's synthetic pages
+        // live for the process, like the placed-resource registry.
+        let start = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(start, 0);
+        let mut desc = [0; 16];
+        desc[..6].copy_from_slice(&[98, 4, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0, 2, 7]);
+        (desc[10], desc[11]) = (start as u32, (start >> 32) as u32);
+        let mut slot = [0u32; 8];
+        let handle = slot.as_mut_ptr() as u64;
+        super::super::record(handle, View::Placed(false, shape, desc));
+        let words = super::super::record_at(handle).unwrap();
+        let key = record_key(handle);
+        let first = heap.dynamic(2).unwrap();
+        let old = heap.make_listed(901, words, first).unwrap().binding.unwrap();
+        assert!(old.current());
+        assert!(heap.mirror(0, handle, true).is_some());
+        assert!(heap.texture_slot_made_from(0, handle));
+        let texture = crate::resource::placed_known(start, &shape).unwrap();
+        crate::resource::want_level(texture, 0);
+        let grown = crate::resource::host_copy(texture).unwrap();
+        assert!(!old.current());
+        assert!(!heap.texture_slot_made_from(0, handle));
+        assert_eq!(record_key(handle), key);
+        // A receipt for the old allocation must not expose its replacement.
+        grown.grown.store(false, Ordering::Relaxed);
+        heap.placed.lock().unwrap().grown.insert(start, vec![(old.serial, 0)]);
+        assert_eq!(heap.texture_views_remade(), 0, "a late receipt for the same start");
+        let before = heap.textures.lock().unwrap().writes;
+        assert!(!heap.publish_uploaded_slot(0, handle, key, old.serial));
+        assert!(heap.textures.lock().unwrap().writes > before);
+        assert_ne!(heap.kept_in(0).as_ref(), Some(&grown.texture));
+        assert!(heap.publish_uploaded_slot(0, handle, key, grown.serial));
+        assert!(!heap.publish_uploaded_slot(0, handle, key, grown.serial));
+        assert!(heap.texture_slot_made_from(0, handle));
+        assert!(heap.make_listed(901, words, first + 1).unwrap().binding.is_none());
+        assert_eq!(heap.kept_in(first + 1).as_ref(), Some(&grown.texture));
+        assert_ne!(heap.kept_in(first).as_ref(), Some(&grown.texture));
+        heap.release(heap.id(), first, 2);
     }
 }
