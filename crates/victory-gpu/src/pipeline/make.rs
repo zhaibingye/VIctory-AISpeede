@@ -31,7 +31,7 @@ use super::host::{GraphicsState, HostPipeline};
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
-    shaders: Vec<Arc<Shader>>,
+    pub(super) shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
@@ -257,20 +257,21 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
     }
-    if p.made.get().is_none() {
-        start(p, REQUESTED);
-        if p.no_wait {
-            let n = NOT_WAITED.fetch_add(1, Ordering::Relaxed) + 1;
-            if n.is_power_of_two() {
-                tracing::info!(
-                    n,
-                    being_made = WAITING.load(Ordering::Relaxed),
-                    "ray-tracing resolves dropped while their pipeline is being made, not waited for"
-                );
-            }
-        } else {
-            wait(p, crate::frame::current());
+    if let Some(made) = p.made.get() {
+        return made.as_ref();
+    }
+    start(p, REQUESTED);
+    if p.no_wait {
+        let n = NOT_WAITED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(
+                n,
+                being_made = WAITING.load(Ordering::Relaxed),
+                "ray-tracing resolves dropped while their pipeline is being made, not waited for"
+            );
         }
+    } else {
+        wait(p, crate::frame::current());
     }
     p.made.get()?.as_ref()
 }
@@ -464,10 +465,12 @@ impl Queue {
     /// Queues an unrequested pipeline or promotes one queued at creation.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
-        self.push_as(p, priority, slow_limit() != usize::MAX && super::library::slow(&p.key))
+        // Only a new early entry needs the slow list (a mutex and, on
+        // first use, a file read). Requests and promotions never use it.
+        self.push_as(p, priority, || slow_limit() != usize::MAX && super::library::slow(&p.key))
     }
 
-    fn push_as(&mut self, p: &Arc<Pending>, priority: u8, slow: bool) -> Option<bool> {
+    fn push_as(&mut self, p: &Arc<Pending>, priority: u8, slow: impl FnOnce() -> bool) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
         if prev >= priority {
             return None;
@@ -479,7 +482,7 @@ impl Queue {
             self.resolves.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
-        } else if slow {
+        } else if slow() {
             self.slow.push_back(p.clone());
         } else {
             self.early.push_back(p.clone());
@@ -573,11 +576,26 @@ fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) 
     }
 }
 
+/// Only general workers can drain every queue. If all of their spawns
+/// fail, keep the synchronous fallback instead of stranding ordinary work
+/// behind workers that only ever look at the screen queue.
+fn launch_workers(workers: usize, screens: usize, mut spawn: impl FnMut(usize, bool) -> bool) -> bool {
+    let mut running = false;
+    for i in 0..workers {
+        running |= spawn(i, false);
+    }
+    if running {
+        for i in workers..workers + screens {
+            spawn(i, true);
+        }
+    }
+    running
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
-        let mut running = false;
         let workers = worker_count_for(
             std::env::var("VICTORY_PIPELINE_WORKERS")
                 .ok()
@@ -587,8 +605,7 @@ fn workers() -> bool {
         );
         tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
-        for i in 0..workers + screens {
-            let screens_only = i >= workers;
+        launch_workers(workers, screens, |i, screens_only| {
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
                 .spawn(move || {
@@ -624,11 +641,11 @@ fn workers() -> bool {
                 });
             if let Err(e) = spawned {
                 tracing::warn!(error = %e, "no pipeline worker");
+                false
             } else {
-                running = true;
+                true
             }
-        }
-        running
+        })
     })
 }
 
@@ -654,6 +671,40 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_workers_alone_cannot_enable_background_queues() {
+        let mut attempts = Vec::new();
+        // Only a screen thread could start. It would never take a regular job.
+        assert!(!launch_workers(2, 1, |i, screen| {
+            attempts.push((i, screen));
+            screen
+        }));
+        assert_eq!(attempts, [(0, false), (1, false)]);
+
+        attempts.clear();
+        assert!(launch_workers(3, 2, |i, screen| {
+            attempts.push((i, screen));
+            i == 1
+        }));
+        assert_eq!(attempts, [(0, false), (1, false), (2, false), (3, true), (4, true)]);
+    }
+
+    #[test]
+    fn only_new_early_work_consults_the_slow_list() {
+        let mut queue = Queue::new();
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let q = Arc::new(Pending::new(Vec::new(), None));
+        let unexpected = || -> bool { panic!("unneeded slow-list lookup") };
+        assert_eq!(queue.push_as(&p, EARLY, || true), Some(true));
+        assert_eq!(queue.push_as(&p, EARLY, unexpected), None);
+        assert_eq!(queue.push_as(&p, REQUESTED, unexpected), Some(false));
+        assert_eq!(queue.push_as(&q, REQUESTED, unexpected), Some(true));
+        assert_eq!(queue.push_as(&q, REQUESTED, unexpected), None);
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &p));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &q));
+        assert!(queue.pop(false, 1).is_none());
+    }
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
@@ -727,6 +778,20 @@ mod tests {
     }
 
     #[test]
+    fn published_refusal_is_recorded_without_requeueing() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.key = "published-refusal-test".to_owned();
+        assert!(p.made.set(None).is_ok());
+        let p = Arc::new(p);
+        for _ in 0..2 {
+            assert!(ready(&p).is_none());
+            assert!(p.used.load(Ordering::Relaxed));
+            assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        }
+        assert!(super::super::library::wanted_early(&p.key));
+    }
+
+    #[test]
     fn pending_pipeline_is_recorded_for_the_next_launch() {
         let mut p = Pending::new(Vec::new(), None);
         p.key = "pending-pipeline-test".to_owned();
@@ -766,15 +831,15 @@ mod tests {
         let (long, longer, asked, quick) = (new(), new(), new(), new());
         let mut queue = Queue::new();
         for p in [&long, &longer, &asked] {
-            assert_eq!(queue.push_as(p, EARLY, true), Some(true));
+            assert_eq!(queue.push_as(p, EARLY, || true), Some(true));
         }
-        assert_eq!(queue.push_as(&quick, EARLY, false), Some(true));
+        assert_eq!(queue.push_as(&quick, EARLY, || false), Some(true));
         // The quick one first, then one long one at a time; one a draw asks
         // for waits for nobody.
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &quick));
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &long));
         assert!(queue.pop(false, 1).is_none());
-        assert_eq!(queue.push_as(&asked, REQUESTED, true), Some(false));
+        assert_eq!(queue.push_as(&asked, REQUESTED, || true), Some(false));
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &asked));
         assert!(!asked.was_slow.load(Ordering::Relaxed));
         assert!(queue.pop(false, 1).is_none());

@@ -50,7 +50,8 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
@@ -76,7 +77,9 @@ pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
 /// while the library lives, and the bytes the last save wrote (a buffer of
 /// that size is made, filled and written every time pipelines were added,
 /// at most every 20 s).
+#[cfg(feature = "diagnostics")]
 pub(crate) static BLOB: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
 pub(crate) static SAVED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the library's file is mapped ([`Blob`]) and saved through a
@@ -519,6 +522,7 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
         match make(blob.bytes()) {
             Ok(library) => {
                 let bytes = blob.bytes().len();
+                #[cfg(feature = "diagnostics")]
                 BLOB.store(bytes as u64, Ordering::Relaxed);
                 tracing::info!(bytes, mapped = matches!(blob, Blob::Mapped(_)), "host pipeline library loaded");
                 if let Blob::Mapped(file) = &blob {
@@ -564,15 +568,19 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
 pub(crate) fn pipeline(
-    name: &str,
+    name: impl FnOnce() -> String,
     load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    let wide = HSTRING::from(name);
-    let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
+    // A bypassed PSO needs neither a graphics-state description nor a
+    // digest of all its translated code. Never use a placeholder cache key.
+    let Some(library) = (!STATIC_SAMPLERS.get()).then(library).flatten() else {
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
+    let key = name();
+    let name = key.as_str();
+    let wide = HSTRING::from(name);
     let began = std::time::Instant::now();
     let loaded = {
         let _all = one_call();
@@ -618,19 +626,37 @@ pub(crate) fn pipeline(
     Ok(pso)
 }
 
+/// Serialisation alone does not protect the shared staging path: another
+/// save could overwrite it before rename, or publish an older early list
+/// last. Keep the save slot through publication. Workers never wait for a
+/// save; the final save must wait because its caller ends the process.
+fn save_if_due(last: &Mutex<Option<Instant>>, now: bool, publish: impl FnOnce()) {
+    const SAVE_EVERY: Duration = Duration::from_secs(20);
+    let mut last = if now {
+        last.lock().unwrap_or_else(|e| e.into_inner())
+    } else {
+        match last.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        }
+    };
+    if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+        return;
+    }
+    *last = Some(Instant::now());
+    publish();
+}
+
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`).
 pub(crate) fn save(now: bool) {
-    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
-    {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
-            return;
-        }
-        *last = Some(std::time::Instant::now());
-    }
+    save_if_due(&LAST, now, || save_to(dir, library));
+}
+
+fn save_to(dir: &std::path::Path, library: &Library) {
     if let Err(e) = std::fs::create_dir_all(dir) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
@@ -640,16 +666,16 @@ pub(crate) fn save(now: bool) {
     // added: the library on disk is then what it was, and only the early
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
     // of the library again: run 60's second save).
-    let bytes = {
+    let (bytes, snapshot) = {
         let _all = one_call();
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
         let added = library.added.load(Ordering::Relaxed);
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
+        if !USED_CHANGED.load(Ordering::Relaxed) && added == 0 {
             return;
         }
         if added == 0 {
-            0
+            (0, 0)
         } else {
             // SAFETY: a plain query.
             let size = unsafe { library.library.GetSerializedSize() };
@@ -659,16 +685,17 @@ pub(crate) fn save(now: bool) {
                 let _ = std::fs::remove_file(&tmp);
                 return;
             }
-            library.added.store(0, Ordering::Relaxed);
-            SAVED.store(size as u64, Ordering::Relaxed);
-            size
+            (size, added)
         }
     };
-    // Through `used`: a process that asked for none yet (`victory shaders`)
-    // must not write the earlier runs' list over with nothing.
-    let used: Vec<String> = used().iter().flatten().cloned().collect();
-    let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
-    if bytes > 0 && library_written.is_ok() {
+    if bytes > 0 {
+        if let Err(e) = publish_library(dir, &tmp, &library.added, snapshot) {
+            tracing::warn!(error = %e, "host pipeline library not saved");
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        SAVED.store(bytes as u64, Ordering::Relaxed);
         // In place unless the system refused and the new one waits beside it.
         let in_place = !dir.join(NEXT_FILE).exists();
         if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
@@ -682,9 +709,14 @@ pub(crate) fn save(now: bool) {
             )
         });
     }
+    // Clear before taking the two locked snapshots. A subsequent update
+    // sets the flag for the next save, including during either file write.
+    USED_CHANGED.store(false, Ordering::Relaxed);
+    // Through `used`: a process that asked for none yet (`victory shaders`)
+    // must not write the earlier runs' list over with nothing.
+    let used: Vec<String> = used().iter().flatten().cloned().collect();
     let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
-    let written = library_written
-        .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
+    let written = write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes())
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
     match written {
         Ok(()) => tracing::info!(
@@ -697,8 +729,24 @@ pub(crate) fn save(now: bool) {
             new_static_samplers = super::sampler_order::NEW.load(Ordering::Relaxed),
             "host pipeline library saved"
         ),
-        Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
+        Err(e) => {
+            USED_CHANGED.store(true, Ordering::Relaxed);
+            tracing::warn!(error = %e, "host pipeline library not saved");
+        }
     }
+}
+
+/// Only the additions included in a successfully published snapshot are
+/// clean. Stores may resume as soon as serialisation releases `saving`.
+fn publish_library(
+    dir: &std::path::Path,
+    tmp: &std::path::Path,
+    added: &AtomicU64,
+    snapshot: u64,
+) -> std::io::Result<()> {
+    replace_library(dir, tmp)?;
+    added.fetch_sub(snapshot, Ordering::Relaxed);
+    Ok(())
 }
 
 /// Writes the library's `size` serialised bytes to the file `tmp`: through
@@ -727,7 +775,17 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
 /// stay: the rest read as zeros). Where a system refuses, the new library
 /// is left beside it as [`NEXT_FILE`] for the next start.
 fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+    let path = dir.join(LIBRARY_FILE);
+    let next = dir.join(NEXT_FILE);
+    if next.exists() {
+        // Blob::of promotes this file first. If the primary is writable
+        // again, a direct replacement would be undone on the next launch.
+        std::fs::rename(tmp, &next)?;
+        let _ = std::fs::rename(&next, &path);
+        Ok(())
+    } else {
+        std::fs::rename(tmp, path).or_else(|_| std::fs::rename(tmp, next))
+    }
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
@@ -851,7 +909,7 @@ mod tests {
         {
             let _guard = with_static_samplers(true);
             let made = pipeline(
-                "with static samplers",
+                || panic!("a bypassed PSO must not compute its name"),
                 |_, _| {
                     looked.set(true);
                     Err(windows::core::Error::empty())
@@ -980,6 +1038,50 @@ mod tests {
             pattern(page * 4096, &mut expected);
             assert!(bytes == &expected[..], "page {page} of the replaced library no longer reads as the old file");
         }
+    }
+
+    #[test]
+    fn save_slot_covers_publication_and_final_save_ignores_interval() {
+        let last = Mutex::new(None);
+        let mut published = Vec::new();
+        save_if_due(&last, false, || {
+            // Model the interval after serialisation but before rename.
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    assert!(matches!(last.try_lock(), Err(TryLockError::WouldBlock)));
+                    save_if_due(&last, false, || panic!("overlapping worker save"));
+                });
+            });
+            published.push("worker");
+        });
+        save_if_due(&last, false, || panic!("worker ignored interval"));
+        save_if_due(&last, true, || published.push("final"));
+        assert_eq!(published, ["worker", "final"]);
+    }
+
+    #[test]
+    fn an_older_pending_library_cannot_undo_a_newer_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("snapshot.tmp");
+        std::fs::write(dir.path().join(NEXT_FILE), b"previous").unwrap();
+        std::fs::write(&tmp, b"latest").unwrap();
+        replace_library(dir.path(), &tmp).unwrap();
+        assert_eq!(Blob::of(dir.path()).bytes(), b"latest");
+    }
+
+    #[test]
+    fn failed_publication_and_newer_stores_stay_dirty() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("snapshot.tmp");
+        let added = AtomicU64::new(3);
+        assert!(publish_library(dir.path(), &tmp, &added, 3).is_err());
+        assert_eq!(added.load(Ordering::Relaxed), 3);
+
+        std::fs::write(&tmp, b"synthetic library").unwrap();
+        added.fetch_add(2, Ordering::Relaxed); // after serialisation
+        publish_library(dir.path(), &tmp, &added, 3).unwrap();
+        assert_eq!(added.load(Ordering::Relaxed), 2);
+        assert_eq!(std::fs::read(dir.path().join(LIBRARY_FILE)).unwrap(), b"synthetic library");
     }
 
     #[test]

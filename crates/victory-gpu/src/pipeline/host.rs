@@ -434,24 +434,27 @@ impl HostPipeline {
             );
         }
         let mesh = find("mesh");
-        let stages = if let Some(cs) = compute {
-            vec![(cs, D3D12_SHADER_VISIBILITY_ALL)]
+        let (first, visibility) = if let Some(cs) = compute {
+            (cs, D3D12_SHADER_VISIBILITY_ALL)
         } else {
-            let first = match (mesh, find("vertex")) {
+            match (mesh, find("vertex")) {
                 (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH),
                 (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX),
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
-            };
-            let mut stages = vec![first];
-            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
-            stages
+            }
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
-        for (s, _) in &stages {
-            s.translated()?;
-        }
+        // The same borrowed translations feed the root layout, D3D12
+        // descriptors and library key. Their shaders outlive all three.
+        let first_host = &first.translated()?.host;
+        let pixel = match find("pixel") {
+            Some(ps) => Some((ps, D3D12_SHADER_VISIBILITY_PIXEL, &ps.translated()?.host)),
+            None => None,
+        };
+        let first_code = first_host.dxil.as_slice();
+        let pixel_code = pixel.map(|(_, _, t)| t.dxil.as_slice());
         let host = host()?;
 
         let aniso_point_mip_supported = crate::sampler::supports_point_mip(&host.device);
@@ -462,9 +465,9 @@ impl HostPipeline {
         // signature is made.
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
-        let mut bound = Vec::new();
-        for &(shader, visibility) in &stages {
-            let t = &shader.translated()?.host;
+        let stages = std::iter::once((first, visibility, first_host)).chain(pixel);
+        let mut bound = Vec::with_capacity(1 + usize::from(pixel.is_some()));
+        for (shader, visibility, t) in stages {
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
@@ -594,25 +597,15 @@ impl HostPipeline {
         // Not from the library if it has static samplers (their places in the
         // driver's table differ between runs: `library::with_static_samplers`).
         let _samplers = super::library::with_static_samplers(!samplers.is_empty());
-        let code = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
-        };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-                CS: code(0),
+                CS: code(first_code),
                 ..Default::default()
             };
-            let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
             let made = super::library::pipeline(
-                &name,
+                || super::library::name("compute", &root_blob, &[first_code], ""),
                 // SAFETY: the description points at live data.
                 |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
                 // SAFETY: as above.
@@ -659,19 +652,22 @@ impl HostPipeline {
         } else {
             false
         };
-        let state = g.describe();
+        let state = std::cell::LazyCell::new(|| g.describe());
+        let ps = pixel_code.map(code).unwrap_or_default();
         if mesh.is_some() {
             // "triangles": the stream names its topology since it did not
             // load from the library without one (see `mesh_pipeline`); a
             // new name keeps such entries, stored before, from being
             // looked up again.
-            let name = super::library::name(
-                "mesh triangles",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
-                &state,
-            );
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name) {
+            let name = || {
+                super::library::name(
+                    "mesh triangles",
+                    &root_blob,
+                    &[first_code, pixel_code.unwrap_or_default()],
+                    &state,
+                )
+            };
+            let pso = match mesh_pipeline(&host.device, &root, code(first_code), ps, g, depth_bounds, name) {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
@@ -701,9 +697,7 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|(s, _)| s.translated());
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            match victory_shader::emit::rect_list_gs(first_code, pixel_code) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
@@ -711,14 +705,9 @@ impl HostPipeline {
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-            VS: code(0),
-            PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
-                D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: gs.as_ptr().cast(),
-                    BytecodeLength: gs.len(),
-                }
-            }),
+            VS: code(first_code),
+            PS: ps,
+            GS: rect_gs.as_deref().map(code).unwrap_or_default(),
             BlendState: host_blend(&g.blend, &g.targets),
             SampleMask: g.sample_mask,
             RasterizerState: g.rasterizer,
@@ -742,21 +731,8 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own in the
         // library; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::library::name(
-                "graphics rectangles",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
-                &state,
-            ),
-            None => super::library::name(
-                "graphics",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
-                &state,
-            ),
-        };
-        let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
+        let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, gs: Option<&[u8]>| {
+            let name = || graphics_name(&root_blob, &state, first_code, pixel_code, gs);
             if depth_bounds {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
             }
@@ -768,14 +744,14 @@ impl HostPipeline {
                 || unsafe { host.device.CreateGraphicsPipelineState(desc) },
             )
         };
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
+        let mut made = make(&desc, rect_gs.as_deref());
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
-            made = make(&desc, &name(None));
+            made = make(&desc, None);
         }
         let pso = match made {
             Ok(pso) => pso,
@@ -846,7 +822,7 @@ struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
 fn stream_pipeline<S>(
     device: &ID3D12Device,
     stream: &mut S,
-    name: &str,
+    name: impl FnOnce() -> String,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
@@ -871,7 +847,7 @@ fn graphics_depth_bounds_pipeline(
     root: &ID3D12RootSignature,
     d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     depth: D3D12_DEPTH_STENCIL_DESC1,
-    name: &str,
+    name: impl FnOnce() -> String,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
@@ -944,7 +920,7 @@ fn mesh_pipeline(
     ps: D3D12_SHADER_BYTECODE,
     g: &GraphicsState,
     depth_bounds: bool,
-    name: &str,
+    name: impl Fn() -> String,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
@@ -978,7 +954,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name)
+        stream_pipeline(device, &mut stream, &name)
     };
     if depth_bounds {
         let mut stream = Stream {
@@ -997,19 +973,29 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name)
+        stream_pipeline(device, &mut stream, &name)
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
 }
 
-/// The bytes of shader code (none for an absent stage).
-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
-    if code.pShaderBytecode.is_null() {
-        return Vec::new();
+/// Keep the empty pixel part in the key, but omit the geometry part
+/// entirely on a rectangle fallback so it can load a plain graphics PSO.
+fn graphics_name(root: &[u8], state: &str, vs: &[u8], ps: Option<&[u8]>, gs: Option<&[u8]>) -> String {
+    let ps = ps.unwrap_or_default();
+    match gs {
+        Some(gs) => super::library::name("graphics rectangles", root, &[vs, ps, gs], state),
+        None => super::library::name("graphics", root, &[vs, ps], state),
     }
-    // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
+}
+
+/// Borrowed for the synchronous create/load call; the descriptor is not
+/// an owner and is never used to reconstruct the code for hashing.
+fn code(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
+    D3D12_SHADER_BYTECODE {
+        pShaderBytecode: bytes.as_ptr().cast(),
+        BytecodeLength: bytes.len(),
+    }
 }
 
 fn root_signature(
@@ -1104,11 +1090,27 @@ mod tests {
         std::fs::read(out).unwrap()
     }
 
-    fn code(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
-        D3D12_SHADER_BYTECODE {
-            pShaderBytecode: bytes.as_ptr().cast(),
-            BytecodeLength: bytes.len(),
-        }
+    #[test]
+    fn bytecode_borrows_the_translation_and_absent_pixels_stay_null() {
+        let storage = b"header synthetic payload";
+        let bytes = &storage[7..];
+        let desc = code(bytes);
+        assert_eq!(desc.pShaderBytecode.cast::<u8>(), bytes.as_ptr());
+        assert_eq!(desc.BytecodeLength, bytes.len());
+
+        let absent: Option<&[u8]> = None;
+        let ps = absent.map(code).unwrap_or_default();
+        assert!(ps.pShaderBytecode.is_null());
+        assert_eq!(ps.BytecodeLength, 0);
+        let name = |kind, parts: &[&[u8]]| super::super::library::name(kind, b"root", parts, "state");
+        let plain = graphics_name(b"root", "state", bytes, absent, None);
+        assert_eq!(plain, name("graphics", &[bytes, b""]));
+        assert_ne!(plain, name("graphics", &[bytes]));
+        let rect = graphics_name(b"root", "state", bytes, Some(b"ps"), Some(b"gs"));
+        assert_eq!(rect, name("graphics rectangles", &[bytes, b"ps", b"gs"]));
+        let fallback = graphics_name(b"root", "state", bytes, Some(b"ps"), None);
+        assert_eq!(fallback, name("graphics", &[bytes, b"ps"]));
+        assert_ne!(fallback, rect);
     }
 
     /// A mesh pipeline made once is loaded from the library the next time,
@@ -1135,7 +1137,7 @@ mod tests {
         g.depth.DepthEnable = false.into();
         g.targets.NumRenderTargets = 1;
         g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-        let name = super::super::library::name("mesh test", &root_blob, &[&ms, &ps], &g.describe());
+        let name = || super::super::library::name("mesh test", &root_blob, &[&ms, &ps], &g.describe());
         mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, &name).expect("made");
         let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
         mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, &name).expect("made again");
@@ -1268,12 +1270,9 @@ mod tests {
             SampleDesc: g.samples,
             ..Default::default()
         };
-        let name = super::super::library::name(
-            "graphics depth-bounds test",
-            &root_blob,
-            &[&vs, &ps],
-            &g.describe(),
-        );
+        let name = || {
+            super::super::library::name("graphics depth-bounds test", &root_blob, &[&vs, &ps], &g.describe())
+        };
         let pso = graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
             .expect("depth-bounds PSO made");
         let loaded = super::super::library::LOADED.load(Ordering::Relaxed);

@@ -6,7 +6,7 @@
 //! Host pipelines are made on a pipeline's first draw, not at creation:
 //! The title creates some 60,000 pipelines in its first 20
 //! seconds and draws with a few dozen (decision 0007, step 3). Shader
-//! containers are shared by content hash and translated once, on first
+//! containers are shared by stage and content hash and translated once, on first
 //! use (decision 0003).
 //!
 //! shortcut: only vertex plus pixel pipelines from streams and compute
@@ -55,7 +55,7 @@ pub(crate) struct ComputeHead {
 }
 
 /// A shader container a title passed, shared by every pipeline with the
-/// same bytes.
+/// same stage and bytes.
 pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
@@ -74,19 +74,21 @@ impl std::fmt::Debug for Shader {
     }
 }
 
-/// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+/// Stage determines how we bind the shader and classify compute passes;
+/// interning by bytes alone would let the first caller choose it for all.
+type ShaderKey = (&'static str, [u8; 32]);
+static SHADERS: Mutex<Option<HashMap<ShaderKey, Arc<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
+#[cfg(all(windows, feature = "diagnostics"))]
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the shader table and the pipeline library keep in memory:
 /// containers and their bytes, translations and their bytes, the bytes of
 /// the library's file (kept whole while the library lives) and what its
 /// last save wrote.
-#[cfg(windows)]
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn kept() -> [u64; 7] {
     use std::sync::atomic::Ordering::Relaxed;
     [
@@ -106,10 +108,13 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     shaders
         .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
+        .entry((stage, *full.as_bytes()))
         .or_insert_with(|| {
-            KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(all(windows, feature = "diagnostics"))]
+            {
+                KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
@@ -131,10 +136,10 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
     pub(crate) tables: crate::draw::TablePlan,
-    /// Whether the shader's code can store to buffer memory ([`stores`]);
+    /// Whether the shader's code can store to buffer memory ([`store_flags`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
-    /// Whether it can store through raw addresses ([`stores_by_address`]).
+    /// Whether it can store through raw addresses ([`store_flags`]).
     pub(crate) stores_by_address: bool,
     /// Whether it is one of the title's vehicle paint shaders with decals,
     /// once asked (`crate::livery::reads_decals`, the livery probe).
@@ -160,6 +165,7 @@ impl Shader {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
                 }
+                #[cfg(feature = "diagnostics")]
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -196,12 +202,11 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         None => Vec::new(),
     };
     let host = crate::shader_cache::host_shader(container)?;
-    let stores = programs.is_empty() || programs.iter().any(stores);
+    let (stores, stores_by_address) = store_flags(programs.iter().map(|p| p.code.as_slice()));
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
         _ => None,
     });
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -335,57 +340,52 @@ pub(crate) fn builder_runs() -> bool {
     true
 }
 
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
+/// (Buffer stores, stores through raw addresses). Decode each program only
+/// once, even for a disk-cache hit. Finding a view store or an indirect
+/// jump cannot end the search: a later instruction or program may still
+/// write through a raw address. Missing or undecodable code allows both.
+/// As in the original comparison with upstream #413, include scalar memory
+/// stores but not image stores.
 #[cfg(windows)]
-fn stores(program: &victory_shader::NativeProgram) -> bool {
+fn store_flags<'a>(programs: impl ExactSizeIterator<Item = &'a [u8]>) -> (bool, bool) {
     use victory_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
+    if programs.len() == 0 {
+        return (true, true);
+    }
+    let mut buffer = false;
+    for bytes in programs {
+        let Ok(code) = decode(bytes) else {
+            return (true, true);
+        };
+        for i in &code {
+            match i.encoding {
+                Encoding::Mubuf | Encoding::Mtbuf | Encoding::Smem | Encoding::Flat | Encoding::Global => {
+                    if i.name().is_none_or(|n| {
+                        (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                    }) {
+                        if matches!(i.encoding, Encoding::Flat | Encoding::Global) {
+                            return (true, true);
+                        }
+                        buffer = true;
+                    }
+                }
+                Encoding::Sop1 => {
+                    buffer |= i.name().is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"));
+                }
+                // Image and scratch stores cannot reach a buffer's host copy.
+                _ => {}
+            }
         }
-    })
-}
-
-/// Whether a console program can store to memory through raw addresses
-/// (`crate::memory`): a flat or global store or atomic, or code that does
-/// not decode. The programs that only walk ray-tracing structures do not,
-/// whatever they store through views.
-#[cfg(windows)]
-fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
-    use victory_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Flat | Encoding::Global)
-            && i.name()
-                .is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
-    })
+    }
+    (buffer, false)
 }
 
 #[repr(C)]
 struct Pipeline {
     object: Object,
     packet: [u32; 8],
-    /// Each used stage's container.
+    /// On Windows the worker's Pending owns the stages, even before enqueue.
+    #[cfg(not(windows))]
     shaders: Vec<Arc<Shader>>,
     /// Whether a list has bound it yet (its shaders are logged then).
     bound: std::sync::atomic::AtomicBool,
@@ -398,6 +398,19 @@ struct Pipeline {
     builder: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
+
+impl Pipeline {
+    fn shaders(&self) -> &[Arc<Shader>] {
+        #[cfg(windows)]
+        {
+            &self.host.shaders
+        }
+        #[cfg(not(windows))]
+        {
+            &self.shaders
+        }
+    }
+}
 
 /// Stage names, in description order.
 const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
@@ -414,11 +427,12 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if p.bound.load(Relaxed) || p.bound.swap(true, Relaxed) {
         return;
     }
     let frame = crate::frame::current();
-    for shader in &p.shaders {
+    for shader in p.shaders() {
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
     }
 }
@@ -483,7 +497,7 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
     if hashes.is_empty() {
         return None;
     }
-    p.shaders
+    p.shaders()
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
@@ -549,13 +563,13 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
-    let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    let host = Arc::new(make::Pending::new(shaders, graphics));
     #[cfg(windows)]
-    known::note(host.key(), &shaders, host.graphics.as_deref());
+    known::note(host.key(), &host.shaders, host.graphics.as_deref());
     #[cfg(windows)]
     make::early(&host);
     #[cfg(windows)]
-    let builder = of_builder(&shaders);
+    let builder = of_builder(&host.shaders);
     #[cfg(windows)]
     if builder {
         // Another stage: the group is looked at again at its next dispatch.
@@ -570,6 +584,7 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(not(windows))]
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -792,10 +807,50 @@ mod tests {
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
         pipeline(p)
-            .shaders
+            .shaders()
             .iter()
             .map(|s| (s.stage, s.container.clone()))
             .collect()
+    }
+
+    #[test]
+    fn identical_bytes_do_not_inherit_another_stage() {
+        let bytes = b"synthetic shared stage bytes";
+        let pixel = shader("pixel", bytes);
+        let compute = shader("compute", bytes);
+        assert_eq!((pixel.stage, compute.stage), ("pixel", "compute"));
+        assert_eq!(pixel.hash, compute.hash);
+        assert!(!Arc::ptr_eq(&pixel, &compute));
+        assert!(Arc::ptr_eq(&pixel, &shader("pixel", bytes)));
+        assert!(Arc::ptr_eq(&compute, &shader("compute", bytes)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn store_flags_distinguish_view_and_raw_writes_across_programs() {
+        const END: u32 = 0xbf81_0000;
+        const BUFFER: u32 = (0x38 << 26) | (0x1c << 18); // buffer_store_dword
+        const GLOBAL: u32 = (0x37 << 26) | (0x32 << 18) | (2 << 14); // global_atomic_add
+        const LOAD: u32 = (0x37 << 26) | (0x0c << 18) | (2 << 14); // global_load_dword
+        const IMAGE: u32 = (0x3c << 26) | (0x08 << 18); // image_store
+        const SCALAR: u32 = (0x3d << 26) | (0x10 << 18); // s_store_dword
+        const SCRATCH: u32 = (0x3d << 26) | (0x15 << 18); // s_scratch_store_dword
+        const JUMP: u32 = (0x17d << 23) | (0x20 << 8); // s_setpc_b64
+        let flags = |programs: &[&[u32]]| {
+            let code: Vec<Vec<u8>> = programs
+                .iter()
+                .map(|words| words.iter().flat_map(|w| w.to_le_bytes()).collect())
+                .collect();
+            store_flags(code.iter().map(Vec::as_slice))
+        };
+        assert_eq!(flags(&[]), (true, true));
+        assert_eq!(flags(&[&[SCRATCH, 0, IMAGE, 0, LOAD, 0, END]]), (false, false));
+        assert_eq!(flags(&[&[SCALAR, 0, END]]), (true, false));
+        assert_eq!(flags(&[&[BUFFER, 0, END]]), (true, false));
+        assert_eq!(flags(&[&[JUMP]]), (true, false));
+        assert_eq!(flags(&[&[BUFFER, 0, GLOBAL, 0, END]]), (true, true));
+        assert_eq!(flags(&[&[BUFFER, 0, END], &[GLOBAL, 0, END]]), (true, true));
+        assert_eq!(flags(&[&[BUFFER, 0, END], &[BUFFER]]), (true, true)); // truncated
     }
 
     #[test]
@@ -834,10 +889,17 @@ mod tests {
         let mut q = std::ptr::null();
         create_graphics(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut q);
         assert!(Arc::ptr_eq(
-            &pipeline(p).shaders[1],
-            &pipeline(q).shaders[1]
+            &pipeline(p).shaders()[1],
+            &pipeline(q).shaders()[1]
         ));
+        #[cfg(windows)]
+        let pending = pipeline(p).host.clone();
+        #[cfg(windows)]
+        assert!(std::ptr::eq(pipeline(p).shaders(), pending.shaders.as_slice()));
         assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(q, 0x10)(q), 0);
+        #[cfg(windows)]
+        assert_eq!(pending.shaders[0].container, vs);
     }
 
     /// The stream layout the title builds (title+0x86f090): root
