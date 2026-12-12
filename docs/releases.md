@@ -7,6 +7,8 @@
 ## 归档预发布：beta.0.1.46
 
 - [GitHub 预发布](https://github.com/zhaibingye/VIctory-AISpeede/releases/tag/v0.1.46-beta) · [Windows x64 ZIP](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.46-beta/Victory-AISpeed-XSS-beta.0.1.46-windows-x64.zip) · [ZIP 校验文件](https://github.com/zhaibingye/VIctory-AISpeede/releases/download/v0.1.46-beta/SHA256SUMS.txt)。
+- **源码标签** `v0.1.46-beta` → `4a4ace3ccdde8ed468e558bf629275138ed32c4b`。普通 EXE 构建于 `9938dc4425f22925f11195f2a3a3cba4255e23fd`，至标签只有文档变更。已从公开链接匿名下载两件附件，核对全部 17 个 ZIP 成员和原封存 EXE。
+- **ZIP SHA-256** `2a1741c0873597809688ce8e5a54d5693d6fd52cd2a1512e815a0d09ccbd6bea`；**EXE SHA-256** `0a0a77af847808039d0e203c15a27db3054875080e0b21f6c6b4da26051e7e51`。
 - 分发已封存的普通版，未重新构建。**仍有突发强闪、材质异常和内存压力。** 运行前请阅读[发行说明及验证范围](release-0.1.46.md)。
 
 ## 上一预发布：beta.0.1.39
