@@ -545,6 +545,64 @@ fn div_scale_large_quotient_only_prescales_the_denominator() {
 }
 
 #[test]
+fn legacy_zero_product_preserves_both_kinds_of_addend() {
+    // Make the addend distinct from either factor. A normal FMad would
+    // propagate NaN for the first two products; swallowing all NaNs would
+    // lose the fourth one. No assumption about fusion of finite products.
+    let cases = [
+        ([0.0, f32::INFINITY, 3.0, 0.0], 3.0),
+        ([f32::NAN, -0.0, -7.0, 0.0], -7.0),
+        ([2.0, 4.0, -1.0, 0.0], 7.0),
+        ([1.0, f32::NAN, 3.0, 0.0], f32::NAN),
+    ];
+    let inputs = cases.map(|(args, _)| args.map(f32::to_bits));
+    for (name, body) in [
+        ("mac", [vop1(1, 0, vgpr(3)), vop2(0x06, 0, vgpr(1), 2)]),
+        ("mad", vop3(0x140, 0, vgpr(1), vgpr(2), vgpr(3))),
+    ] {
+        let shader = build_valu_cs(&body);
+        run_cases(&shader, &inputs, |backend, i, _, got| {
+            let want = cases[i].1;
+            if want.is_nan() {
+                assert!(f32::from_bits(got).is_nan(), "{backend} legacy {name} case {i}");
+            } else {
+                assert_eq!(got, want.to_bits(), "{backend} legacy {name} case {i}");
+            }
+        });
+    }
+}
+
+#[test]
+fn half_fmac_rounds_the_implicit_addend_and_keeps_the_other_half() {
+    // The two exact sums straddle a midpoint but become identical in f32.
+    // The high 16 bits of the accumulator must survive the low-half write.
+    let cases = [
+        ([0x3e00, 0x3c03, 0x5678_0001, 0], 0x5678_3e05),
+        ([0x3e00, 0x3c03, 0x5678_8001, 0], 0x5678_3e04),
+        ([0x3e00, 0x3c03, 0x5678_0000, 0], 0x5678_3e04),
+    ];
+    let shader = build_valu_cs(&[
+        0xbfa4_0000, 0xbfa5_000f, // nearest-even, preserve denormals
+        vop1(1, 0, vgpr(3)),
+        vop2(0x36, 0, vgpr(1), 2),
+    ]);
+    run_cases(&shader, &cases.map(|(args, _)| args), |backend, i, _, got| {
+        assert_eq!(got, cases[i].1, "{backend} half FMAC case {i}");
+    });
+    // High-half destination and accumulator. 1 + 2^-24 rounds to 1
+    // in f32, but upward half rounding still needs the residual.
+    let mut fmac = vop3(0x136, 0, vgpr(1), vgpr(2), 0);
+    fmac[0] |= 1 << 14;
+    let shader = build_valu_cs(&[
+        0xbfa4_0004, 0xbfa5_000f, vop1(1, 0, vgpr(3)), fmac[0], fmac[1],
+    ]);
+    let cases = [[0x3c00, 0x3c00, 0x0001_5678, 0], [0x3c00, 0x3c00, 0x0000_5678, 0]];
+    run_cases(&shader, &cases, |backend, i, _, got| {
+        assert_eq!(got, [0x3c01_5678, 0x3c00_5678][i], "{backend} high FMAC case {i}");
+    });
+}
+
+#[test]
 fn half_fma_rounds_the_exact_sum_on_each_side_of_a_midpoint() {
     // 1.5 * (1 + 3 * 2^-10) is the midpoint between 0x3e04 and
     // 0x3e05. Adding 2^-24 crosses that tie in exact arithmetic,

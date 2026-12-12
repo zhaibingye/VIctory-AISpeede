@@ -95,8 +95,8 @@ struct Ctx<'a> {
 }
 
 /// The values instruction `i` of block `b` uses: what its operands read, without EXEC (lane
-/// masks are followed as booleans) and without the old value of a VGPR it writes, which only
-/// lanes outside a guard keep.
+/// masks are followed as booleans). Ignore inactive-lane preservation on
+/// unguarded writes, but not an accumulator read in active lanes.
 fn used(p: &Program, st: &Structured, b: usize, i: usize) -> Vec<Value> {
     let inst = &p.blocks[b].insts[i];
     let ops = crate::ir::operand_reads(p, inst);
@@ -883,6 +883,22 @@ mod tests {
         // v_mov_b32 v6, s10: the last bit of the OR, which another lane may have set
         let p = light_loop(true, &[ADD_BIT_NUMBER], &[], &[0x7E0C_020A]);
         assert!(found(&p).totals.is_empty());
+    }
+
+    #[test]
+    fn a_last_bit_consumed_by_an_implicit_accumulator_escapes_the_loop() {
+        // A last set bit of 29 or 30 leaves 2^-63 or 2.0 in v6 even
+        // in lanes that skipped the body. Only the MAC consumes it.
+        let latch = [0x7e0c_020b]; // v_mov_b32 v6, s11
+        let after = |op: u32| [
+            0xbefe_04c1, // s_mov_b64 exec, -1: no inactive lanes
+            op << 25 | 0x000c_0080, // op v6, 0, v0
+            0x7e10_0306, // v_mov_b32 v8, v6
+        ];
+        let mac = light_loop(true, &[ADD_BIT_NUMBER], &latch, &after(0x06));
+        assert!(found(&mac).totals.is_empty());
+        let mul = light_loop(true, &[ADD_BIT_NUMBER], &latch, &after(0x07));
+        assert_eq!(found(&mul).totals.len(), 1);
     }
 
     #[test]

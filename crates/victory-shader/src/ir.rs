@@ -1505,7 +1505,8 @@ fn effects(
                     reason: "relative VGPR base outside the program's VGPRs",
                 }),
             };
-            for (i, s) in v.src.iter().enumerate() {
+            // Inactive-lane preservation in build is not an operand read.
+            for (i, s) in v.sources_with_accumulator(name).enumerate() {
                 if i == 0 && src_indexed {
                     indexed(s, &mut r)?;
                 } else {
@@ -1906,6 +1907,29 @@ mod tests {
             assert_eq!(mov1.read(Reg::S(EXEC)), Some(input(&p, Reg::S(EXEC))));
             assert_eq!(mov1.read(Reg::S(EXEC + 1)).is_some(), wave64);
             assert_eq!((end.name(), b2.exit), ("s_endpgm", Exit::End));
+        }
+    }
+
+    #[test]
+    fn accumulator_is_an_operand_not_just_an_inactive_lane_read() {
+        for wave64 in [false, true] {
+            // VOP2 op v5, v1, v2 and the extended form with the same operands.
+            // FP32 MUL_LEGACY, ADD and MUL overwrite, unlike MAC and DOT*c.
+            for op in [0x02u32, 0x06, 0x0d, 0x1f, 0x2b, 0x36, 0x3c, 0x07, 0x03, 0x08] {
+                let p = build_words(&[op << 25 | 0x000a_0501, S_ENDPGM], wave64);
+                let inst = &p.blocks[0].insts[0];
+                let dst = Reg::V(5);
+                assert!(inst.read(dst).is_some() && inst.write(dst).is_some());
+                assert_eq!(
+                    operand_reads(&p, inst).contains(&dst),
+                    !matches!(op, 0x07 | 0x03 | 0x08),
+                    "{}", inst.name(),
+                );
+            }
+            let p = build_words(&[0xd52b_0005, 0x0002_0501, S_ENDPGM], wave64);
+            let inst = &p.blocks[0].insts[0];
+            assert_eq!(inst.name(), "v_fmac_f32");
+            assert!(operand_reads(&p, inst).contains(&Reg::V(5)));
         }
     }
 

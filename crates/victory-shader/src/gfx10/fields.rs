@@ -161,6 +161,19 @@ pub struct Valu {
     pub dpp: Option<Dpp>,
 }
 
+impl Valu {
+    /// Sources used even inside EXEC. Keep the implicit addend out of
+    /// `src`: its position is not an encoded source or modifier slot.
+    pub(crate) fn sources_with_accumulator(&self, name: &str) -> impl Iterator<Item = &Operand> {
+        let acc = match name {
+            "v_mac_legacy_f32" | "v_mac_f32" | "v_fmac_f32" | "v_fmac_f16"
+            | "v_pk_fmac_f16" | "v_dot2c_f32_f16" | "v_dot4c_i32_i8" => self.dst.as_ref(),
+            _ => None,
+        };
+        self.src.iter().chain(acc)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sdwa {
     /// Selects: 0-3 byte, 4-5 word, 6 dword. Compares have no `dst_sel`.
@@ -367,13 +380,13 @@ impl Instruction {
                 let addr = if w0 >> 1 & 3 == 0 {
                     vec![vector(w1 & 0xFF, count)]
                 } else {
-                    // NSA: one VGPR per address, the first in dword 1, the rest
-                    // in the extra dwords.
-                    (0..usize::from(count))
-                        .map(|i| match i {
-                            0 => vector(w1 & 0xFF, 1),
-                            i => vector(w(2 + (i - 1) / 4) >> (8 * ((i - 1) % 4)) & 0xFF, 1),
-                        })
+                    // Do not use w()'s zero padding for a missing NSA
+                    // byte: v0 is a real address operand. Leave short
+                    // lists short so a use of an absent address fails.
+                    std::iter::once(w1 as u8)
+                        .chain(self.words.iter().skip(2).flat_map(|w| w.to_le_bytes()))
+                        .take(usize::from(count))
+                        .map(|reg| vector(u32::from(reg), 1))
                         .collect()
                 };
                 let sampled = ["image_sample", "image_gather4", "image_get_lod"]

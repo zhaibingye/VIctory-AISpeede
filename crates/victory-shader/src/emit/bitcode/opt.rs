@@ -229,22 +229,27 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
-            // Values merged in one round can make two joins the same in
-            // the next (a loop's registers that only go round), and a
-            // branch that goes one way leaves blocks with one way in.
+        if passes & MODULE == 0 {
+            return;
+        }
+        // Function declarations do not change until the end of drop_dead.
+        let effects = self.effects();
+        if !self.blocks.is_empty() && passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
+            // Merging changes values (including branch conditions), not
+            // edges. Only pruning invalidates the order, preds and idoms.
+            let mut tree = None;
             for _ in 0..4 {
-                let mut changed = self.merge(passes);
-                if passes & FOLD != 0 {
-                    changed |= self.prune();
-                }
-                if !changed {
+                let cfg = tree.get_or_insert_with(|| self.dominator_tree());
+                let changed = self.merge(passes, cfg, &effects);
+                if passes & FOLD != 0 && self.prune() {
+                    tree = None;
+                } else if !changed {
                     break;
                 }
             }
         }
         if passes & DEAD != 0 {
-            self.drop_dead();
+            self.drop_dead(&effects);
         }
     }
 
@@ -752,12 +757,7 @@ impl Module {
 
     /// [`FOLD`], [`REUSE`], [`FACTS`] and [`LOADS`]: one walk over the
     /// dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32) -> bool {
-        if self.blocks.is_empty() {
-            return false;
-        }
-        let effects = self.effects();
-        let tree = self.dominator_tree();
+    fn merge(&mut self, passes: u32, tree: &Tree, effects: &[Effect]) -> bool {
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -894,7 +894,7 @@ impl Module {
                     changed = true;
                     continue;
                 }
-                let class = self.class(&effects, i);
+                let class = self.class(effects, i);
                 if passes & REUSE != 0
                     && class == Effect::Pure
                     && let Some(key) = self.key(i)
@@ -1009,8 +1009,7 @@ impl Module {
     /// [`DEAD`]: keeps the instructions with an effect, the branch
     /// conditions, and what they read, transitively; the rest leave their
     /// blocks. Blocks no branch reaches are emptied (they are not written).
-    fn drop_dead(&mut self) {
-        let effects = self.effects();
+    fn drop_dead(&mut self, effects: &[Effect]) {
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
@@ -1027,7 +1026,7 @@ impl Module {
                 continue;
             }
             for &i in &blk.body {
-                if self.has_effect(&effects, i) {
+                if self.has_effect(effects, i) {
                     mark(&mut live, &mut work, V::Inst(i));
                 }
             }
@@ -1623,6 +1622,31 @@ mod tests {
         assert_eq!(incoming, &vec![(x, meet), (y, other)]);
         let _ = b;
         m.write();
+    }
+
+    #[test]
+    fn pruning_changes_which_values_dominate_a_join() {
+        for fixed in [false, true] {
+            let Diamond {
+                k: Kit { mut m, b, writes, .. },
+                x, y, then, other, join, ..
+            } = diamond();
+            if fixed {
+                let yes = m.bool(true);
+                m.terminate(b, Term::CondBr(yes, then, other));
+            }
+            // The second expression is redundant only *after* pruning.
+            // A stale dominator tree would miss that; reusing the first
+            // before pruning would use a value absent on the other path.
+            let first = m.bin(then, Bin::Add, x, y);
+            let second = m.bin(join, Bin::Add, x, y);
+            m.call(join, writes, vec![second, y]);
+            m.optimise(FOLD | REUSE | DEAD);
+            let expected = if fixed { first } else { second };
+            assert_eq!(stores(&m, join), [vec![expected, y]]);
+            assert_eq!(body(&m, then), usize::from(fixed));
+            m.write();
+        }
     }
 
     #[test]

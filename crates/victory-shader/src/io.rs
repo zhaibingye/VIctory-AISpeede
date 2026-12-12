@@ -278,11 +278,10 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                 group.push(v);
             }
             // The group input holds the same value in every lane only as the
-            // first lane reads it. A write to v5 reads its old value too, which
-            // only lanes outside EXEC keep.
-            // shortcut: writes that may keep the old v5 in active lanes
-            // (v_fmac_f32's accumulator, a 16-bit half or d16 load,
-            // v_writelane_b32, v_movreld_b32, DPP that skips lanes) and
+            // first lane reads it. A full overwrite keeps the old v5 only
+            // outside EXEC; accumulators consume it even inside EXEC.
+            // shortcut: writes that may keep part of the old v5 in active lanes
+            // (a 16-bit half or d16 load, v_writelane_b32, v_movreld_b32, DPP) and
             // partial-EXEC writes pass; check those too if a mesh program
             // writes v5 that way.
             let per_lane = p.blocks.iter().flat_map(|b| &b.insts).find(|i| {
@@ -869,6 +868,14 @@ mod tests {
         ];
         let accepted: Vec<_> = per_lane.iter().filter(|w| mesh(w).is_ok()).collect();
         assert!(accepted.is_empty(), "accepted: {accepted:08X?}");
+        // Same two explicit sources: MAC needs the group input; MUL does not.
+        for op in [0x06u32, 0x2b] { // v_mac_legacy_f32, v_fmac_f32
+            assert!(matches!(
+                mesh(&[op << 25 | 0x000a_0501, S_ENDPGM]),
+                Err(ShaderError::Unsupported { offset: 0, what: "the mesh group input read per lane" })
+            ));
+        }
+        assert!(mesh(&[0x0e0a_0501, S_ENDPGM]).is_ok()); // v_mul_legacy_f32 v5, v1, v2
         // Overwriting v5 reads the group input only for lanes outside EXEC:
         // v_mov_b32 v5, 0; v_mov_b32 v1, v5.
         assert!(mesh(&[0x7E0A_0280, 0x7E02_0305, S_ENDPGM]).is_ok());

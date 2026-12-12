@@ -56,7 +56,7 @@ fn transfer(inst: &Inst, before: u8, field: u16, setter: &str, imm_bit: u16) -> 
 
 pub(super) fn known_rounding(p: &Program) -> HashMap<Site, Round> {
     known_field(p, 2, "s_round_mode", 2, |name, state| {
-        (matches!(name, "v_cvt_f16_f32" | "v_fma_f16") && state.is_power_of_two())
+        (matches!(name, "v_cvt_f16_f32" | "v_fma_f16" | "v_fmac_f16") && state.is_power_of_two())
             .then(|| MODES[state.trailing_zeros() as usize])
     })
 }
@@ -123,6 +123,28 @@ fn known_field<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_fma_and_fmac_share_the_same_mode_proof() {
+        const FMAC: u32 = 0x6c06_0501; // v_fmac_f16 v3, v1, v2
+        let words = [
+            FMAC, // entry rounding unknown
+            0xbfa4_0004, // half round up
+            FMAC,
+            0xd74b_0003, 0x040e_0501, // v_fma_f16 v3, v1, v2, v3
+            0xb980_0081, // write one half-mode bit from s0
+            FMAC,
+            0xbf81_0000,
+        ];
+        let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let p = crate::ir::build(&code, false, 8).unwrap();
+        let modes = known_rounding(&p);
+        let seen: Vec<_> = p.blocks[0].insts.iter().enumerate()
+            .filter(|(_, inst)| matches!(inst.name(), "v_fma_f16" | "v_fmac_f16"))
+            .map(|(i, _)| modes.get(&(0, i)).copied())
+            .collect();
+        assert_eq!(seen, [None, Some(Round::Up), Some(Round::Up), None]);
+    }
 
     #[test]
     fn half_round_state_joins_and_tracks_partial_mode_writes() {

@@ -753,7 +753,7 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
             _ => None,
         };
         let ops: Vec<Operand> = match &inst.fields {
-            Fields::Valu(v) => v.src.clone(),
+            Fields::Valu(v) => v.sources_with_accumulator(name).copied().collect(),
             Fields::Sop { dst, src, .. } => {
                 let mut o = src.clone();
                 if matches!(name, "s_addk_i32" | "s_mulk_i32") {
@@ -768,8 +768,8 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
         };
         let kinds: Vec<Wave> = ops.iter().map(|o| of(kind, val(o))).collect();
         // Everything else it reads (addresses, descriptors, SCC, the high dwords of wide
-        // operands) must not depend on the wave. Not EXEC, and not the old value of a VGPR it
-        // writes, which only the lanes outside EXEC keep.
+        // operands) must not depend on the wave. Ignore EXEC and inactive-lane
+        // preservation; an accumulator is already in the operands above.
         let named: Vec<Value> = ops.iter().filter_map(&val).collect();
         for &(r, v) in &inst.reads {
             let kept = matches!(r, Reg::V(_)) && inst.writes.iter().any(|w| w.0 == r);
@@ -1190,7 +1190,17 @@ pub(super) fn lds_start(p: &Program) -> Vec<(u32, u32)> {
         let Fields::Valu(valu) = &def.fields else {
             return None;
         };
-        if def.name() != "v_mov_b32" || valu.dpp.is_some() || valu.sdwa.is_some() {
+        // The literal is the stored word only for an unmodified move.
+        // E.g. the sign modifier changes even the bits of a moved zero.
+        if def.name() != "v_mov_b32"
+            || valu.dpp.is_some()
+            || valu.sdwa.is_some()
+            || valu.abs != 0
+            || valu.neg != 0
+            || valu.opsel != 0
+            || valu.omod != 0
+            || valu.clamp
+        {
             return None;
         }
         match *valu.src.first()? {
@@ -4523,8 +4533,8 @@ impl<'a> Lower<'a> {
     /// `wave64_tests`). The conversion toward zero, or the next half away from zero where
     /// that one is nearer, or as near and the first one odd. Past the largest half the next
     /// one counts as 2^16, the bound IEEE rounds by, so 65520 and up become infinity.
-    /// (`f` is an f32 result of two halves here; rounding it again to 16 bits gives the
-    /// rounding of the exact result, 24 bits being more than twice 11 and two.)
+    /// This rounds the supplied f32 value. For a fused half result the caller must
+    /// first preserve any residual that changes a tie (see `half_fma_intermediate`).
     fn f16_nearest(&mut self, f: V) -> V {
         let c = self.cur;
         let f32t = self.s.t.f32;
@@ -9016,21 +9026,7 @@ impl<'a> Lower<'a> {
         let s = |l: &mut Self, k| l.src(inst, k);
         let float = |l: &mut Self, r: V| l.write_f(inst, r, guard);
         let int = |l: &mut Self, r: V| l.write_i(inst, r, guard);
-        let half_mode = self.half_round.get(&site).copied();
-        if name == "v_cvt_f16_f32" || name == "v_fma_f16" && half_mode.is_some() {
-            let src = if name == "v_cvt_f16_f32" {
-                f(self, 0)?
-            } else {
-                let a = self.half_fsrc(inst, 0)?;
-                let b = self.half_fsrc(inst, 1)?;
-                let addend = self.half_fsrc(inst, 2)?;
-                self.half_fma_intermediate(a, b, addend)
-            };
-            let src = self.float_output_mods(v.omod, v.clamp, src);
-            let half = self.round_f16(src, half_mode);
-            return self.write_half(inst, half, guard);
-        }
-        if let Some(r) = self.valu16(inst, name, guard) {
+        if let Some(r) = self.valu16(inst, name, guard, site) {
             return r;
         }
         if let Some(op) = name.strip_prefix("v_pk_") {
@@ -9715,13 +9711,6 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.bin(c, Bin::Or, halves[0], hi);
                 int(self, r)
             }
-            "v_cvt_f32_f16" if v.opsel == 0 => {
-                let a = s(self, 0)?;
-                let r = self
-                    .s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[a]);
-                float(self, r)
-            }
             "v_cndmask_b32" => {
                 let mask = match v.src.get(2) {
                     Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
@@ -10390,10 +10379,16 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// 16-bit operations, computed in f32 or i32: f16 sums, differences and
-    /// products are exact there and round once to f16 (f32 has the 2 x 11 +
-    /// 2 bits that make double rounding harmless); `None` if `name` is none.
-    fn valu16(&mut self, inst: &Inst, name: &str, guard: Option<V>) -> Option<Result<(), Why>> {
+    /// 16-bit operations, computed in f32 or i32. Half products are exact
+    /// in f32, but adding a third half can require a rounding correction.
+    /// Returns None for instructions outside this family.
+    fn valu16(
+        &mut self,
+        inst: &Inst,
+        name: &str,
+        guard: Option<V>,
+        site: Site,
+    ) -> Option<Result<(), Why>> {
         const FLOAT2: &[&str] = &[
             "v_add_f16",
             "v_sub_f16",
@@ -10412,6 +10407,7 @@ impl<'a> Lower<'a> {
             "v_med3_f16",
         ];
         const FLOAT1: &[&str] = &[
+            "v_cvt_f16_f32",
             "v_rcp_f16",
             "v_sqrt_f16",
             "v_rsq_f16",
@@ -10448,7 +10444,8 @@ impl<'a> Lower<'a> {
         if !all.iter().any(|l| l.contains(&name)) && name != "v_cvt_f32_f16" {
             return None;
         }
-        Some(self.valu16_op(inst, name, guard, FLOAT1, FLOAT2, FLOAT3))
+        let mode = self.half_round.get(&site).copied();
+        Some(self.valu16_op(inst, name, guard, mode, FLOAT1, FLOAT2, FLOAT3))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10457,6 +10454,7 @@ impl<'a> Lower<'a> {
         inst: &Inst,
         name: &str,
         guard: Option<V>,
+        mode: Option<half_mode::Round>,
         float1: &[&str],
         float2: &[&str],
         float3: &[&str],
@@ -10473,8 +10471,7 @@ impl<'a> Lower<'a> {
         }
         let float_result = |l: &mut Self, f: V| -> Result<(), Why> {
             let f = l.float_output_mods(v.omod, v.clamp, f);
-            // The host's conversion may round toward zero (NVIDIA's does).
-            let h = l.s.op(l.cur, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+            let h = l.round_f16(f, mode);
             l.write_half(inst, h, guard)
         };
         if float2.contains(&name) {
@@ -10511,8 +10508,12 @@ impl<'a> Lower<'a> {
                 self.half_fsrc(inst, 2)?
             };
             let r = match name {
-                // shortcut: fused f16 multiply-adds as FMad in f32 (the
-                // product is exact; the sum rounds twice).
+                // Explicit and implicit addends need the same residual
+                // before narrowing. With an unknown MODE retain the host
+                // FMad and conversion (the sum may round twice).
+                "v_fma_f16" | "v_fmac_f16" if mode.is_some() => {
+                    self.half_fma_intermediate(a, b, acc)
+                }
                 "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16" => self.fmad(a, b, acc),
                 "v_max3_f16" => {
                     let t = self.max_min(true, a, b);
@@ -10528,6 +10529,7 @@ impl<'a> Lower<'a> {
         }
         if float1.contains(&name) {
             let r = match name {
+                "v_cvt_f16_f32" => self.fsrc(inst, 0)?,
                 "v_cvt_f16_u16" | "v_cvt_f16_i16" => {
                     let mut x = self.half_src(inst, 0)?;
                     let op = if name == "v_cvt_f16_i16" {
@@ -10823,7 +10825,7 @@ impl<'a> Lower<'a> {
                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
                     "min_f16" => self.max_min(false, xs[0], xs[1]),
                     "max_f16" => self.max_min(true, xs[0], xs[1]),
-                    // shortcut: FMad in f32, as v_fma_f16.
+                    // shortcut: packed FMad in f32, without a residual correction.
                     _ => self.fmad(xs[0], xs[1], xs[2]),
                 };
                 if v.clamp {
@@ -14026,6 +14028,50 @@ mod tests {
         assert_eq!(packed_half(&sig, &[(8, None)], 8, 0), None);
     }
 
+    #[test]
+    fn a_wave_prefix_cannot_hide_in_an_implicit_addend() {
+        let local = |op: u32| {
+            let words = [
+                0x3404_0082, // v_lshlrev_b32 v2, 2, v0 (byte address)
+                0x7e02_0280, // v_mov_b32 v1, 0
+                0xd765_0005, 0x0001_007e, // v_mbcnt_lo_u32_b32 v5, exec_lo, 0
+                0xd766_0005, 0x0002_0a7f, // v_mbcnt_hi_u32_b32 v5, exec_hi, v5
+                op << 25 | 0x000a_0101, // op v5, v1, v0
+                0xd834_0000, 0x0000_0502, // ds_write_b32 v2, v5
+                S_ENDPGM,
+            ];
+            let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let p = ir::build(&code, true, 8).unwrap();
+            super::wave_local(&p, &structure::structure(&p).unwrap())
+        };
+        // With full EXEC, lane 32 would store 0 instead of 32 after
+        // splitting the wave. Only DOT4C adds the old v5.
+        assert_eq!(
+            local(0x0d),
+            Err((24, "a count or sum over the lanes below used without a reserved base"))
+        );
+        assert_eq!(local(0x07), Ok(())); // MUL_LEGACY overwrites the prefix
+    }
+
+    #[test]
+    fn lds_initial_words_require_unmodified_address_and_data() {
+        let start = |addr_mod: u32, data_mod: u32, clamp: u32| {
+            let words = [
+                0xd581_0005, 0x80 | addr_mod, // v_mov_b32 v5, 0
+                0xd581_0006 | clamp, 0xf6 | data_mod, // v_mov_b32 v6, 4.0
+                0xd834_0008, 0x0000_0605, // ds_write_b32 v5, v6 offset:8
+                S_ENDPGM,
+            ];
+            let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            super::lds_start(&ir::build(&code, true, 8).unwrap())
+        };
+        assert_eq!(start(0, 0, 0), [(2, 4.0f32.to_bits())]);
+        assert!(start(1 << 29, 0, 0).is_empty()); // -0 is not byte address 0
+        assert!(start(0, 1 << 29, 0).is_empty()); // -4.0
+        assert!(start(0, 1 << 27, 0).is_empty()); // 4.0 * 2
+        assert!(start(0, 0, 1 << 15).is_empty()); // clamp to 1.0
+    }
+
     /// Whether a synthetic compute program translates with these input registers.
     fn lowers(words: &[u32], rsrc2: u32) -> Result<(), crate::ShaderError> {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -14357,6 +14403,37 @@ mod tests {
                 range(ResourceType::Sampler, 1, 1),
             ],
         )
+    }
+
+    #[test]
+    fn nsa_gradient_sample_distinguishes_missing_coordinate_from_v0() {
+        // 2D SAMPLE_D needs six address VGPRs (two gradients, then
+        // coordinates), or three packed words with A16. Make the result
+        // observable so a missing operand cannot disappear as dead code.
+        let sample = |extra: u32, a16: bool| {
+            let mut words = vec![
+                0xbe81_0380, 0xf40c_0000, 0xfa00_0000, // SRV from table s0
+                0xbe88_0380, 0xbe89_0380, 0xbe8a_0380, 0xbe8b_0380, // sampler
+            ];
+            words.extend((1..=5u32).map(|r| 0x7e00_02f0 | r << 17));
+            words.extend([
+                0xf088_0108 | extra << 1,
+                0x0040_0601 | u32::from(a16) << 30,
+                0x0504_0302, // v1 (previous word), v2..v5
+            ]);
+            if extra == 2 {
+                words.push(0); // sixth register explicitly v0
+            }
+            words.extend([0xd834_0000, 0x0000_0600, S_ENDPGM]); // ds_write_b32 v0, v6
+            let (layout, used) = texture_tables();
+            lower_with(&words, layout, used).map(|_| ())
+        };
+        assert_eq!(sample(2, false), Ok(()));
+        assert_eq!(sample(1, true), Ok(()));
+        assert!(matches!(
+            sample(1, false),
+            Err(crate::ShaderError::Unsupported { what: "an image address", .. })
+        ));
     }
 
     #[test]
