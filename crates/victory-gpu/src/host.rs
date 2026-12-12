@@ -734,11 +734,13 @@ fn card_clock_watch(clock: &'static CardClock) {
             }
             state.0
         };
-        // SAFETY: the clock's fence and this thread's event.
-        unsafe {
-            if clock.fence.SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
-            }
+        // Telemetry alone must never infer an idle GPU from a failed
+        // registration, spurious wakeup, or device removal. A failed
+        // queue signal stops this optional clock, not execution.
+        if target == u64::MAX || wait_for_fence(&clock.fence, target, event).is_err() {
+            // SAFETY: this event belongs exclusively to this thread.
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(event) };
+            return;
         }
         seen = target;
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1304,6 +1306,8 @@ pub(crate) struct HostList {
     epoch: std::sync::atomic::AtomicU64,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
+    /// A global UAV barrier need not have a texture state or deferred work.
+    title_barrier: std::sync::atomic::AtomicBool,
     /// The upscaling (`crate::streamline`) recorded in the list, noted for
     /// the present after its submission. Avoid locking Deferred on ordinary lists.
     upscale: std::sync::atomic::AtomicBool,
@@ -2639,9 +2643,9 @@ static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atom
 /// later flight never lands before an earlier one, and what follows a
 /// flight (its bottom-of-pipe writes, signals) never before the flight.
 /// A removed device's fence reports `u64::MAX`, not progress.
-fn landable(line: &[Option<u64>], completed: u64) -> Option<usize> {
+fn landable(line: impl Iterator<Item = Option<u64>>, completed: u64) -> Option<usize> {
     (completed != u64::MAX)
-        .then(|| line.iter().position(|f| f.is_some_and(|f| f > completed)).unwrap_or(line.len()))
+        .then(|| line.take_while(|f| f.is_none_or(|target| target <= completed)).count())
 }
 
 /// For one plan of copies in the card's memory, with [`relay`]: `flags`
@@ -2661,7 +2665,20 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{flagged_pieces, landable};
+    use super::flagged_pieces;
+
+    fn landable(line: &[Option<u64>], completed: u64) -> Option<usize> {
+        super::landable(line.iter().copied(), completed)
+    }
+
+    #[test]
+    fn relay_checks_only_the_ready_prefix_and_first_blocker() {
+        let mut visited = 0;
+        let line = [None, Some(3), None, Some(5), Some(7)];
+        let answer = super::landable(line.into_iter().inspect(|_| visited += 1), 4);
+        assert_eq!((answer, visited), (Some(3), 4));
+        assert_eq!(super::landable(line.into_iter().inspect(|_| panic!("removed")), u64::MAX), None);
+    }
 
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
@@ -3667,18 +3684,16 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<u64>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some(flight.fence),
-                        _ => None,
-                    })
-                    .collect();
+                // Read the queue directly under its lock, without allocating
+                // or walking flights behind the first unfinished one.
+                let fences = line.line.iter().map(|item| match item {
+                    Late::Run(flight) => Some(flight.fence),
+                    _ => None,
+                });
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
-                let Some(n) = landable(&fences, completed) else {
-                    let flights = fences.iter().filter(|f| f.is_some()).count();
+                let Some(n) = landable(fences, completed) else {
+                    let flights = line.line.iter().filter(|item| matches!(item, Late::Run(_))).count();
                     // No slots, writes, readbacks or signals may be retired on
                     // the removal sentinel. Report outside the line lock.
                     drop(line);
@@ -3688,7 +3703,8 @@ fn relay_worker() {
                 };
                 if n == 0 {
                     // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or(0));
+                    let Late::Run(flight) = &line.line[0] else { unreachable!() };
+                    break Err(flight.fence);
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
@@ -4402,6 +4418,7 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
+                title_barrier: Default::default(),
                 upscale: std::sync::atomic::AtomicBool::new(false),
                 hudless: std::sync::atomic::AtomicBool::new(false),
                 left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -4447,9 +4464,20 @@ impl Host {
             return;
         };
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.0 += 1;
-        // SAFETY: our queue and the clock's fence.
-        let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
+        if state.0 == u64::MAX {
+            return;
+        }
+        let next = state.0 + 1;
+        // SAFETY: our queue and the clock's fence. Do not advertise a
+        // target on which the observer could wait indefinitely.
+        if let Err(error) = unsafe { self.queue.Signal(&clock.fence, next) } {
+            *state = (u64::MAX, None);
+            drop(state);
+            clock.sent.notify_one();
+            tracing::warn!(%error, "stopping host GPU idle measurements");
+            return;
+        }
+        state.0 = next;
         if let Some((since, worked_then)) = state.1.take() {
             CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
             CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
@@ -6475,6 +6503,7 @@ impl HostList {
         self._alive.used();
         self.upscale.store(false, Ordering::Relaxed);
         self.hudless.store(false, Ordering::Relaxed);
+        self.title_barrier.store(false, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7053,6 +7082,9 @@ impl HostList {
     /// upload or resolve (they defer a step or move a texture's state), no
     /// bottom-of-pipe write. State set on the list does not count.
     pub(crate) fn untouched(&self) -> bool {
+        if self.title_barrier.load(Ordering::Relaxed) {
+            return false;
+        }
         {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
@@ -7510,6 +7542,16 @@ impl HostList {
     /// next clamp moves it back to unordered access.
     pub(crate) fn indirect_readable(&self, scratch: &ID3D12Resource) {
         self.deferred().indirect_readable = scratch.as_raw() as usize;
+    }
+
+    /// A wait may cut the recording immediately after these barriers.
+    /// The caller retains all named resources through this list's reset.
+    pub(crate) fn title_barriers(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
+        // SAFETY: open list, valid barriers with list-owned resources.
+        unsafe { self.list.ResourceBarrier(barriers) };
+        self.title_barrier.store(true, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        self.mark_between(between::TITLE_BARRIER);
     }
 
     /// Keeps `object` alive until the list is reset.

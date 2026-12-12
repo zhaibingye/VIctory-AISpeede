@@ -735,7 +735,14 @@ pub(crate) struct Barrier {
 #[cfg(windows)]
 fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     use windows::core::Interface;
-    let host = |r: This| crate::resource::host_resource(r).map(|h| h.as_raw().cast_const().cast());
+    // Unlike transitions, aliasing and UAV barriers do not go through
+    // track_texture. Retain the exact native object that the command names,
+    // even if the title releases or grows it before the list is submitted.
+    let keep = |copy: &crate::resource::HostTexture| -> This {
+        list.keep(&copy.texture);
+        copy.texture.as_raw().cast_const().cast()
+    };
+    let host = |r: This| crate::resource::host_copy(r).map(|copy| keep(&copy));
     match b.kind {
         0 => {
             // A split barrier's first half: its second half transitions.
@@ -775,8 +782,8 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 // A depth texture's unordered access is its colour twin's
                 // (the host gives the depth texture none): the barrier is
                 // on the texture shaders write.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
+                match crate::resource::twin(b.first) {
+                    Some(twin) => keep(&twin.colour),
                     None => host(b.first)?,
                 }
             },
@@ -828,10 +835,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     host.len(),
                 )
             };
-            // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
-            #[cfg(feature = "diagnostics")]
-            list.mark_between(crate::host::between::TITLE_BARRIER);
+            list.title_barriers(host);
         }
     }
     0
@@ -1584,10 +1588,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
             }
             // SAFETY: the same layout; no resource named.
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-            // SAFETY: an open list.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
-            #[cfg(feature = "diagnostics")]
-            list.mark_between(crate::host::between::TITLE_BARRIER);
+            list.title_barriers(&[barrier]);
         }
     }
     let _ = (this, flags, control, address, size);
@@ -2161,10 +2162,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
-        #[cfg(feature = "diagnostics")]
-        list.mark_between(crate::host::between::TITLE_BARRIER);
+        list.title_barriers(&[barrier]);
     }
     #[cfg(not(windows))]
     let _ = (this, count);
@@ -2341,6 +2339,64 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn alias_barrier_pins_the_allocation_before_a_mip_replacement() {
+        use windows::core::Interface;
+        static MEMORY: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let shape = [3, 0, 0, 0, 256, 0, 256, 0x9_0001, 28, 1, 0, 0x105, 0, 0];
+        let data = MEMORY.get_or_init(|| vec![0; crate::resource::placed_bytes(&shape).unwrap() as usize]);
+        let view = crate::resource::texture_at(data.as_ptr() as u64, &shape).unwrap();
+        crate::resource::want_level(view, 2);
+        let old = crate::resource::host_copy(view).unwrap();
+        let list = crate::host::host().unwrap().new_list().unwrap();
+        let alias = Barrier { kind: 1, first: view, ..UAV_BARRIER };
+        assert!(list.untouched());
+        let native = host_barrier(&list, &alias).unwrap();
+        assert_eq!(native.first.cast_mut().cast(), old.texture.as_raw());
+        // The pointer was retained even without tracking a transition or
+        // emitting the array. No command on this list owns anything else.
+        assert!(!list.untouched());
+        crate::resource::want_level(view, 0);
+        if old.base > 0 {
+            assert_ne!(old.serial, crate::resource::host_copy(view).unwrap().serial);
+        }
+        list.close();
+        list.reset();
+        assert!(list.untouched());
+        list.close();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_global_barrier_precedes_the_next_wait_and_resets_with_the_list() {
+        let null = std::ptr::null();
+        let (mut alloc, mut list) = (null, null);
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut alloc), S_OK);
+        assert_eq!(create_list(null, 0, 0, alloc, null, &LIST_IIDS[1], &mut list), S_OK);
+        let wait = ValueWait { address: 0, comparison: 8, reference: 0, wide: false };
+        for kind in 0..3 {
+            assert!(host_list_raw(list).unwrap().untouched());
+            match kind {
+                0 => { barrier(list, 1, &UAV_BARRIER); }
+                1 => sync(list, 0, 0, 0, 0),
+                _ => barrier_groups(list, 1, null.cast()),
+            }
+            assert!(!host_list_raw(list).unwrap().untouched());
+            cut(list, wait);
+            // SAFETY: the list belongs to this test; no concurrent access.
+            let parts = unsafe { &*list.cast::<List>() };
+            assert_eq!((parts.earlier.len(), parts.gate.len()), (1, 1));
+            assert!(parts.earlier[0].waits.is_empty());
+            assert_eq!(close(list), S_OK);
+            assert_eq!(reset(list, alloc, null), S_OK);
+        }
+        assert_eq!(close(list), S_OK);
+        for object in [list, alloc] {
+            assert_eq!(slot::<extern "system" fn(This) -> u32>(object, 0x10)(object), 0);
+        }
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {
