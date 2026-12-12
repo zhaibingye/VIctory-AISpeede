@@ -2318,6 +2318,9 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // Readback targets need not be guarded. Cancel before any guard
+    // fast path and before taking GUARDS (land holds TICKETS then GUARDS).
+    crate::texback::freed(at, len);
     crate::shadow::write_combined_freed(at, len);
     let mut g = guards();
     let first = at / BLOCK;
@@ -2350,7 +2353,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
 }
 
 /// The end of the allocation at `at`, if `inside` lies in it; else `at`.
-fn allocation_end(at: usize, inside: usize) -> usize {
+pub(crate) fn allocation_end(at: usize, inside: usize) -> usize {
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     let ask = |address: usize| {
         // SAFETY: plain data filled in by the query.

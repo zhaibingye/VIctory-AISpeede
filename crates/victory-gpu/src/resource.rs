@@ -1239,6 +1239,9 @@ pub(crate) struct HostTexture {
     /// Made in place of one with fewer levels: the slots that show that one
     /// are made again once this one was filled whole.
     pub(crate) grown: std::sync::atomic::AtomicBool,
+    /// A replaced copy remains usable by its lists, but its staging must
+    /// not be put back in the title resource's cache.
+    pub(crate) replaced: std::sync::atomic::AtomicBool,
     /// What the last submitted upload put in it.
     pub(crate) holds: std::sync::Arc<Holds>,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
@@ -1246,10 +1249,9 @@ pub(crate) struct HostTexture {
     flags: u32,
 }
 
-/// What a host copy was filled with last: the first level of it and the
-/// hash of the title memory it was read from.
+/// One content record per native allocation, shared with its upload sources.
 #[cfg(windows)]
-pub(crate) type Holds = std::sync::Mutex<Option<(u32, crate::texture::Digest)>>;
+pub(crate) type Holds = std::sync::Mutex<crate::texture::Contents>;
 
 /// [`HostTexture::serial`] of the last one made.
 #[cfg(windows)]
@@ -1419,7 +1421,9 @@ pub(crate) fn want_level(this: This, first: u32) {
         return;
     }
     r.host.wanted.store(first, Relaxed);
-    // Under the lock, as in `let_go_idle`.
+    // Close publication before removing the cache entry. A recorder may
+    // already own this copy but not yet have entered the staging lock.
+    host.replaced.store(true, Relaxed);
     crate::texture::unstage(this);
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
@@ -1569,13 +1573,17 @@ pub(crate) fn alias_source(this: This) -> Option<std::sync::Arc<HostTexture>> {
 fn placed_inside_target(address: u64, this: This) {
     let hit = {
         let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-        targets.range(..address).next_back().map(|(&start, &other)| (start, other))
+        // Resource::drop may free the producer as soon as we leave the
+        // registry. Only its value description is needed outside the lock.
+        targets.range(..address).next_back().map(|(&start, &other)| {
+            (start, other, resource(other as This).desc)
+        })
     };
-    let Some((start, other)) = hit else {
+    let Some((start, other, desc)) = hit else {
         return;
     };
-    let (r, o) = (resource(this), resource(other as This));
-    let Some(size) = footprint(&o.desc).map(|f| f.size) else {
+    let r = resource(this);
+    let Some(size) = footprint(&desc).map(|f| f.size) else {
         return;
     };
     if address >= start.saturating_add(size) {
@@ -1588,10 +1596,10 @@ fn placed_inside_target(address: u64, this: This) {
         r.desc.height,
         r.desc.format,
         u32::from(r.desc.mip_levels),
-        o.desc.width as u32,
-        o.desc.height,
-        o.desc.format,
-        u32::from(o.desc.mip_levels),
+        desc.width as u32,
+        desc.height,
+        desc.format,
+        u32::from(desc.mip_levels),
     ];
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if said.len() < 64 && said.insert(pair) {
@@ -1600,7 +1608,7 @@ fn placed_inside_target(address: u64, this: This) {
             texture = ?other,
             offset = format_args!("{:#x}", address - start),
             target_bytes = size,
-            target_flags = format_args!("{:#x}", o.desc.flags),
+            target_flags = format_args!("{:#x}", desc.flags),
             "a placed texture lies inside the memory of a texture the host writes, not at its start: it is filled from title memory, which the host's writes never reach (width, height, format, levels of each): {pair:?}"
         );
     }
@@ -2610,6 +2618,7 @@ impl HostTexture {
             base: 0,
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
             grown: Default::default(),
+            replaced: Default::default(),
             holds: Default::default(),
             flags,
         }
@@ -3226,7 +3235,7 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
 /// which bytes (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Digest)> {
-    *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
+    made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner()).digest
 }
 
 /// Words 1 and 13 are the C layout padding of `ResourceDesc` (after the
@@ -3576,6 +3585,46 @@ mod tests {
             S_OK
         );
         heap
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gfx_stage1_submitted_alias_invalidates_the_next_lists_cpu_upload() {
+        let host = crate::host::host().expect("D3D12 device required");
+        let title = vec![0x59u8; KIB_64 as usize];
+        let make = |flags| {
+            let d = ResourceDesc { flags, ..texture(16, 16, 28, 1) };
+            let mut out = std::ptr::null();
+            assert_eq!(create_at_address(std::ptr::null(), title.as_ptr() as u64, &d, 0,
+                std::ptr::null(), &RESOURCE_IIDS[0], &mut out), S_OK);
+            out
+        };
+        let view = make(0);
+        resource(view).host.placed.store(true, std::sync::atomic::Ordering::Relaxed);
+        let upload = || {
+            let list = host.new_list().unwrap();
+            crate::texture::upload_from(&list, view, 0);
+            let copied = crate::texture::upload_listed(&list, view, 0);
+            list.close();
+            host.execute_sync_internal(&list);
+            copied
+        };
+        assert!(upload(), "first upload");
+        assert!(upload(), "continue copying until a check finds no change");
+        assert!(!upload(), "unchanged check after an actual copy");
+        assert!(crate::texture::unchanged(view, 0));
+
+        let source = make(4);
+        let list = host.new_list().unwrap();
+        crate::list::ensure_state(&list, source, 0x400);
+        crate::texture::zeros(&list, host, &host_copy(source).unwrap().texture);
+        assert!(crate::texture::alias(&list, view));
+        list.close();
+        host.execute_sync_internal(&list);
+        assert_eq!(resource_release(source), 0);
+        assert!(!crate::texture::unchanged(view, 0), "the native writer was the GPU");
+        assert!(upload(), "the unchanged staging must overwrite the GPU alias");
+        assert_eq!(resource_release(view), 0);
     }
 
     #[cfg(windows)]

@@ -100,8 +100,21 @@ pub(crate) fn replaced(at: usize) {
 }
 
 pub(crate) fn remapped(at: usize, len: usize) {
-    let end = at.saturating_add(len);
-    invalidate(|ticket| at < ticket.end && ticket.at < end);
+    if len != 0 {
+        let end = at.saturating_add(len);
+        invalidate(|ticket| at < ticket.end && ticket.at < end);
+    }
+}
+
+/// VirtualFree with size zero releases the entire reservation, including
+/// targets starting inside it. Query only while there is a live candidate,
+/// before the OS can recycle the address.
+pub(crate) fn freed(at: usize, len: usize) {
+    if len != 0 {
+        remapped(at, len);
+        return;
+    }
+    invalidate(|ticket| ticket.end > at && crate::watch::allocation_end(at, ticket.at) > at);
 }
 
 pub(crate) struct Target {
@@ -168,6 +181,9 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             Some(&mut total),
         )
     };
+    if total == 0 || total == u64::MAX {
+        return None;
+    }
     // The last footprint's advertised extent can omit row-end padding.
     // The tiler reads a pitched slice, so the mapped buffer must include it.
     for (footprint, &rows) in footprints.iter().zip(&rows) {
@@ -252,6 +268,35 @@ pub(crate) fn land(back: &Back) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gfx_stage1_free_cancels_only_overlapping_readbacks_even_without_guards() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const BLOCK: usize = 64 << 10;
+        // SAFETY: a private allocation of our own, released whole below.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), 3 * BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(base, 0);
+        let first = track(101, base, base + BLOCK);
+        let inside = track(102, base + BLOCK, base + 2 * BLOCK);
+        let adjacent = track(103, base + 3 * BLOCK, base + 4 * BLOCK);
+        remapped(base + 1, 0);
+        assert!(first.valid.load(Ordering::Acquire));
+        crate::watch::title_memory_freed(base + BLOCK - 1, 1);
+        assert!(!first.valid.load(Ordering::Acquire));
+        assert!(inside.valid.load(Ordering::Acquire));
+        crate::watch::title_memory_freed(base, 0);
+        assert!(!inside.valid.load(Ordering::Acquire));
+        assert!(adjacent.valid.load(Ordering::Acquire));
+        let next = track(104, base + BLOCK, base + 2 * BLOCK);
+        released(102);
+        assert!(next.valid.load(Ordering::Acquire), "a new owner has its own ticket");
+        // SAFETY: the reservation above, no outstanding user of its bytes.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
 
     #[test]
     fn only_readbacks_for_changed_allocations_are_invalidated() {

@@ -57,6 +57,8 @@ pub(crate) struct Staging {
     read: usize,
     /// Which host copy it uploads into, and what that is told to hold.
     serial: u64,
+    /// Several staging allocations can upload to the same native copy.
+    source: u64,
     holds: Arc<crate::resource::Holds>,
     /// Made by the pass over textures picked by index, for one upload
     /// ([`once`]): read when the list is submitted, and never looked at again.
@@ -65,12 +67,8 @@ pub(crate) struct Staging {
     bytes: u64,
     memory: *const u8,
     last: Mutex<Last>,
-    /// Whether the staging buffer was detiled since a submitted list last
-    /// uploaded it, and whether one has uploaded it at all: a list records
-    /// the upload only then. (Every list that sampled a title texture
-    /// uploaded all of it again, changed or not: 5,411 subresource copies
-    /// of 1,120 textures in one frame of run 18.)
-    dirty: std::sync::atomic::AtomicBool,
+    /// Whether an upload has run (the first one needs an aliasing barrier).
+    /// Not evidence that the destination still holds this staging's bytes.
     uploaded: std::sync::atomic::AtomicBool,
     /// When a list last recorded a use of it (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
@@ -79,10 +77,57 @@ pub(crate) struct Staging {
     exact: std::sync::atomic::AtomicBool,
 }
 
+/// The last writer of one native texture, in submission order. No staging
+/// buffer is kept alive here. A refresh-only step can change staging but
+/// cannot change the digest of bytes previously submitted to the GPU.
+#[derive(Default)]
+pub(crate) struct Contents {
+    source: u64,
+    submission: u64,
+    reusable: bool,
+    pub(crate) digest: Option<(u32, Digest)>,
+}
+
+impl Contents {
+    fn matches(&self, source: u64) -> bool {
+        self.source == source && self.reusable
+    }
+
+    fn copying(&mut self, source: u64, submission: u64, first: u32, last: &Last) {
+        *self = Self { source, submission, ..Self::default() };
+        // Batch::texture_due may have already refreshed this staging for
+        // another list in this submission and will not refresh it twice.
+        self.refreshed(source, submission, first, last);
+    }
+
+    fn refreshed(&mut self, source: u64, submission: u64, first: u32, last: &Last) {
+        // Wide refreshes may run after a different staging or a GPU alias
+        // has already been selected as the final writer.
+        if self.source == source && self.submission == submission {
+            let checked = last.checked == Some(submission);
+            // Keep scheduling a copy for a texture changing on consecutive
+            // submissions. Otherwise a refresh-only step would show every
+            // other update a submission late.
+            self.reusable = checked && last.changed != Some(submission);
+            self.digest = last.hash.filter(|_| checked).map(|hash| (first, hash));
+        }
+    }
+
+    fn staging_changed(&mut self, source: u64) {
+        if self.source == source {
+            self.reusable = false;
+        }
+    }
+}
+
 /// What a texture's staging buffer holds: the hash of the memory detiled
 /// (memory not watched), or the write-watch asking it was detiled after.
 #[derive(Default)]
 struct Last {
+    /// Last submission in which all parts were successfully prepared.
+    checked: Option<u64>,
+    /// Submission that last had to rewrite staging (not just check it).
+    changed: Option<u64>,
     hash: Option<Digest>,
     asked: u64,
     /// The frame a partly mapped texture was last read in.
@@ -91,6 +136,22 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+}
+
+impl Last {
+    fn detiled(&mut self, hash: Option<Digest>, success: bool) {
+        if success {
+            // A write-watched refresh does not compute a hash. In particular
+            // it must not retain an earlier hash from a different mapping.
+            self.hash = hash;
+            self.checked = Some(crate::host::submissions().0);
+            self.changed = self.checked;
+        } else {
+            // A failed part invalidates the entire staging, including the
+            // watch cursor and partial-read throttle; the next check retries.
+            *self = Self::default();
+        }
+    }
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -354,6 +415,10 @@ pub(crate) fn alias(list: &HostList, placed: This) -> bool {
     // Growth may replace the global reference before this list is submitted.
     list.keep_alias_scratch(scratch);
     list.note_texture_alias_copy(to.serial);
+    // Invalidate across lists too, in execution rather than recording
+    // order. A discarded list never overwrites the native allocation.
+    let holds = to.holds.clone();
+    list.defer_host(move || *holds.lock().unwrap_or_else(|e| e.into_inner()) = Contents::default());
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.
@@ -798,9 +863,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // frame was recorded before that check). During a one-shot bake we
     // always record the copy so any change found at submission lands in
     // VRAM before the bake draw executes.
-    if !baking && staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed)
-        && !list.texture_alias_listed(copy.serial)
-    {
+    if !baking && staging.current() && !list.texture_alias_listed(copy.serial) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexSkipped, 1);
         list.defer_texture(staging);
@@ -810,27 +873,23 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::TexUploads, 1);
     record_upload(list, resource, &copy, &staging, &staging.buffer, staging.base);
-    // When the list is submitted, its copy takes what the staging buffer
-    // holds by then: noted before the check below, which sets `dirty`
-    // again if it detiles (the next list then uploads once more).
-    {
-        let staging = staging.clone();
-        list.defer_host(move || {
-            staging.uploaded.store(true, Relaxed);
-            staging.dirty.store(false, Relaxed);
-        });
-    }
+    // The host serializes submission preparation. Mark the writer in list
+    // order, but publish its digest only with this submission's refresh.
+    let writing = staging.clone();
+    list.defer_host(move || writing.copying());
     // A host copy that took the place of one with fewer levels: the slots
     // that show that one are made again once this upload has run.
-    if staging.first == staging.level0 && copy.grown.swap(false, Relaxed) {
+    if staging.first == staging.level0 && copy.grown.load(Relaxed) {
         let start = staging.memory as u64;
-        list.defer_host(move || crate::descriptor::host::texture_grown_after(start));
+        let grown = copy.clone();
+        list.defer_host(move || {
+            if grown.grown.swap(false, Relaxed) {
+                crate::descriptor::host::texture_grown_after(start);
+            }
+        });
     }
-    let noted = staging.clone();
     // Once per submission however many of its lists sample the texture.
     list.defer_texture(staging);
-    // Then what the list's copy puts in the host copy is known.
-    list.defer_host(move || noted.note_held());
     list.note_texture_upload(copy.serial, uploaded_first, true);
 }
 
@@ -1002,11 +1061,15 @@ impl Staging {
         (self.first + i as u32 % mips, i as u32 / mips)
     }
 
-    /// The host copy holds what the staging buffer was filled from
-    /// ([`unchanged`]).
-    fn note_held(&self) {
-        let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
-        *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
+    fn current(&self) -> bool {
+        self.holds.lock().unwrap_or_else(|e| e.into_inner()).matches(self.source)
+    }
+
+    fn copying(&self) {
+        self.uploaded.store(true, std::sync::atomic::Ordering::Relaxed);
+        let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        self.holds.lock().unwrap_or_else(|e| e.into_inner())
+            .copying(self.source, crate::host::submissions().0, self.first, &last);
     }
 
     /// Detiles the texture memory into the staging buffer if it changed
@@ -1037,16 +1100,22 @@ impl Staging {
     /// Returns the bytes of title memory read.
     fn refresh_now(&self) -> usize {
         let whole = std::time::Instant::now();
-        let read = self.refresh_timed();
+        let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
+        let read = self.refresh_timed(&mut last);
+        // A successful unchanged check is also valid in this submission.
+        let submission = crate::host::submissions().0;
+        if last.checked.is_some() {
+            last.checked = Some(submission);
+        }
+        self.holds.lock().unwrap_or_else(|e| e.into_inner())
+            .refreshed(self.source, submission, self.first, &last);
         REFRESH_WAITS[3].fetch_add(whole.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         read
     }
 
-    fn refresh_timed(&self) -> usize {
+    fn refresh_timed(&self, last: &mut Last) -> usize {
         let size = self.read;
         let start = self.memory as usize;
-        let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
-        let last = &mut *last;
         let exact = self.exact.swap(false, std::sync::atomic::Ordering::Relaxed);
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
         if alone && !exact && last.hash.is_some() {
@@ -1061,7 +1130,7 @@ impl Staging {
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                self.detile(read);
+                self.detile(last, read, None);
             });
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
@@ -1148,16 +1217,16 @@ impl Staging {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                // A mapped zero page is data, not a hole. Never certify a
+                // zero hash while leaving old nonzero texels in staging.
+                if crate::host::read_there(self.memory, read) == 0 {
+                    return false;
+                }
                 let hash = digest(read);
                 if last.hash == Some(hash) {
                     return false;
                 }
-                last.hash = Some(hash);
-                if read.iter().all(|&b| b == 0) {
-                    return false;
-                }
-                self.detile(read);
+                self.detile(last, read, Some(hash));
                 true
             });
             #[cfg(feature = "diagnostics")]
@@ -1178,9 +1247,8 @@ impl Staging {
         if last.hash == Some(hash) {
             return size;
         }
-        last.hash = Some(hash);
         found_blind(last);
-        self.detile(tiled);
+        self.detile(last, tiled, Some(hash));
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         size
@@ -1202,8 +1270,7 @@ impl Staging {
             }
             let hash = digest(read);
             if last.hash != Some(hash) {
-                last.hash = Some(hash);
-                self.detile(read);
+                self.detile(last, read, Some(hash));
                 changed = true;
             }
             true
@@ -1213,8 +1280,8 @@ impl Staging {
     }
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
-    fn detile(&self, tiled: &[u8]) {
-        self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+    fn detile(&self, last: &mut Last, tiled: &[u8], hash: Option<Digest>) {
+        self.holds.lock().unwrap_or_else(|e| e.into_inner()).staging_changed(self.source);
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
@@ -1241,9 +1308,11 @@ impl Staging {
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
+                last.detiled(None, false);
                 return;
             }
         }
+        last.detiled(hash, true);
     }
 }
 
@@ -1310,7 +1379,7 @@ pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
     use std::sync::atomic::Ordering::Relaxed;
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let staging = map.as_ref()?.get(&(resource as usize))?;
-    Some((staging.uploaded.load(Relaxed), staging.dirty.load(Relaxed)))
+    Some((staging.uploaded.load(Relaxed), !staging.current()))
 }
 
 /// An upload would bring nothing new, according to the host copy's digest.
@@ -1332,13 +1401,12 @@ pub(crate) fn compare_held(resource: This, first: u32, recheck: bool) -> Option<
         return None;
     }
     let copy = crate::resource::made_copy(resource)?;
-    let held = *copy.holds.lock().unwrap_or_else(|e| e.into_inner());
-    let (from, held) = held?;
+    let (from, held) = copy.holds.lock().unwrap_or_else(|e| e.into_inner()).digest?;
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     let tiled = crate::resource::texture_layout(&desc)?;
     let layout = &tiled.planes[0].layout;
     let first = crate::resource::read_from(layout, first);
-    if from > first.max(copy.base) {
+    if from > first || copy.base > first {
         return None;
     }
     let size = layout.bytes_from(from) as usize;
@@ -1547,6 +1615,11 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             Some(&mut total),
         );
     }
+    // GetCopyableFootprints reports invalid input as UINT64_MAX. Never
+    // round a failed query to a pool piece or map an empty range.
+    if total == 0 || total > isize::MAX as u64 {
+        return None;
+    }
     let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
         None => {
@@ -1573,6 +1646,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+    static SOURCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let s = Arc::new(Staging {
         buffer,
         base,
@@ -1588,18 +1662,145 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         level0,
         read,
         serial: copy.serial,
+        source: SOURCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         holds: copy.holds.clone(),
         once: std::sync::atomic::AtomicBool::new(once() && PICKING.get().is_some()),
         bytes: total,
         memory,
         last: Mutex::default(),
-        dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
     });
-    map.insert(resource as usize, s.clone());
+    if !copy.replaced.load(std::sync::atomic::Ordering::Relaxed) {
+        map.insert(resource as usize, s.clone());
+    }
     Some(s)
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+
+    #[test]
+    fn gfx_stage1_uploads_follow_the_last_submitted_writer() {
+        let mut held = Contents::default();
+        let a = Last { checked: Some(1), hash: Some(Digest(10)), ..Last::default() };
+        let mut b = Last { checked: Some(2), changed: Some(2), hash: Some(Digest(20)), ..Last::default() };
+
+        // Step::Host runs before Batch::flush: do not publish the previous digest.
+        held.copying(7, 2, 3, &a);
+        assert_eq!(held.digest, None);
+        assert!(!held.matches(7));
+        held.refreshed(7, 2, 3, &b);
+        assert_eq!(held.digest, Some((3, Digest(20))));
+        assert!(!held.matches(7), "keep copying a changing texture on the next list");
+        b.changed = Some(1);
+
+        // The refresh for this source already ran; a deduplicated copy
+        // cannot rely on there being another refresh to publish its bytes.
+        held.copying(8, 2, 0, &b);
+        held.refreshed(7, 2, 3, &b);
+        assert!(held.matches(8));
+        assert!(!held.matches(7));
+        assert_eq!(held.digest, Some((0, Digest(20))));
+
+        // A later check without a copy updates staging alone.
+        held.staging_changed(8);
+        let c = Last { checked: Some(3), hash: Some(Digest(30)), ..Last::default() };
+        held.refreshed(8, 3, 0, &c);
+        assert!(!held.matches(8));
+        assert_eq!(held.digest, Some((0, Digest(20))));
+    }
+
+    #[test]
+    fn gfx_stage1_failed_part_and_watch_change_cannot_reuse_a_digest() {
+        let mut last = Last {
+            hash: Some(Digest(8)), asked: 9, partial: Some(10), checked: Some(11), ..Last::default()
+        };
+        last.detiled(None, true);
+        assert_eq!(last.hash, None, "an unhashed watch refresh replaced the old bytes");
+        last.detiled(Some(Digest(12)), false);
+        assert_eq!((last.hash, last.asked, last.partial, last.checked), (None, 0, None, None));
+        let mut held = Contents::default();
+        held.copying(4, 11, 0, &last);
+        assert!(!held.matches(4));
+        assert_eq!(held.digest, None);
+    }
+
+    #[test]
+    fn gfx_stage1_sparse_zero_data_replaces_all_array_parts() {
+        use crate::resource::{host_copy, placed_bytes, texture_at};
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        static TITLE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let desc = [3, 0, 0, 0, 128, 0, 128, 0x3_0002, 28, 1, 0, 0x105, 0, 0];
+        let title = TITLE.get_or_init(|| vec![0x59; placed_bytes(&desc).unwrap() as usize]);
+        let view = texture_at(title.as_ptr() as u64, &desc).unwrap();
+        let copy = host_copy(view).expect("D3D12 device required");
+        let mut stage = staging(view, &copy, 1).unwrap();
+        unstage(view);
+        let stage = Arc::get_mut(&mut stage).unwrap();
+        assert_eq!((stage.first, stage.footprints.len(), stage.part(3)), (0, 6, (0, 1)));
+        stage.once.store(true, Relaxed);
+        stage.refresh_now();
+        // SAFETY: the staging mapping is ours alone. The temporary read
+        // source has a committed zero page and a reserved tail.
+        unsafe {
+            for part in &stage.footprints {
+                assert_eq!(*stage.data.add(part.Offset as usize), 0x59);
+            }
+            let base = VirtualAlloc(std::ptr::null(), stage.read, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!base.is_null());
+            let head = 64 << 10;
+            assert!(stage.read > head);
+            assert_ne!(VirtualFree(base.cast::<u8>().add(head).cast(), stage.read - head, MEM_DECOMMIT), 0);
+            stage.memory = base.cast();
+            stage.exact.store(true, Relaxed);
+            stage.refresh_now();
+            for part in &stage.footprints {
+                assert_eq!(*stage.data.add(part.Offset as usize), 0);
+            }
+            stage.memory = title.as_ptr();
+            assert_ne!(VirtualFree(base, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn gfx_stage1_retired_staging_cannot_replace_a_wider_native_copy() {
+        use crate::resource::{host_copy, placed_bytes, texture_at, want_level};
+        // The placed-view cache keeps the title resource, so give it static storage.
+        static TITLE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let desc = [3, 0, 0, 0, 256, 0, 256, 0x9_0001, 28, 1, 0, 0x105, 0, 0];
+        let title = TITLE.get_or_init(|| vec![0x53; placed_bytes(&desc).unwrap() as usize]);
+        let view = texture_at(title.as_ptr() as u64, &desc).unwrap();
+        want_level(view, 2);
+        let old = host_copy(view).expect("D3D12 device and held mip levels required");
+        assert_eq!(old.base, 2);
+        let previous = staging(view, &old, 2).unwrap();
+        old.holds.lock().unwrap().digest = Some((previous.first, digest(&title[..previous.read])));
+        assert!(unchanged(view, 2));
+        assert!(!unchanged(view, 0), "a matching suffix cannot prove larger mips are present");
+        want_level(view, 0);
+        let new = host_copy(view).unwrap();
+        assert_ne!(old.serial, new.serial);
+        let current = staging(view, &new, 0).unwrap();
+        // A recorder acquired the old Arc before want_level but entered
+        // staging only after the new recorder had published its buffer.
+        let late = staging(view, &old, 2).unwrap();
+        assert_eq!(late.serial, previous.serial);
+        assert!(Arc::ptr_eq(&current, &staging(view, &new, 0).unwrap()));
+
+        let discarded = host().unwrap().new_list().unwrap();
+        upload_from(&discarded, view, 0);
+        assert!(upload_listed(&discarded, view, 0));
+        discarded.close();
+        drop(discarded);
+        assert!(new.grown.load(std::sync::atomic::Ordering::Relaxed), "not submitted");
+        unstage(view);
+    }
 }
 
 #[cfg(test)]
